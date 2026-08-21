@@ -1,0 +1,130 @@
+use std::path::{Path, PathBuf};
+
+use crate::error::{Error, Result};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Context {
+    pub root: PathBuf,
+    pub lm_dir: PathBuf,
+}
+
+impl Context {
+    pub fn at(root: PathBuf) -> Self {
+        let lm_dir = root.join(".lm");
+        Self { root, lm_dir }
+    }
+
+    pub fn config_path(&self) -> PathBuf {
+        self.lm_dir.join("config.toml")
+    }
+
+    pub fn sessions_dir(&self) -> PathBuf {
+        self.lm_dir.join("sessions")
+    }
+
+    pub fn current_path(&self) -> PathBuf {
+        self.lm_dir.join("current")
+    }
+}
+
+pub fn discover(start: &Path) -> Result<Option<Context>> {
+    for root in start.ancestors() {
+        let candidate = root.join(".lm");
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(metadata) if metadata.file_type().is_dir() => {
+                return Ok(Some(Context::at(root.to_path_buf())));
+            }
+            Ok(_) => {
+                return Err(Error::Message(format!(
+                    "{} exists but is not a real directory",
+                    candidate.display()
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Error::io("inspect", candidate, error)),
+        }
+    }
+    Ok(None)
+}
+
+pub fn initialize(root: &Path) -> Result<Context> {
+    let context = Context::at(root.to_path_buf());
+    match std::fs::symlink_metadata(&context.lm_dir) {
+        Ok(_) => {
+            return Err(Error::Message(format!(
+                "{} already exists",
+                context.lm_dir.display()
+            )));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(Error::io("inspect", &context.lm_dir, error)),
+    }
+
+    std::fs::create_dir(&context.lm_dir)
+        .map_err(|error| Error::io("create", &context.lm_dir, error))?;
+    if let Err(error) = std::fs::create_dir(context.sessions_dir()) {
+        let _ = std::fs::remove_dir(&context.lm_dir);
+        return Err(Error::io("create", context.sessions_dir(), error));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&context.lm_dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| Error::io("set permissions on", &context.lm_dir, error))?;
+        std::fs::set_permissions(
+            context.sessions_dir(),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .map_err(|error| Error::io("set permissions on", context.sessions_dir(), error))?;
+    }
+
+    std::fs::write(context.config_path(), b"")
+        .map_err(|error| Error::io("write", context.config_path(), error))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            context.config_path(),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .map_err(|error| Error::io("set permissions on", context.config_path(), error))?;
+    }
+    Ok(context)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovers_nearest_nested_context() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let outer = temp.path().join("outer");
+        let inner = outer.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        initialize(&outer).unwrap();
+        initialize(&inner).unwrap();
+        let child = inner.join("src");
+        std::fs::create_dir(&child).unwrap();
+
+        assert_eq!(discover(&child).unwrap().unwrap().root, inner);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_context_directory() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let target = temp.path().join("target");
+        let project = temp.path().join("project");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::create_dir(&project).unwrap();
+        std::os::unix::fs::symlink(&target, project.join(".lm")).unwrap();
+        assert!(
+            discover(&project)
+                .unwrap_err()
+                .to_string()
+                .contains("not a real directory")
+        );
+    }
+}

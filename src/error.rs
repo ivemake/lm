@@ -1,0 +1,52 @@
+use std::path::PathBuf;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{0}")]
+    Message(String),
+
+    #[error("no lm context found (run `lm init` first)")]
+    NoContext,
+
+    #[error("no current session")]
+    NoCurrentSession,
+
+    #[error(
+        "no model configured; run `lm config set model <model>` or `lm config --global set model <model>`"
+    )]
+    ModelNotConfigured,
+
+    #[error("invalid configuration in {path}: {source}")]
+    InvalidConfig {
+        path: PathBuf,
+        source: toml::de::Error,
+    },
+
+    #[error("invalid session log {path}: {message}")]
+    InvalidSession { path: PathBuf, message: String },
+
+    #[error("{action} {path}: {source}")]
+    Io {
+        action: &'static str,
+        path: PathBuf,
+        source: std::io::Error,
+    },
+
+    #[error("agent failed: {0}")]
+    Agent(String),
+
+    #[error("interrupted")]
+    Interrupted,
+}
+
+impl Error {
+    pub fn io(action: &'static str, path: impl Into<PathBuf>, source: std::io::Error) -> Self {
+        Self::Io {
+            action,
+            path: path.into(),
+            source,
+        }
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;

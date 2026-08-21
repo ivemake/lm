@@ -1,0 +1,426 @@
+use std::{
+    fs::{File, OpenOptions},
+    io::Write,
+    path::{Component, Path, PathBuf},
+};
+
+use chrono::{SecondsFormat, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::{
+    config::Provider,
+    context::Context,
+    error::{Error, Result},
+};
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Record {
+    Session {
+        version: u32,
+        id: String,
+        created_at: String,
+    },
+    Turn {
+        #[serde(flatten)]
+        turn: Turn,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Turn {
+    pub started_at: String,
+    pub completed_at: String,
+    pub provider: Provider,
+    pub model: String,
+    pub prompt: String,
+    pub response: String,
+    pub messages: Vec<serde_json::Value>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Session {
+    pub id: String,
+    pub dir: PathBuf,
+    pub log_path: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+pub struct SessionLog {
+    pub id: String,
+    pub created_at: String,
+    pub turns: Vec<Turn>,
+}
+
+pub struct SessionGuard {
+    pub session: Session,
+    _lock: FileLock,
+}
+
+impl SessionGuard {
+    pub fn load(&self) -> Result<SessionLog> {
+        let log = load_log(&self.session.log_path)?;
+        if log.id != self.session.id {
+            return Err(Error::InvalidSession {
+                path: self.session.log_path.clone(),
+                message: format!(
+                    "header ID {:?} does not match directory {:?}",
+                    log.id, self.session.id
+                ),
+            });
+        }
+        Ok(log)
+    }
+
+    pub fn append(&self, turn: Turn) -> Result<()> {
+        let mut log = self.load()?;
+        log.turns.push(turn);
+        save_log(&self.session.log_path, &log)
+    }
+}
+
+pub fn now() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+pub fn current(context: &Context) -> Result<Option<Session>> {
+    validate_store(context)?;
+    let path = context.current_path();
+    let target = match std::fs::read_link(&path) {
+        Ok(target) => target,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(Error::io("read", path, error)),
+    };
+    session_from_target(context, &target).map(Some)
+}
+
+fn session_from_target(context: &Context, target: &Path) -> Result<Session> {
+    if target.is_absolute() {
+        return Err(Error::Message(
+            ".lm/current must be a relative symlink".into(),
+        ));
+    }
+    let components: Vec<_> = target.components().collect();
+    let id = match components.as_slice() {
+        [Component::Normal(sessions), Component::Normal(id)] if *sessions == "sessions" => {
+            id.to_string_lossy().into_owned()
+        }
+        _ => {
+            return Err(Error::Message(
+                ".lm/current must point to sessions/<session-id>".into(),
+            ));
+        }
+    };
+    Uuid::parse_str(&id)
+        .map_err(|_| Error::Message(".lm/current contains an invalid session ID".into()))?;
+    let dir = context.sessions_dir().join(&id);
+    require_real_directory(&dir).map_err(|_| {
+        Error::Message(format!(
+            "current session {} does not exist or is not a real directory",
+            dir.display()
+        ))
+    })?;
+    Ok(Session {
+        id,
+        log_path: dir.join("log.jsonl"),
+        dir,
+    })
+}
+
+pub fn current_or_create(context: &Context) -> Result<Session> {
+    validate_store(context)?;
+    let _context_lock = FileLock::exclusive(&context.lm_dir.join(".lock"))?;
+    match current(context)? {
+        Some(session) => Ok(session),
+        None => create_locked(context),
+    }
+}
+
+pub fn create_current(context: &Context) -> Result<Session> {
+    validate_store(context)?;
+    let _context_lock = FileLock::exclusive(&context.lm_dir.join(".lock"))?;
+    create_locked(context)
+}
+
+fn validate_store(context: &Context) -> Result<()> {
+    require_real_directory(&context.lm_dir)?;
+    require_real_directory(&context.sessions_dir())
+}
+
+fn require_real_directory(path: &Path) -> Result<()> {
+    let metadata =
+        std::fs::symlink_metadata(path).map_err(|error| Error::io("inspect", path, error))?;
+    if !metadata.file_type().is_dir() {
+        return Err(Error::Message(format!(
+            "{} is not a real directory",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn create_locked(context: &Context) -> Result<Session> {
+    let (id, dir) = loop {
+        let id = Uuid::new_v4().to_string();
+        let dir = context.sessions_dir().join(&id);
+        match std::fs::create_dir(&dir) {
+            Ok(()) => break (id, dir),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(Error::io("create", dir, error)),
+        }
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| Error::io("set permissions on", &dir, error))?;
+    }
+
+    let session = Session {
+        id: id.clone(),
+        log_path: dir.join("log.jsonl"),
+        dir,
+    };
+    let log = SessionLog {
+        id,
+        created_at: now(),
+        turns: Vec::new(),
+    };
+    save_log(&session.log_path, &log)?;
+    set_current(context, &session)?;
+    Ok(session)
+}
+
+fn set_current(context: &Context, session: &Session) -> Result<()> {
+    let temporary = context
+        .lm_dir
+        .join(format!(".current.{}.tmp", Uuid::new_v4()));
+    let target = PathBuf::from("sessions").join(&session.id);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &temporary)
+        .map_err(|error| Error::io("create", &temporary, error))?;
+    #[cfg(not(unix))]
+    return Err(Error::Message("lm session links require Unix".into()));
+
+    let result = std::fs::rename(&temporary, context.current_path())
+        .map_err(|error| Error::io("replace", context.current_path(), error));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
+impl Session {
+    pub fn lock_exclusive(&self) -> Result<SessionGuard> {
+        Ok(SessionGuard {
+            session: self.clone(),
+            _lock: FileLock::exclusive(&self.dir.join(".lock"))?,
+        })
+    }
+
+    pub fn lock_shared(&self) -> Result<SessionGuard> {
+        Ok(SessionGuard {
+            session: self.clone(),
+            _lock: FileLock::shared(&self.dir.join(".lock"))?,
+        })
+    }
+}
+
+fn load_log(path: &Path) -> Result<SessionLog> {
+    let contents = std::fs::read_to_string(path).map_err(|error| Error::io("read", path, error))?;
+    let mut records = Vec::new();
+    for (index, line) in contents.lines().enumerate() {
+        if line.trim().is_empty() {
+            return Err(Error::InvalidSession {
+                path: path.to_path_buf(),
+                message: format!("empty line at {}", index + 1),
+            });
+        }
+        let record =
+            serde_json::from_str::<Record>(line).map_err(|error| Error::InvalidSession {
+                path: path.to_path_buf(),
+                message: format!("line {}: {error}", index + 1),
+            })?;
+        records.push(record);
+    }
+
+    let Some(first) = records.first() else {
+        return Err(Error::InvalidSession {
+            path: path.to_path_buf(),
+            message: "empty log".into(),
+        });
+    };
+    let (version, id, created_at) = match first {
+        Record::Session {
+            version,
+            id,
+            created_at,
+        } => (*version, id.clone(), created_at.clone()),
+        Record::Turn { .. } => {
+            return Err(Error::InvalidSession {
+                path: path.to_path_buf(),
+                message: "first record is not a session header".into(),
+            });
+        }
+    };
+    if version != 1 {
+        return Err(Error::InvalidSession {
+            path: path.to_path_buf(),
+            message: format!("unsupported schema version {version}"),
+        });
+    }
+    let mut turns = Vec::new();
+    for record in records.into_iter().skip(1) {
+        match record {
+            Record::Turn { turn } => turns.push(turn),
+            Record::Session { .. } => {
+                return Err(Error::InvalidSession {
+                    path: path.to_path_buf(),
+                    message: "duplicate session header".into(),
+                });
+            }
+        }
+    }
+    Ok(SessionLog {
+        id,
+        created_at,
+        turns,
+    })
+}
+
+fn save_log(path: &Path, log: &SessionLog) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| Error::Message(format!("invalid session path {}", path.display())))?;
+    let temporary = parent.join(format!(".log.{}.tmp", Uuid::new_v4()));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temporary)
+            .map_err(|error| Error::io("create", &temporary, error))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|error| Error::io("set permissions on", &temporary, error))?;
+        }
+        write_record(
+            &mut file,
+            &Record::Session {
+                version: 1,
+                id: log.id.clone(),
+                created_at: log.created_at.clone(),
+            },
+            &temporary,
+        )?;
+        for turn in &log.turns {
+            write_record(&mut file, &Record::Turn { turn: turn.clone() }, &temporary)?;
+        }
+        file.sync_all()
+            .map_err(|error| Error::io("flush", &temporary, error))?;
+        std::fs::rename(&temporary, path).map_err(|error| Error::io("replace", path, error))?;
+        if let Ok(directory) = File::open(parent) {
+            let _ = directory.sync_all();
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn write_record(file: &mut File, record: &Record, path: &Path) -> Result<()> {
+    serde_json::to_writer(&mut *file, record)
+        .map_err(|error| Error::Message(format!("serialize {}: {error}", path.display())))?;
+    file.write_all(b"\n")
+        .map_err(|error| Error::io("write", path, error))
+}
+
+struct FileLock {
+    file: File,
+}
+
+impl FileLock {
+    fn exclusive(path: &Path) -> Result<Self> {
+        Self::acquire(path, libc::LOCK_EX)
+    }
+
+    fn shared(path: &Path) -> Result<Self> {
+        Self::acquire(path, libc::LOCK_SH)
+    }
+
+    fn acquire(path: &Path, operation: libc::c_int) -> Result<Self> {
+        use std::os::fd::AsRawFd;
+        let mut options = OpenOptions::new();
+        options.create(true).truncate(false).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = options
+            .open(path)
+            .map_err(|error| Error::io("open", path, error))?;
+        loop {
+            let result = unsafe { libc::flock(file.as_raw_fd(), operation) };
+            if result == 0 {
+                return Ok(Self { file });
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(Error::io("lock", path, error));
+            }
+        }
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        unsafe {
+            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context;
+
+    #[test]
+    fn creates_long_current_session_id() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let context = context::initialize(temp.path()).unwrap();
+        let session = create_current(&context).unwrap();
+        assert_eq!(session.id.len(), 36);
+        assert_eq!(current(&context).unwrap().unwrap().id, session.id);
+        assert!(session.log_path.is_file());
+    }
+
+    #[test]
+    fn appends_and_roundtrips_a_complete_turn() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let context = context::initialize(temp.path()).unwrap();
+        let guard = create_current(&context).unwrap().lock_exclusive().unwrap();
+        guard
+            .append(Turn {
+                started_at: now(),
+                completed_at: now(),
+                provider: Provider::Openai,
+                model: "test-model".into(),
+                prompt: "hello".into(),
+                response: "world".into(),
+                messages: vec![serde_json::json!({"role": "user"})],
+            })
+            .unwrap();
+
+        let loaded = guard.load().unwrap();
+        assert_eq!(loaded.turns.len(), 1);
+        assert_eq!(loaded.turns[0].response, "world");
+        assert_eq!(loaded.turns[0].messages[0]["role"], "user");
+    }
+}
