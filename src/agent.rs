@@ -15,10 +15,7 @@ use crate::{
 };
 
 const MAX_TURNS: usize = 32;
-const PREAMBLE: &str = r#"You are a coding agent running in a non-interactive Unix CLI.
-Work autonomously toward the user's request. Inspect relevant files before changing them, make precise edits, and verify your work when practical.
-You have read, write, edit, and bash tools. Tool paths and commands run from the user's invocation directory. These tools are not a security sandbox.
-Your final answer should be concise and explain the completed result or clearly state what prevented completion."#;
+const PREAMBLE: &str = r#"You are a coding agent. Work autonomously until the user's request is resolved or you are blocked. Inspect relevant files before making changes, follow repository-local instructions and conventions, and make precise edits. Do not overwrite or revert unrelated user changes. Verify your work when practical. Keep your final answer concise and state what you completed or what prevented completion."#;
 
 #[derive(Debug)]
 pub struct AgentOutcome {
