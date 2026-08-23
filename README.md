@@ -18,20 +18,15 @@ install -m 755 target/release/lm ~/.local/bin/lm
 No model is selected by default. Configuration can be user-wide or scoped to the nearest `.lm` context:
 
 ```sh
-lm config --global set model gpt-5.2
-lm config --global set provider openai
+lm config --global set model openai/gpt-5.2
 
 lm init
-lm config set model gpt-5.3-codex
-lm config set provider codex
+lm config set model codex/gpt-5.3-codex
 ```
 
-Project values override global values independently. Supported keys are:
+The only supported key is `model`. Its value must be `<provider>/<model>`, where the provider is `openai` or `codex`; model IDs may contain additional `/` characters. A project model selection overrides the complete global selection.
 
-- `model`: an arbitrary provider model ID; required before sending a prompt.
-- `provider`: `openai` (the default) or `codex`.
-
-Global configuration is stored at `$XDG_CONFIG_HOME/lm/config.toml`, falling back to `$HOME/.config/lm/config.toml`. Project configuration is stored in `.lm/config.toml`. API keys are never written to either file.
+Global configuration is stored at `$XDG_CONFIG_HOME/lm/config.toml`, falling back to `$HOME/.config/lm/config.toml`. Project configuration is stored in `.lm/config.toml`. Each file stores the selection as one value, for example `model = "openai/gpt-5.2"`. API keys are never written to either file.
 
 ### OpenAI API key
 
@@ -49,8 +44,7 @@ The Codex provider uses a ChatGPT subscription and the Codex Responses backend. 
 
 ```sh
 lm auth login codex
-lm config --global set provider codex
-lm config --global set model gpt-5.3-codex
+lm config --global set model codex/gpt-5.3-codex
 ```
 
 Credentials use Codex CLI's file format at `$CODEX_HOME/auth.json`, or `~/.codex/auth.json` when `CODEX_HOME` is unset. Existing file-based Codex credentials are reused and refreshed. Keyring-backed Codex credentials are not currently supported.
@@ -95,7 +89,7 @@ A context has this shape:
 
 Session IDs are random UUIDs. Logs contain a versioned header followed by completed turns. A turn stores the user prompt, final response, tool calls, and tool results needed to reconstruct Rig history.
 
-The provider and model are resolved from project-over-global configuration on every invocation; they are **not pinned to a session**. History is currently replayed without truncation or summarization.
+The model selection is resolved from project-over-global configuration on every invocation and parsed internally into separate provider and model values; it is **not pinned to a session**. History is currently replayed without truncation or summarization.
 
 Session updates are locked and atomically replaced. A completed response is printed only after required persistence succeeds. A newly selected session remains current if its initial provider call fails, but no failed turn is appended.
 

@@ -74,7 +74,10 @@ async fn execute_command(command: Command, cwd: &Path, paths: &ConfigPaths) -> R
 
 fn status(context: Option<&Context>, paths: &ConfigPaths) -> Result<String> {
     let effective = config::effective(paths, context)?;
-    let model = effective.model.as_deref().unwrap_or("not configured");
+    let model = effective
+        .model
+        .as_ref()
+        .map_or_else(|| "not configured".to_owned(), ToString::to_string);
     match context {
         None => Ok(format!("Session: none\nModel: {model}\nContext: none\n")),
         Some(context) => match session::current(context)? {
@@ -113,10 +116,12 @@ async fn run_prompt(
         return Err(Error::NoContext);
     }
     let effective = config::effective(paths, context)?;
-    let model = effective.model.clone().ok_or(Error::ModelNotConfigured)?;
+    let selection = effective.model.ok_or(Error::ModelNotConfigured)?;
+    let provider = selection.provider;
+    let model = selection.model;
 
     if context.is_none() {
-        let outcome = agent::run(effective.provider, &model, cwd, Vec::new(), prompt).await?;
+        let outcome = agent::run(provider, &model, cwd, Vec::new(), prompt).await?;
         return Ok(final_output(&outcome.output));
     }
     let context = context.expect("checked above");
@@ -126,7 +131,7 @@ async fn run_prompt(
         let guard = current.lock_shared()?;
         let log = guard.load()?;
         let history = history(&log.turns);
-        let outcome = agent::run(effective.provider, &model, cwd, history, prompt).await?;
+        let outcome = agent::run(provider, &model, cwd, history, prompt).await?;
         return Ok(final_output(&outcome.output));
     }
 
@@ -139,11 +144,11 @@ async fn run_prompt(
     let log = guard.load()?;
     let history = history(&log.turns);
     let started_at = session::now();
-    let outcome = agent::run(effective.provider, &model, cwd, history, prompt).await?;
+    let outcome = agent::run(provider, &model, cwd, history, prompt).await?;
     let turn = Turn {
         started_at,
         completed_at: session::now(),
-        provider: effective.provider,
+        provider,
         model,
         prompt: prompt.to_owned(),
         response: outcome.output.clone(),

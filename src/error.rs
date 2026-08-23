@@ -12,7 +12,7 @@ pub enum Error {
     NoCurrentSession,
 
     #[error(
-        "no model configured; run `lm config set model <model>` or `lm config --global set model <model>`"
+        "no model configured; run `lm config set model <provider>/<model>` or `lm config --global set model <provider>/<model>`"
     )]
     ModelNotConfigured,
 

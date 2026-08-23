@@ -27,7 +27,7 @@ fn global_config_ignores_local_context_state() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     std::fs::write(temp.path().join(".lm"), "not a context").unwrap();
     let output = lm(temp.path(), temp.path())
-        .args(["config", "--global", "set", "model", "global-model"])
+        .args(["config", "--global", "set", "model", "openai/global-model"])
         .output()
         .unwrap();
     assert!(output.status.success());
@@ -55,7 +55,7 @@ fn project_model_overrides_global_model() {
 
     assert!(
         lm(&project, temp.path())
-            .args(["config", "--global", "set", "model", "global-model"])
+            .args(["config", "--global", "set", "model", "openai/global-model",])
             .status()
             .unwrap()
             .success()
@@ -69,7 +69,7 @@ fn project_model_overrides_global_model() {
     );
     assert!(
         lm(&project, temp.path())
-            .args(["config", "set", "model", "project-model"])
+            .args(["config", "set", "model", "codex/project-model"])
             .status()
             .unwrap()
             .success()
@@ -79,7 +79,53 @@ fn project_model_overrides_global_model() {
         .output()
         .unwrap();
     assert!(output.status.success());
-    assert_eq!(String::from_utf8(output.stdout).unwrap(), "project-model\n");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "codex/project-model\n"
+    );
+
+    let status = lm(&project, temp.path()).output().unwrap();
+    assert!(status.status.success());
+    assert_eq!(
+        String::from_utf8(status.stdout).unwrap(),
+        "Session: none\nModel: codex/project-model\n"
+    );
+
+    let stored = std::fs::read_to_string(project.join(".lm/config.toml")).unwrap();
+    assert_eq!(stored, "model = \"codex/project-model\"\n");
+    assert!(!stored.contains("provider"));
+}
+
+#[test]
+fn model_must_be_provider_qualified() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let output = lm(temp.path(), temp.path())
+        .args(["config", "--global", "set", "model", "gpt-5.6"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("expected `<provider>/<model>`")
+    );
+}
+
+#[test]
+fn provider_is_not_a_configuration_key() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let output = lm(temp.path(), temp.path())
+        .args(["config", "--global", "set", "provider", "openai"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("unknown configuration key \"provider\"; expected `model`")
+    );
 }
 
 #[test]

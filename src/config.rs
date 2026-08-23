@@ -1,6 +1,9 @@
-use std::path::{Path, PathBuf};
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 use uuid::Uuid;
 
 use crate::{
@@ -8,10 +11,9 @@ use crate::{
     error::{Error, Result},
 };
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
-    #[default]
     Openai,
     Codex,
 }
@@ -35,19 +37,71 @@ impl Provider {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ModelSelection {
+    pub provider: Provider,
+    pub model: String,
+}
+
+impl ModelSelection {
+    pub fn parse(value: &str) -> Result<Self> {
+        let (provider, model) = value.split_once('/').ok_or_else(|| {
+            Error::Message(format!(
+                "invalid model {value:?}; expected `<provider>/<model>`"
+            ))
+        })?;
+        if provider.is_empty() {
+            return Err(Error::Message(format!(
+                "invalid model {value:?}; provider cannot be empty"
+            )));
+        }
+        if model.is_empty() {
+            return Err(Error::Message(format!(
+                "invalid model {value:?}; model cannot be empty"
+            )));
+        }
+        Ok(Self {
+            provider: Provider::parse(provider)?,
+            model: model.to_owned(),
+        })
+    }
+}
+
+impl fmt::Display for ModelSelection {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}/{}", self.provider.as_str(), self.model)
+    }
+}
+
+impl Serialize for ModelSelection {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for ModelSelection {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Self::parse(&value).map_err(D::Error::custom)
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub provider: Option<Provider>,
+    pub model: Option<ModelSelection>,
 }
 
 #[derive(Clone, Debug)]
 pub struct EffectiveConfig {
-    pub model: Option<String>,
-    pub provider: Provider,
+    pub model: Option<ModelSelection>,
 }
 
 #[derive(Clone, Debug)]
@@ -93,7 +147,6 @@ pub fn effective(paths: &ConfigPaths, context: Option<&Context>) -> Result<Effec
 
     Ok(EffectiveConfig {
         model: local.model.or(global.model),
-        provider: local.provider.or(global.provider).unwrap_or_default(),
     })
 }
 
@@ -126,16 +179,17 @@ pub fn get(
 
     let config = effective(paths, context)?;
     match key {
-        "model" => config.model.ok_or(Error::ModelNotConfigured),
-        "provider" => Ok(config.provider.as_str().to_owned()),
+        "model" => config
+            .model
+            .map(|selection| selection.to_string())
+            .ok_or(Error::ModelNotConfigured),
         _ => Err(unknown_key(key)),
     }
 }
 
 fn value(config: &Config, key: &str) -> Result<Option<String>> {
     match key {
-        "model" => Ok(config.model.clone()),
-        "provider" => Ok(config.provider.map(|provider| provider.as_str().to_owned())),
+        "model" => Ok(config.model.as_ref().map(ToString::to_string)),
         _ => Err(unknown_key(key)),
     }
 }
@@ -149,8 +203,7 @@ pub fn set(config: &mut Config, key: &str, raw_value: &str) -> Result<()> {
     }
 
     match key {
-        "model" => config.model = Some(value.to_owned()),
-        "provider" => config.provider = Some(Provider::parse(value)?),
+        "model" => config.model = Some(ModelSelection::parse(value)?),
         _ => return Err(unknown_key(key)),
     }
     Ok(())
@@ -158,7 +211,7 @@ pub fn set(config: &mut Config, key: &str, raw_value: &str) -> Result<()> {
 
 fn unknown_key(key: &str) -> Error {
     Error::Message(format!(
-        "unknown configuration key {key:?}; expected `model` or `provider`"
+        "unknown configuration key {key:?}; expected `model`"
     ))
 }
 
@@ -201,7 +254,56 @@ mod tests {
     use super::*;
 
     #[test]
-    fn local_values_override_global_per_key() {
+    fn parses_qualified_models() {
+        assert_eq!(
+            ModelSelection::parse("openai/gpt-5.6").unwrap(),
+            ModelSelection {
+                provider: Provider::Openai,
+                model: "gpt-5.6".into(),
+            }
+        );
+        assert_eq!(
+            ModelSelection::parse("codex/org/model").unwrap(),
+            ModelSelection {
+                provider: Provider::Codex,
+                model: "org/model".into(),
+            }
+        );
+        assert_eq!(
+            ModelSelection::parse("codex-oauth/gpt-5.3-codex")
+                .unwrap()
+                .to_string(),
+            "codex/gpt-5.3-codex"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_qualified_models() {
+        for value in ["gpt-5.6", "/gpt-5.6", "openai/", "anthropic/claude"] {
+            assert!(ModelSelection::parse(value).is_err(), "accepted {value:?}");
+        }
+    }
+
+    #[test]
+    fn config_serializes_model_as_one_string() {
+        let config: Config = toml::from_str("model = \"openai/gpt-5.6\"\n").unwrap();
+        let selection = config.model.as_ref().unwrap();
+        assert_eq!(selection.provider, Provider::Openai);
+        assert_eq!(selection.model, "gpt-5.6");
+        assert_eq!(
+            toml::to_string_pretty(&config).unwrap(),
+            "model = \"openai/gpt-5.6\"\n"
+        );
+    }
+
+    #[test]
+    fn rejects_legacy_provider_key_and_unqualified_model() {
+        assert!(toml::from_str::<Config>("provider = \"openai\"\n").is_err());
+        assert!(toml::from_str::<Config>("model = \"gpt-5.6\"\n").is_err());
+    }
+
+    #[test]
+    fn local_model_selection_overrides_global_atomically() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         let paths = ConfigPaths {
             global: temp.path().join("global.toml"),
@@ -209,8 +311,7 @@ mod tests {
         save(
             &paths.global,
             &Config {
-                model: Some("global-model".into()),
-                provider: Some(Provider::Codex),
+                model: Some(ModelSelection::parse("openai/global-model").unwrap()),
             },
         )
         .unwrap();
@@ -219,14 +320,18 @@ mod tests {
         save(
             &context.config_path(),
             &Config {
-                model: Some("local-model".into()),
-                provider: None,
+                model: Some(ModelSelection::parse("codex/local-model").unwrap()),
             },
         )
         .unwrap();
 
         let merged = effective(&paths, Some(&context)).unwrap();
-        assert_eq!(merged.model.as_deref(), Some("local-model"));
-        assert_eq!(merged.provider, Provider::Codex);
+        assert_eq!(
+            merged.model,
+            Some(ModelSelection {
+                provider: Provider::Codex,
+                model: "local-model".into(),
+            })
+        );
     }
 }

@@ -422,5 +422,11 @@ mod tests {
         assert_eq!(loaded.turns.len(), 1);
         assert_eq!(loaded.turns[0].response, "world");
         assert_eq!(loaded.turns[0].messages[0]["role"], "user");
+
+        let encoded = std::fs::read_to_string(&guard.session.log_path).unwrap();
+        let turn: serde_json::Value =
+            serde_json::from_str(encoded.lines().nth(1).unwrap()).unwrap();
+        assert_eq!(turn["provider"], "openai");
+        assert_eq!(turn["model"], "test-model");
     }
 }
