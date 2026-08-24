@@ -1,7 +1,8 @@
-use std::path::Path;
+use std::{io::IsTerminal, path::Path, time::Duration};
 
+use futures::StreamExt;
 use rig::{
-    agent::AgentBuilder,
+    agent::{AgentBuilder, MultiTurnStreamItem},
     client::{CompletionClient, ProviderClient},
     completion::{CompletionModel, Message},
     providers::{chatgpt, openai},
@@ -12,6 +13,7 @@ use crate::{
     error::{Error, Result},
     progress::Progress,
     tools,
+    ui::Ui,
 };
 
 const MAX_TURNS: usize = 32;
@@ -83,21 +85,76 @@ async fn run_with_model<M>(
 where
     M: CompletionModel + 'static,
 {
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
     let agent = AgentBuilder::new(model)
         .name("lm")
         .preamble(PREAMBLE)
         .tools(tools::default_tools(cwd.to_path_buf()))
         .default_max_turns(MAX_TURNS)
-        .add_hook(Progress)
+        .add_hook(Progress::new(sender, cwd.to_path_buf()))
         .build();
-    let response = agent
+    let mut stream = agent
         .runner(prompt)
         .history(history)
         .max_turns(MAX_TURNS)
         .tool_concurrency(1)
-        .run()
-        .await
-        .map_err(|error| Error::Agent(error.to_string()))?;
+        .stream()
+        .await;
+
+    let stderr_is_tty = std::io::stderr().is_terminal();
+    let width = if stderr_is_tty {
+        crossterm::terminal::size()
+            .map(|(columns, _)| usize::from(columns))
+            .unwrap_or(80)
+    } else {
+        80
+    };
+    let mut ui = Ui::new(std::io::stdout(), std::io::stderr(), stderr_is_tty, width);
+    let mut ticker = tokio::time::interval(Duration::from_millis(80));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let response = loop {
+        tokio::select! {
+            biased;
+            Some(event) = events.recv() => {
+                ui.handle(event)
+                    .map_err(|error| Error::Message(format!("render UI: {error}")))?;
+            }
+            item = stream.next() => match item {
+                Some(Ok(MultiTurnStreamItem::FinalResponse(response))) => {
+                    while let Ok(event) = events.try_recv() {
+                        ui.handle(event)
+                            .map_err(|error| Error::Message(format!("render UI: {error}")))?;
+                    }
+                    break response;
+                }
+                Some(Ok(_)) => {}
+                Some(Err(error)) => {
+                    while let Ok(event) = events.try_recv() {
+                        ui.handle(event)
+                            .map_err(|io_error| Error::Message(format!("render UI: {io_error}")))?;
+                    }
+                    ui.finish(None)
+                        .map_err(|io_error| Error::Message(format!("render UI: {io_error}")))?;
+                    return Err(Error::Agent(error.to_string()));
+                }
+                None => {
+                    while let Ok(event) = events.try_recv() {
+                        ui.handle(event)
+                            .map_err(|error| Error::Message(format!("render UI: {error}")))?;
+                    }
+                    ui.finish(None)
+                        .map_err(|error| Error::Message(format!("render UI: {error}")))?;
+                    return Err(Error::Agent("stream ended without a final response".into()));
+                }
+            },
+            _ = ticker.tick() => {
+                ui.tick()
+                    .map_err(|error| Error::Message(format!("render UI: {error}")))?;
+            }
+        }
+    };
+    ui.finish(Some(&response.output))
+        .map_err(|error| Error::Message(format!("render UI: {error}")))?;
 
     let messages = response
         .messages
@@ -117,16 +174,32 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rig::test_utils::{MockCompletionModel, MockTurn};
+    use rig::test_utils::{MockCompletionModel, MockStreamEvent};
 
     #[tokio::test]
     async fn executes_a_tool_and_returns_new_history() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         std::fs::write(temp.path().join("note.txt"), "hello from the tool").unwrap();
-        let model = MockCompletionModel::new([
-            MockTurn::tool_call("item-1", "read", serde_json::json!({ "path": "note.txt" }))
-                .with_call_id("call-1"),
-            MockTurn::text("I read the note."),
+        let model = MockCompletionModel::from_stream_turns([
+            vec![
+                MockStreamEvent::text("I'll read the note first.\n"),
+                MockStreamEvent::tool_call_name_delta("call-1", "item-1", "read"),
+                MockStreamEvent::tool_call_arguments_delta(
+                    "call-1",
+                    "item-1",
+                    r#"{"path":"note.txt"}"#,
+                ),
+                MockStreamEvent::tool_call(
+                    "call-1",
+                    "read",
+                    serde_json::json!({ "path": "note.txt" }),
+                ),
+                MockStreamEvent::final_response_with_total_tokens(0),
+            ],
+            vec![
+                MockStreamEvent::text("I read the note."),
+                MockStreamEvent::final_response_with_total_tokens(0),
+            ],
         ]);
 
         let outcome = run_with_model(model, temp.path(), Vec::new(), "Read the note")

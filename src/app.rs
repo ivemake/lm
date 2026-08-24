@@ -121,8 +121,8 @@ async fn run_prompt(
     let model = selection.model;
 
     if context.is_none() {
-        let outcome = agent::run(provider, &model, cwd, Vec::new(), prompt).await?;
-        return Ok(final_output(&outcome.output));
+        agent::run(provider, &model, cwd, Vec::new(), prompt).await?;
+        return Ok(String::new());
     }
     let context = context.expect("checked above");
 
@@ -131,8 +131,8 @@ async fn run_prompt(
         let guard = current.lock_shared()?;
         let log = guard.load()?;
         let history = history(&log.turns);
-        let outcome = agent::run(provider, &model, cwd, history, prompt).await?;
-        return Ok(final_output(&outcome.output));
+        agent::run(provider, &model, cwd, history, prompt).await?;
+        return Ok(String::new());
     }
 
     let current = if new {
@@ -155,7 +155,7 @@ async fn run_prompt(
         messages: outcome.messages,
     };
     guard.append(turn)?;
-    Ok(final_output(&outcome.output))
+    Ok(String::new())
 }
 
 fn history(turns: &[Turn]) -> Vec<serde_json::Value> {
@@ -163,9 +163,4 @@ fn history(turns: &[Turn]) -> Vec<serde_json::Value> {
         .iter()
         .flat_map(|turn| turn.messages.iter().cloned())
         .collect()
-}
-
-fn final_output(value: &str) -> String {
-    let value = value.trim_end_matches('\n');
-    format!("{value}\n")
 }
