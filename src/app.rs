@@ -1,22 +1,30 @@
 use std::path::Path;
 
+use tokio::sync::mpsc::UnboundedSender;
+
 use crate::{
     agent,
     cli::{AuthOperation, Cli, Command, ConfigOperation},
     config::{self, ConfigPaths},
     context::{self, Context},
     error::{Error, Result},
+    event::ProgressEvent,
     session::{self, Turn},
 };
 
-pub async fn execute(cli: Cli, cwd: &Path, paths: &ConfigPaths) -> Result<String> {
+pub async fn execute(
+    cli: Cli,
+    cwd: &Path,
+    paths: &ConfigPaths,
+    progress: UnboundedSender<ProgressEvent>,
+) -> Result<String> {
     if let Some(command) = cli.command {
         if cli.new || cli.btw || cli.prompt.is_some() {
             return Err(Error::Message(
                 "--new, --btw, and PROMPT cannot be used with a subcommand".into(),
             ));
         }
-        return execute_command(command, cwd, paths).await;
+        return execute_command(command, cwd, paths, &progress).await;
     }
 
     let context = context::discover(cwd)?;
@@ -27,11 +35,27 @@ pub async fn execute(cli: Cli, cwd: &Path, paths: &ConfigPaths) -> Result<String
             }
             status(context.as_ref(), paths)
         }
-        Some(prompt) => run_prompt(context.as_ref(), paths, cwd, &prompt, cli.new, cli.btw).await,
+        Some(prompt) => {
+            run_prompt(
+                context.as_ref(),
+                paths,
+                cwd,
+                &prompt,
+                cli.new,
+                cli.btw,
+                &progress,
+            )
+            .await
+        }
     }
 }
 
-async fn execute_command(command: Command, cwd: &Path, paths: &ConfigPaths) -> Result<String> {
+async fn execute_command(
+    command: Command,
+    cwd: &Path,
+    paths: &ConfigPaths,
+    progress: &UnboundedSender<ProgressEvent>,
+) -> Result<String> {
     match command {
         Command::Init => {
             let initialized = context::initialize(cwd)?;
@@ -62,7 +86,7 @@ async fn execute_command(command: Command, cwd: &Path, paths: &ConfigPaths) -> R
         }
         Command::Auth(args) => match args.operation {
             AuthOperation::Login { provider } if provider == "codex" => {
-                crate::oauth::login().await?;
+                crate::oauth::login(progress).await?;
                 Ok("Codex login saved.\n".into())
             }
             AuthOperation::Login { provider } => Err(Error::Message(format!(
@@ -111,6 +135,7 @@ async fn run_prompt(
     prompt: &str,
     new: bool,
     btw: bool,
+    progress: &UnboundedSender<ProgressEvent>,
 ) -> Result<String> {
     if (new || btw) && context.is_none() {
         return Err(Error::NoContext);
@@ -121,8 +146,16 @@ async fn run_prompt(
     let model = selection.model;
 
     if context.is_none() {
-        agent::run(provider, &model, cwd, Vec::new(), prompt).await?;
-        return Ok(String::new());
+        let outcome = agent::run(
+            provider,
+            &model,
+            cwd,
+            Vec::new(),
+            prompt,
+            progress.clone(),
+        )
+        .await?;
+        return Ok(outcome.output);
     }
     let context = context.expect("checked above");
 
@@ -131,8 +164,16 @@ async fn run_prompt(
         let guard = current.lock_shared()?;
         let log = guard.load()?;
         let history = history(&log.turns);
-        agent::run(provider, &model, cwd, history, prompt).await?;
-        return Ok(String::new());
+        let outcome = agent::run(
+            provider,
+            &model,
+            cwd,
+            history,
+            prompt,
+            progress.clone(),
+        )
+        .await?;
+        return Ok(outcome.output);
     }
 
     let current = if new {
@@ -144,7 +185,15 @@ async fn run_prompt(
     let log = guard.load()?;
     let history = history(&log.turns);
     let started_at = session::now();
-    let outcome = agent::run(provider, &model, cwd, history, prompt).await?;
+    let outcome = agent::run(
+        provider,
+        &model,
+        cwd,
+        history,
+        prompt,
+        progress.clone(),
+    )
+    .await?;
     let turn = Turn {
         started_at,
         completed_at: session::now(),
@@ -155,7 +204,7 @@ async fn run_prompt(
         messages: outcome.messages,
     };
     guard.append(turn)?;
-    Ok(String::new())
+    Ok(outcome.output)
 }
 
 fn history(turns: &[Turn]) -> Vec<serde_json::Value> {

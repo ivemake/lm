@@ -1,4 +1,4 @@
-use std::{io::IsTerminal, path::Path, time::Duration};
+use std::path::Path;
 
 use futures::StreamExt;
 use rig::{
@@ -8,12 +8,14 @@ use rig::{
     providers::{chatgpt, openai},
 };
 
+use tokio::sync::mpsc::UnboundedSender;
+
 use crate::{
     config::Provider,
     error::{Error, Result},
+    event::ProgressEvent,
     progress::Progress,
     tools,
-    ui::Ui,
 };
 
 const MAX_TURNS: usize = 32;
@@ -31,6 +33,7 @@ pub async fn run(
     cwd: &Path,
     history: Vec<serde_json::Value>,
     prompt: &str,
+    progress: UnboundedSender<ProgressEvent>,
 ) -> Result<AgentOutcome> {
     let history = history
         .into_iter()
@@ -46,7 +49,7 @@ pub async fn run(
                 let client = openai::Client::from_env()
                     .map_err(|error| Error::Agent(format!("configure OpenAI: {error}")))?;
                 let model = client.completion_model(model_name);
-                run_with_model(model, cwd, history, prompt).await
+                run_with_model(model, cwd, history, prompt, progress).await
             }
             Provider::Codex => {
                 let access = crate::oauth::access().await?;
@@ -60,7 +63,7 @@ pub async fn run(
                     .build()
                     .map_err(|error| Error::Agent(format!("configure Codex: {error}")))?;
                 let model = client.completion_model(model_name);
-                run_with_model(model, cwd, history, prompt).await
+                run_with_model(model, cwd, history, prompt, progress).await
             }
         }
     };
@@ -81,17 +84,17 @@ async fn run_with_model<M>(
     cwd: &Path,
     history: Vec<Message>,
     prompt: &str,
+    progress: UnboundedSender<ProgressEvent>,
 ) -> Result<AgentOutcome>
 where
     M: CompletionModel + 'static,
 {
-    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
     let agent = AgentBuilder::new(model)
         .name("lm")
         .preamble(PREAMBLE)
         .tools(tools::default_tools(cwd.to_path_buf()))
         .default_max_turns(MAX_TURNS)
-        .add_hook(Progress::new(sender, cwd.to_path_buf()))
+        .add_hook(Progress::new(progress, cwd.to_path_buf()))
         .build();
     let mut stream = agent
         .runner(prompt)
@@ -101,60 +104,18 @@ where
         .stream()
         .await;
 
-    let stderr_is_tty = std::io::stderr().is_terminal();
-    let width = if stderr_is_tty {
-        crossterm::terminal::size()
-            .map(|(columns, _)| usize::from(columns))
-            .unwrap_or(80)
-    } else {
-        80
-    };
-    let mut ui = Ui::new(std::io::stdout(), std::io::stderr(), stderr_is_tty, width);
-    let mut ticker = tokio::time::interval(Duration::from_millis(80));
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let response = loop {
-        tokio::select! {
-            biased;
-            Some(event) = events.recv() => {
-                ui.handle(event)
-                    .map_err(|error| Error::Message(format!("render UI: {error}")))?;
-            }
-            item = stream.next() => match item {
-                Some(Ok(MultiTurnStreamItem::FinalResponse(response))) => {
-                    while let Ok(event) = events.try_recv() {
-                        ui.handle(event)
-                            .map_err(|error| Error::Message(format!("render UI: {error}")))?;
-                    }
-                    break response;
-                }
-                Some(Ok(_)) => {}
-                Some(Err(error)) => {
-                    while let Ok(event) = events.try_recv() {
-                        ui.handle(event)
-                            .map_err(|io_error| Error::Message(format!("render UI: {io_error}")))?;
-                    }
-                    ui.finish(None)
-                        .map_err(|io_error| Error::Message(format!("render UI: {io_error}")))?;
-                    return Err(Error::Agent(error.to_string()));
-                }
-                None => {
-                    while let Ok(event) = events.try_recv() {
-                        ui.handle(event)
-                            .map_err(|error| Error::Message(format!("render UI: {error}")))?;
-                    }
-                    ui.finish(None)
-                        .map_err(|error| Error::Message(format!("render UI: {error}")))?;
-                    return Err(Error::Agent("stream ended without a final response".into()));
-                }
-            },
-            _ = ticker.tick() => {
-                ui.tick()
-                    .map_err(|error| Error::Message(format!("render UI: {error}")))?;
+        match stream.next().await {
+            Some(Ok(MultiTurnStreamItem::FinalResponse(response))) => break response,
+            Some(Ok(_)) => {}
+            Some(Err(error)) => return Err(Error::Agent(error.to_string())),
+            None => {
+                return Err(Error::Agent(
+                    "stream ended without a final response".into(),
+                ));
             }
         }
     };
-    ui.finish(Some(&response.output))
-        .map_err(|error| Error::Message(format!("render UI: {error}")))?;
 
     let messages = response
         .messages
@@ -202,10 +163,21 @@ mod tests {
             ],
         ]);
 
-        let outcome = run_with_model(model, temp.path(), Vec::new(), "Read the note")
-            .await
-            .unwrap();
+        let (progress, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = run_with_model(
+            model,
+            temp.path(),
+            Vec::new(),
+            "Read the note",
+            progress,
+        )
+        .await
+        .unwrap();
         assert_eq!(outcome.output, "I read the note.");
         assert!(!outcome.messages.is_empty());
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok())
+                .any(|event| matches!(event, ProgressEvent::ToolResult { .. }))
+        );
     }
 }

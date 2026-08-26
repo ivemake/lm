@@ -9,10 +9,12 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use reqwest::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::mpsc::UnboundedSender;
 use uuid::Uuid;
 
 use crate::{
     error::{Error, Result},
+    event::ProgressEvent,
     session,
 };
 
@@ -66,7 +68,7 @@ pub async fn access() -> Result<CodexAccess> {
     extract_access(&document)
 }
 
-pub async fn login() -> Result<()> {
+pub async fn login(progress: &UnboundedSender<ProgressEvent>) -> Result<()> {
     let client = http_client()?;
     let response = client
         .post(format!("{AUTH_BASE}/api/accounts/deviceauth/usercode"))
@@ -86,8 +88,11 @@ pub async fn login() -> Result<()> {
         .map_err(|error| Error::Message(format!("decode Codex login response: {error}")))?;
     let interval = code.interval.parse::<u64>().unwrap_or(5).clamp(1, 30);
 
-    eprintln!("Open {DEVICE_URL} and enter code: {}", code.user_code);
-    eprintln!("Waiting for authorization...");
+    let _ = progress.send(ProgressEvent::AuthDeviceCode {
+        url: DEVICE_URL.to_owned(),
+        code: code.user_code.clone(),
+    });
+    let _ = progress.send(ProgressEvent::AuthWaiting);
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15 * 60);
     let authorization = loop {

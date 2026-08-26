@@ -1,7 +1,8 @@
 use std::{
     collections::HashMap,
-    io::{self, Write},
-    path::Path,
+    future::Future,
+    io::{self, IsTerminal, Write},
+    time::Duration,
 };
 
 use crossterm::{
@@ -10,7 +11,15 @@ use crossterm::{
 };
 use serde_json::Value;
 use similar::{ChangeTag, TextDiff};
+use tokio::sync::mpsc::UnboundedReceiver;
 use unicode_width::UnicodeWidthChar;
+
+use crate::{
+    error::{Error, Result},
+    event::{EditSnapshot, Outcome, ProgressEvent},
+};
+
+type UiEvent = ProgressEvent;
 
 const SUCCESS_BACKGROUND: Color = Color::Rgb {
     r: 40,
@@ -45,116 +54,65 @@ const ADDED_FOREGROUND: Color = Color::Rgb {
 const MAX_BODY_ROWS: usize = 20;
 const BRAILLE: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Outcome {
-    Success,
-    Failure { kind: String, message: String },
-    Skipped,
-    Denied,
+/// Drive application execution while rendering progress events. Assistant text
+/// is streamed to stdout, while tool and status progress is rendered on stderr.
+pub async fn drive<F>(future: F, events: UnboundedReceiver<ProgressEvent>) -> Result<()>
+where
+    F: Future<Output = Result<String>>,
+{
+    let stderr_is_tty = std::io::stderr().is_terminal();
+    let width = if stderr_is_tty {
+        crossterm::terminal::size()
+            .map(|(columns, _)| usize::from(columns))
+            .unwrap_or(80)
+    } else {
+        80
+    };
+    let ui = Ui::new(std::io::stdout(), std::io::stderr(), stderr_is_tty, width);
+    drive_with_ui(future, events, ui).await
 }
 
-impl Outcome {
-    fn succeeded(&self) -> bool {
-        matches!(self, Self::Success)
-    }
+/// Injectable variant of [`drive`] used by tests and alternate front ends.
+pub async fn drive_with_ui<F, O, E>(
+    future: F,
+    mut events: UnboundedReceiver<ProgressEvent>,
+    mut ui: Ui<O, E>,
+) -> Result<()>
+where
+    F: Future<Output = Result<String>>,
+    O: Write,
+    E: Write,
+{
+    tokio::pin!(future);
+    let mut events_open = true;
+    let mut ticker = tokio::time::interval(Duration::from_millis(80));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    fn label(&self) -> &'static str {
-        match self {
-            Self::Success => "success",
-            Self::Failure { .. } => "failed",
-            Self::Skipped => "skipped",
-            Self::Denied => "denied",
+    let result = loop {
+        tokio::select! {
+            biased;
+            event = events.recv(), if events_open => match event {
+                Some(event) => ui.handle(event).map_err(render_error)?,
+                None => events_open = false,
+            },
+            result = &mut future => break result,
+            _ = ticker.tick() => ui.tick().map_err(render_error)?,
         }
+    };
+
+    events.close();
+    while let Ok(event) = events.try_recv() {
+        ui.handle(event).map_err(render_error)?;
     }
-}
-
-#[derive(Clone, Debug)]
-pub struct EditSnapshot {
-    start_line: usize,
-    before: Vec<(usize, String)>,
-    after: Vec<(usize, String)>,
-    old_text: String,
-    new_text: String,
-    omitted_before: bool,
-    omitted_after: bool,
-}
-
-impl EditSnapshot {
-    /// Capture location and context before the edit tool mutates the file.
-    pub fn capture(cwd: &Path, args: &str) -> Option<Self> {
-        let value: Value = serde_json::from_str(args).ok()?;
-        let path = value.get("path")?.as_str()?;
-        let old_text = value.get("old_text")?.as_str()?.to_owned();
-        let new_text = value.get("new_text")?.as_str()?.to_owned();
-        let path = Path::new(path);
-        let path = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            cwd.join(path)
-        };
-        let source = std::fs::read_to_string(path).ok()?;
-        let mut matches = source.match_indices(&old_text);
-        let (index, _) = matches.next()?;
-        if matches.next().is_some() {
-            return None;
-        }
-
-        let lines: Vec<&str> = source.lines().collect();
-        let start_line = source[..index]
-            .bytes()
-            .filter(|byte| *byte == b'\n')
-            .count()
-            + 1;
-        let old_line_count = old_text.lines().count().max(1);
-        let start_index = start_line.saturating_sub(1);
-        let before_start = start_index.saturating_sub(2);
-        let before = lines[before_start..start_index.min(lines.len())]
-            .iter()
-            .enumerate()
-            .map(|(offset, line)| (before_start + offset + 1, (*line).to_owned()))
-            .collect();
-        let after_start = (start_index + old_line_count).min(lines.len());
-        let after_end = (after_start + 2).min(lines.len());
-        let after = lines[after_start..after_end]
-            .iter()
-            .enumerate()
-            .map(|(offset, line)| (after_start + offset + 1, (*line).to_owned()))
-            .collect();
-
-        Some(Self {
-            start_line,
-            before,
-            after,
-            old_text,
-            new_text,
-            omitted_before: before_start > 0,
-            omitted_after: after_end < lines.len(),
-        })
+    match &result {
+        Ok(output) => ui.finish(Some(output)).map_err(render_error)?,
+        Err(_) => ui.finish(None).map_err(render_error)?,
     }
+    result.map(|_| ())
 }
 
-#[derive(Clone, Debug)]
-pub enum UiEvent {
-    CompletionCall,
-    TextDelta(String),
-    ModelTurnFinished,
-    ToolCall {
-        name: String,
-        internal_call_id: String,
-        args: String,
-        edit_snapshot: Option<EditSnapshot>,
-    },
-    ToolResult {
-        name: String,
-        internal_call_id: String,
-        args: String,
-        result: String,
-        outcome: Outcome,
-    },
-    InvalidToolCall {
-        name: String,
-        args: Option<String>,
-    },
+fn render_error(error: io::Error) -> Error {
+    Error::Message(format!("render UI: {error}"))
 }
 
 /// Stateful renderer. It deliberately uses ordinary stdout/stderr and never
@@ -169,7 +127,7 @@ pub struct Ui<O: Write, E: Write> {
     reuse_cleared_spinner_line: bool,
     has_visible_event: bool,
     turn_had_text: bool,
-    text_ends_with_newline: bool,
+    stdout_ends_with_newline: bool,
     pending_edits: HashMap<String, EditSnapshot>,
     finished: bool,
 }
@@ -186,7 +144,7 @@ impl<O: Write, E: Write> Ui<O, E> {
             reuse_cleared_spinner_line: false,
             has_visible_event: false,
             turn_had_text: false,
-            text_ends_with_newline: true,
+            stdout_ends_with_newline: true,
             pending_edits: HashMap::new(),
             finished: false,
         }
@@ -195,33 +153,21 @@ impl<O: Write, E: Write> Ui<O, E> {
     pub fn handle(&mut self, event: UiEvent) -> io::Result<()> {
         match event {
             UiEvent::CompletionCall => {
-                if self.turn_had_text && !self.text_ends_with_newline {
-                    self.stdout.write_all(b"\n")?;
-                    self.stdout.flush()?;
-                }
+                self.finish_streamed_turn()?;
                 self.turn_had_text = false;
-                self.text_ends_with_newline = true;
+                self.stdout_ends_with_newline = true;
                 self.start_spinner()?;
             }
             UiEvent::TextDelta(delta) => {
                 if !delta.is_empty() {
                     self.stop_spinner()?;
-                    if !self.turn_had_text {
-                        self.begin_visible_event()?;
-                    }
                     self.stdout.write_all(delta.as_bytes())?;
                     self.stdout.flush()?;
                     self.turn_had_text = true;
-                    self.text_ends_with_newline = delta.ends_with('\n');
+                    self.stdout_ends_with_newline = delta.ends_with('\n');
                 }
             }
-            UiEvent::ModelTurnFinished => {
-                if self.turn_had_text && !self.text_ends_with_newline {
-                    self.stdout.write_all(b"\n")?;
-                    self.stdout.flush()?;
-                    self.text_ends_with_newline = true;
-                }
-            }
+            UiEvent::ModelTurnFinished => self.finish_streamed_turn()?,
             UiEvent::ToolCall {
                 name,
                 internal_call_id,
@@ -262,6 +208,16 @@ impl<O: Write, E: Write> Ui<O, E> {
                 )?;
                 self.start_spinner()?;
             }
+            UiEvent::AuthDeviceCode { url, code } => {
+                self.stop_spinner()?;
+                self.begin_visible_event()?;
+                writeln!(self.stderr, "Open {url} and enter code: {code}")?;
+                self.stderr.flush()?;
+            }
+            UiEvent::AuthWaiting => {
+                writeln!(self.stderr, "Waiting for authorization...")?;
+                self.stderr.flush()?;
+            }
         }
         Ok(())
     }
@@ -274,31 +230,37 @@ impl<O: Write, E: Write> Ui<O, E> {
         Ok(())
     }
 
-    /// Clear transient UI and print the final response only when its turn did
-    /// not produce text deltas (some providers only return a final item).
-    pub fn finish(&mut self, fallback: Option<&str>) -> io::Result<()> {
+    /// Clear transient UI and finish a successful response without replaying
+    /// text that was already streamed. The returned output is a fallback for
+    /// providers that emitted no text deltas for the final turn.
+    pub fn finish(&mut self, output: Option<&str>) -> io::Result<()> {
         self.stop_spinner()?;
-        if self.turn_had_text && !self.text_ends_with_newline {
-            self.stdout.write_all(b"\n")?;
-            self.stdout.flush()?;
-            self.text_ends_with_newline = true;
-        }
+        self.finish_streamed_turn()?;
         if !self.turn_had_text
-            && let Some(text) = fallback
+            && let Some(text) = output
             && !text.is_empty()
         {
-            self.begin_visible_event()?;
-            self.stdout.write_all(text.as_bytes())?;
-            if !text.ends_with('\n') {
-                self.stdout.write_all(b"\n")?;
-            }
+            self.stdout.write_all(text.trim_end_matches('\n').as_bytes())?;
+            self.stdout.write_all(b"\n")?;
             self.stdout.flush()?;
         }
         self.finished = true;
         Ok(())
     }
 
+    fn finish_streamed_turn(&mut self) -> io::Result<()> {
+        if self.turn_had_text && !self.stdout_ends_with_newline {
+            self.stdout.write_all(b"\n")?;
+            self.stdout.flush()?;
+            self.stdout_ends_with_newline = true;
+        }
+        Ok(())
+    }
+
     fn start_spinner(&mut self) -> io::Result<()> {
+        // Progress rendering may share a terminal with stdout, so never draw a
+        // spinner on the same row as streamed assistant text.
+        self.finish_streamed_turn()?;
         if !self.stderr_is_tty || self.spinner_visible {
             return Ok(());
         }
@@ -309,11 +271,6 @@ impl<O: Write, E: Write> Ui<O, E> {
 
     fn begin_visible_event(&mut self) -> io::Result<()> {
         if self.stderr_is_tty {
-            if self.turn_had_text && !self.text_ends_with_newline {
-                self.stdout.write_all(b"\n")?;
-                self.stdout.flush()?;
-                self.text_ends_with_newline = true;
-            }
             if self.reuse_cleared_spinner_line {
                 self.reuse_cleared_spinner_line = false;
             } else if self.has_visible_event {
@@ -796,7 +753,7 @@ fn plain_summary(name: &str, args: &str, result: &str, outcome: &Outcome) -> Str
         "{}{}: {}",
         sanitize(name),
         sanitize(&detail),
-        outcome.label()
+        outcome_label(outcome)
     );
     if !outcome.succeeded() {
         let parsed = (name == "bash").then(|| parse_bash_result(result));
@@ -811,6 +768,15 @@ fn plain_summary(name: &str, args: &str, result: &str, outcome: &Outcome) -> Str
         summary.push_str(&sanitize(&reason).replace('\n', " "));
     }
     summary
+}
+
+fn outcome_label(outcome: &Outcome) -> &'static str {
+    match outcome {
+        Outcome::Success => "success",
+        Outcome::Failure { .. } => "failed",
+        Outcome::Skipped => "skipped",
+        Outcome::Denied => "denied",
+    }
 }
 
 fn failure_summary(outcome: &Outcome, result: &str) -> String {
@@ -892,7 +858,7 @@ mod tests {
     }
 
     #[test]
-    fn non_tty_streams_text_and_prints_stable_tool_summary() {
+    fn non_tty_streams_assistant_text_only_to_stdout() {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         {
@@ -915,7 +881,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_intermediate_prose_before_tools() {
+    fn streams_each_assistant_turn_to_stdout() {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         {
@@ -941,10 +907,11 @@ mod tests {
             String::from_utf8(stdout).unwrap(),
             "before the tool\nafter the tool\n"
         );
+        assert!(stderr.is_empty());
     }
 
     #[test]
-    fn fallback_is_printed_when_final_turn_has_no_deltas() {
+    fn final_response_is_printed_when_turn_has_no_deltas() {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let mut ui = Ui::new(&mut stdout, &mut stderr, false, 80);
@@ -952,6 +919,41 @@ mod tests {
         ui.finish(Some("final only")).unwrap();
         drop(ui);
         assert_eq!(String::from_utf8(stdout).unwrap(), "final only\n");
+    }
+
+    #[tokio::test]
+    async fn driver_emits_the_final_response_once() {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let (sender, events) = tokio::sync::mpsc::unbounded_channel();
+        let future = async move {
+            let _ = sender.send(UiEvent::TextDelta("streamed final".into()));
+            Ok("streamed final\n\n".to_owned())
+        };
+        let ui = Ui::new(&mut stdout, &mut stderr, false, 80);
+
+        drive_with_ui(future, events, ui).await.unwrap();
+
+        assert_eq!(String::from_utf8(stdout).unwrap(), "streamed final\n");
+        assert!(stderr.is_empty());
+    }
+
+    #[tokio::test]
+    async fn driver_keeps_partial_stream_on_failure() {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let (sender, events) = tokio::sync::mpsc::unbounded_channel();
+        let future = async move {
+            let _ = sender.send(UiEvent::TextDelta("partial response".into()));
+            Err(Error::Message("persistence failed".into()))
+        };
+        let ui = Ui::new(&mut stdout, &mut stderr, false, 80);
+
+        let result = drive_with_ui(future, events, ui).await;
+
+        assert!(result.is_err());
+        assert_eq!(String::from_utf8(stdout).unwrap(), "partial response\n");
+        assert!(stderr.is_empty());
     }
 
     #[test]
@@ -971,8 +973,10 @@ mod tests {
         .unwrap();
         ui.finish(None).unwrap();
         drop(ui);
+        assert_eq!(String::from_utf8(stdout).unwrap(), "prose\n");
         let rendered = String::from_utf8(stderr).unwrap();
         assert_eq!(rendered.matches("Working...").count(), 2);
+        assert!(!rendered.contains("prose"));
         assert!(rendered.ends_with("\r\x1b[2K"));
     }
 

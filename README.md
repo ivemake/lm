@@ -91,20 +91,20 @@ Session IDs are random UUIDs. Logs contain a versioned header followed by comple
 
 The model selection is resolved from project-over-global configuration on every invocation and parsed internally into separate provider and model values; it is **not pinned to a session**. History is currently replayed without truncation or summarization.
 
-Session updates are locked and atomically replaced. A completed response is printed only after required persistence succeeds. A newly selected session remains current if its initial provider call fails, but no failed turn is appended.
+Session updates are locked and atomically replaced. Assistant text is streamed while the model runs, before required persistence completes. A newly selected session remains current if its initial provider call fails, but no failed turn is appended.
 
 ## Output contract
 
 For an agent invocation:
 
-- `stdout`: final assistant result only, with one terminating newline.
-- `stderr`: model/tool progress, warnings, and errors.
+- `stdout`: assistant response text, streamed incrementally and newline-terminated.
+- `stderr`: tool progress, status messages, warnings, and errors.
 - Exit `0`: success.
 - Exit `1`: configuration, provider, tool-loop, or persistence failure.
 - Exit `2`: invalid CLI syntax.
 - Exit `130`: interrupted invocation.
 
-No response fragments are streamed to stdout. On agent or persistence failure, stdout is empty.
+If an agent, persistence, or output error occurs after streaming starts, stdout may contain a partial or complete assistant response.
 
 ## Default tools
 

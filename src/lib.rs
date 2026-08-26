@@ -4,6 +4,7 @@ pub mod cli;
 pub mod config;
 pub mod context;
 pub mod error;
+pub mod event;
 pub mod oauth;
 pub mod progress;
 pub mod session;

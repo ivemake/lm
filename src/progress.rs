@@ -7,25 +7,25 @@ use rig::{
 };
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::ui::{EditSnapshot, Outcome, UiEvent};
+use crate::event::{EditSnapshot, Outcome, ProgressEvent};
 
-/// A lightweight hook that copies borrowed Rig events into the UI event queue.
+/// A lightweight hook that copies borrowed Rig events into the progress queue.
 /// Sending is synchronous and unbounded so it never delays model streaming.
 #[derive(Clone, Debug)]
 pub struct Progress {
-    sender: UnboundedSender<UiEvent>,
+    sender: UnboundedSender<ProgressEvent>,
     cwd: Arc<PathBuf>,
 }
 
 impl Progress {
-    pub fn new(sender: UnboundedSender<UiEvent>, cwd: PathBuf) -> Self {
+    pub fn new(sender: UnboundedSender<ProgressEvent>, cwd: PathBuf) -> Self {
         Self {
             sender,
             cwd: Arc::new(cwd),
         }
     }
 
-    fn send(&self, event: UiEvent) {
+    fn send(&self, event: ProgressEvent) {
         // The renderer may already have gone away after an interrupt or output
         // error. That must not change the outcome of the agent run.
         let _ = self.sender.send(event);
@@ -35,9 +35,13 @@ impl Progress {
 impl<M: CompletionModel> AgentHook<M> for Progress {
     async fn on_event(&self, _context: &HookContext, event: StepEvent<'_, M>) -> Flow {
         match event {
-            StepEvent::CompletionCall { .. } => self.send(UiEvent::CompletionCall),
-            StepEvent::TextDelta { delta, .. } => self.send(UiEvent::TextDelta(delta.to_owned())),
-            StepEvent::ModelTurnFinished { .. } => self.send(UiEvent::ModelTurnFinished),
+            StepEvent::CompletionCall { .. } => self.send(ProgressEvent::CompletionCall),
+            StepEvent::TextDelta { delta, .. } => {
+                self.send(ProgressEvent::TextDelta(delta.to_owned()))
+            }
+            StepEvent::ModelTurnFinished { .. } => {
+                self.send(ProgressEvent::ModelTurnFinished)
+            }
             StepEvent::ToolCall {
                 tool_name,
                 internal_call_id,
@@ -47,7 +51,7 @@ impl<M: CompletionModel> AgentHook<M> for Progress {
                 let edit_snapshot = (tool_name == "edit")
                     .then(|| EditSnapshot::capture(&self.cwd, args))
                     .flatten();
-                self.send(UiEvent::ToolCall {
+                self.send(ProgressEvent::ToolCall {
                     name: tool_name.to_owned(),
                     internal_call_id: internal_call_id.to_owned(),
                     args: args.to_owned(),
@@ -61,14 +65,14 @@ impl<M: CompletionModel> AgentHook<M> for Progress {
                 result,
                 outcome,
                 ..
-            } => self.send(UiEvent::ToolResult {
+            } => self.send(ProgressEvent::ToolResult {
                 name: tool_name.to_owned(),
                 internal_call_id: internal_call_id.to_owned(),
                 args: args.to_owned(),
                 result: result.to_owned(),
                 outcome: classify(outcome),
             }),
-            StepEvent::InvalidToolCall(context) => self.send(UiEvent::InvalidToolCall {
+            StepEvent::InvalidToolCall(context) => self.send(ProgressEvent::InvalidToolCall {
                 name: context.tool_name.clone(),
                 args: context.args.clone(),
             }),
