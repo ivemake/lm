@@ -218,6 +218,12 @@ impl<O: Write, E: Write> Ui<O, E> {
                 writeln!(self.stderr, "Waiting for authorization...")?;
                 self.stderr.flush()?;
             }
+            UiEvent::Warning(message) => {
+                self.stop_spinner()?;
+                self.begin_visible_event()?;
+                writeln!(self.stderr, "warning: {}", sanitize(&message))?;
+                self.stderr.flush()?;
+            }
         }
         Ok(())
     }
@@ -1073,5 +1079,21 @@ mod tests {
     #[test]
     fn sanitization_removes_terminal_control_sequences() {
         assert_eq!(sanitize("ok\x1b[31mred\x1b[0m\tend"), "okred    end");
+    }
+
+    #[test]
+    fn warnings_are_written_to_stderr() {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut ui = Ui::new(&mut stdout, &mut stderr, false, 80);
+        ui.handle(UiEvent::Warning("sandbox cleanup failed".into()))
+            .unwrap();
+        ui.finish(None).unwrap();
+        drop(ui);
+        assert!(stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(stderr).unwrap(),
+            "warning: sandbox cleanup failed\n"
+        );
     }
 }

@@ -97,6 +97,89 @@ fn project_model_overrides_global_model() {
 }
 
 #[test]
+fn sandbox_config_merges_project_fields_over_global_defaults() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let project = temp.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    assert!(
+        lm(&project, temp.path())
+            .arg("init")
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        lm(&project, temp.path())
+            .args([
+                "config",
+                "--global",
+                "set",
+                "sandbox.image",
+                "custom-alpine",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        lm(&project, temp.path())
+            .args([
+                "config",
+                "--global",
+                "set",
+                "sandbox.network_allowlist",
+                r#"["global.example:443"]"#,
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        lm(&project, temp.path())
+            .args(["config", "set", "sandbox.vcpus", "2"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        lm(&project, temp.path())
+            .args(["config", "set", "sandbox.network_allowlist", "[]"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    for (key, expected) in [
+        ("sandbox.image", "custom-alpine\n"),
+        ("sandbox.memory_mib", "1024\n"),
+        ("sandbox.vcpus", "2\n"),
+        ("sandbox.network_allowlist", "[]\n"),
+    ] {
+        let output = lm(&project, temp.path())
+            .args(["config", "get", key])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "get {key} failed");
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+    }
+}
+
+#[test]
+fn sandbox_enabled_is_not_a_configuration_key() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let output = lm(temp.path(), temp.path())
+        .args(["config", "--global", "set", "sandbox.enabled", "false"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("unknown configuration key \"sandbox.enabled\"")
+    );
+}
+
+#[test]
 fn model_must_be_provider_qualified() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let output = lm(temp.path(), temp.path())

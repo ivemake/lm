@@ -1,5 +1,6 @@
 use std::{
     fmt,
+    net::IpAddr,
     path::{Path, PathBuf},
 };
 
@@ -92,16 +93,94 @@ impl<'de> Deserialize<'de> for ModelSelection {
     }
 }
 
+const DEFAULT_SANDBOX_IMAGE: &str = "alpine";
+const DEFAULT_SANDBOX_MEMORY_MIB: u32 = 1024;
+const DEFAULT_SANDBOX_VCPUS: u8 = 1;
+const MIN_SANDBOX_MEMORY_MIB: u32 = 128;
+const MAX_SANDBOX_MEMORY_MIB: u32 = 32 * 1024;
+const MAX_SANDBOX_VCPUS: u8 = 32;
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_mib: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vcpus: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network_allowlist: Option<Vec<String>>,
+}
+
+impl SandboxConfig {
+    fn is_empty(&self) -> bool {
+        self.image.is_none()
+            && self.memory_mib.is_none()
+            && self.vcpus.is_none()
+            && self.network_allowlist.is_none()
+    }
+
+    fn validate(&self, path: &Path) -> Result<()> {
+        if let Some(image) = &self.image
+            && let Err(message) = validate_sandbox_image(image)
+        {
+            return Err(Error::InvalidSandboxConfig {
+                path: path.to_path_buf(),
+                message,
+            });
+        }
+        if let Some(memory) = self.memory_mib
+            && !(MIN_SANDBOX_MEMORY_MIB..=MAX_SANDBOX_MEMORY_MIB).contains(&memory)
+        {
+            return Err(Error::InvalidSandboxConfig {
+                path: path.to_path_buf(),
+                message: format!(
+                    "sandbox.memory_mib must be between {MIN_SANDBOX_MEMORY_MIB} and {MAX_SANDBOX_MEMORY_MIB}"
+                ),
+            });
+        }
+        if let Some(vcpus) = self.vcpus
+            && !(1..=MAX_SANDBOX_VCPUS).contains(&vcpus)
+        {
+            return Err(Error::InvalidSandboxConfig {
+                path: path.to_path_buf(),
+                message: format!("sandbox.vcpus must be between 1 and {MAX_SANDBOX_VCPUS}"),
+            });
+        }
+        if let Some(rules) = &self.network_allowlist {
+            for rule in rules {
+                validate_network_rule(rule).map_err(|message| Error::InvalidSandboxConfig {
+                    path: path.to_path_buf(),
+                    message: format!("invalid sandbox.network_allowlist rule {rule:?}: {message}"),
+                })?;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelSelection>,
+    #[serde(default, skip_serializing_if = "SandboxConfig::is_empty")]
+    pub sandbox: SandboxConfig,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EffectiveSandboxConfig {
+    pub image: String,
+    pub memory_mib: u32,
+    pub vcpus: u8,
+    pub network_allowlist: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
 pub struct EffectiveConfig {
     pub model: Option<ModelSelection>,
+    pub sandbox: EffectiveSandboxConfig,
 }
 
 #[derive(Clone, Debug)]
@@ -127,15 +206,17 @@ impl ConfigPaths {
 }
 
 pub fn load(path: &Path) -> Result<Config> {
-    match std::fs::read_to_string(path) {
-        Ok(value) if value.trim().is_empty() => Ok(Config::default()),
+    let config = match std::fs::read_to_string(path) {
+        Ok(value) if value.trim().is_empty() => Config::default(),
         Ok(value) => toml::from_str(&value).map_err(|source| Error::InvalidConfig {
             path: path.to_path_buf(),
             source,
-        }),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
-        Err(error) => Err(Error::io("read", path, error)),
-    }
+        })?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Config::default(),
+        Err(error) => return Err(Error::io("read", path, error)),
+    };
+    config.sandbox.validate(path)?;
+    Ok(config)
 }
 
 pub fn effective(paths: &ConfigPaths, context: Option<&Context>) -> Result<EffectiveConfig> {
@@ -147,6 +228,28 @@ pub fn effective(paths: &ConfigPaths, context: Option<&Context>) -> Result<Effec
 
     Ok(EffectiveConfig {
         model: local.model.or(global.model),
+        sandbox: EffectiveSandboxConfig {
+            image: local
+                .sandbox
+                .image
+                .or(global.sandbox.image)
+                .unwrap_or_else(|| DEFAULT_SANDBOX_IMAGE.into()),
+            memory_mib: local
+                .sandbox
+                .memory_mib
+                .or(global.sandbox.memory_mib)
+                .unwrap_or(DEFAULT_SANDBOX_MEMORY_MIB),
+            vcpus: local
+                .sandbox
+                .vcpus
+                .or(global.sandbox.vcpus)
+                .unwrap_or(DEFAULT_SANDBOX_VCPUS),
+            network_allowlist: local
+                .sandbox
+                .network_allowlist
+                .or(global.sandbox.network_allowlist)
+                .unwrap_or_default(),
+        },
     })
 }
 
@@ -183,6 +286,12 @@ pub fn get(
             .model
             .map(|selection| selection.to_string())
             .ok_or(Error::ModelNotConfigured),
+        "sandbox.image" => Ok(config.sandbox.image),
+        "sandbox.memory_mib" => Ok(config.sandbox.memory_mib.to_string()),
+        "sandbox.vcpus" => Ok(config.sandbox.vcpus.to_string()),
+        "sandbox.network_allowlist" => Ok(format_string_array(
+            &config.sandbox.network_allowlist,
+        )),
         _ => Err(unknown_key(key)),
     }
 }
@@ -190,6 +299,14 @@ pub fn get(
 fn value(config: &Config, key: &str) -> Result<Option<String>> {
     match key {
         "model" => Ok(config.model.as_ref().map(ToString::to_string)),
+        "sandbox.image" => Ok(config.sandbox.image.clone()),
+        "sandbox.memory_mib" => Ok(config.sandbox.memory_mib.map(|value| value.to_string())),
+        "sandbox.vcpus" => Ok(config.sandbox.vcpus.map(|value| value.to_string())),
+        "sandbox.network_allowlist" => Ok(config
+            .sandbox
+            .network_allowlist
+            .as_ref()
+            .map(|rules| format_string_array(rules))),
         _ => Err(unknown_key(key)),
     }
 }
@@ -204,6 +321,43 @@ pub fn set(config: &mut Config, key: &str, raw_value: &str) -> Result<()> {
 
     match key {
         "model" => config.model = Some(ModelSelection::parse(value)?),
+        "sandbox.image" => {
+            validate_sandbox_image(value).map_err(Error::Message)?;
+            config.sandbox.image = Some(value.to_owned());
+        }
+        "sandbox.memory_mib" => {
+            let memory = value.parse::<u32>().map_err(|_| {
+                Error::Message("sandbox.memory_mib must be an integer".into())
+            })?;
+            if !(MIN_SANDBOX_MEMORY_MIB..=MAX_SANDBOX_MEMORY_MIB).contains(&memory) {
+                return Err(Error::Message(format!(
+                    "sandbox.memory_mib must be between {MIN_SANDBOX_MEMORY_MIB} and {MAX_SANDBOX_MEMORY_MIB}"
+                )));
+            }
+            config.sandbox.memory_mib = Some(memory);
+        }
+        "sandbox.vcpus" => {
+            let vcpus = value
+                .parse::<u8>()
+                .map_err(|_| Error::Message("sandbox.vcpus must be an integer".into()))?;
+            if !(1..=MAX_SANDBOX_VCPUS).contains(&vcpus) {
+                return Err(Error::Message(format!(
+                    "sandbox.vcpus must be between 1 and {MAX_SANDBOX_VCPUS}"
+                )));
+            }
+            config.sandbox.vcpus = Some(vcpus);
+        }
+        "sandbox.network_allowlist" => {
+            let rules = parse_string_array(value)?;
+            for rule in &rules {
+                validate_network_rule(rule).map_err(|message| {
+                    Error::Message(format!(
+                        "invalid sandbox.network_allowlist rule {rule:?}: {message}"
+                    ))
+                })?;
+            }
+            config.sandbox.network_allowlist = Some(rules);
+        }
         _ => return Err(unknown_key(key)),
     }
     Ok(())
@@ -211,8 +365,145 @@ pub fn set(config: &mut Config, key: &str, raw_value: &str) -> Result<()> {
 
 fn unknown_key(key: &str) -> Error {
     Error::Message(format!(
-        "unknown configuration key {key:?}; expected `model`"
+        "unknown configuration key {key:?}; expected `model`, `sandbox.image`, `sandbox.memory_mib`, `sandbox.vcpus`, or `sandbox.network_allowlist`"
     ))
+}
+
+fn validate_sandbox_image(image: &str) -> std::result::Result<(), String> {
+    if image.trim().is_empty() || image.chars().any(char::is_whitespace) {
+        return Err("sandbox.image must be non-empty and contain no whitespace".into());
+    }
+    if image == "."
+        || image == ".."
+        || image.starts_with('/')
+        || image.starts_with("./")
+        || image.starts_with("../")
+    {
+        return Err(
+            "sandbox.image must be an OCI image reference; host filesystem paths are not allowed"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StringArrayValue {
+    value: Vec<String>,
+}
+
+fn parse_string_array(value: &str) -> Result<Vec<String>> {
+    let encoded = format!("value = {value}");
+    toml::from_str::<StringArrayValue>(&encoded)
+        .map(|parsed| parsed.value)
+        .map_err(|_| {
+            Error::Message(
+                "sandbox.network_allowlist must be a TOML array of strings, for example `[\"example.com:443\"]`"
+                    .into(),
+            )
+        })
+}
+
+fn format_string_array(values: &[String]) -> String {
+    serde_json::to_string(values).expect("serializing strings cannot fail")
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct NetworkAllowRule {
+    pub host: String,
+    pub wildcard: bool,
+    pub port: Option<u16>,
+    pub is_ip: bool,
+}
+
+pub(crate) fn parse_network_allow_rule(
+    rule: &str,
+) -> std::result::Result<NetworkAllowRule, String> {
+    if rule.is_empty() {
+        return Err("rule cannot be empty".into());
+    }
+    if rule.trim() != rule || rule.chars().any(char::is_whitespace) {
+        return Err("whitespace is not allowed".into());
+    }
+    if rule.contains("//") || rule.contains('/') || rule.contains('@') {
+        return Err("use a hostname or IP with an optional port, not a URL".into());
+    }
+
+    let (host, port) = split_network_rule(rule)?;
+    let port = port
+        .map(|port| {
+            port.parse::<u16>()
+                .ok()
+                .filter(|port| *port != 0)
+                .ok_or_else(|| "port must be between 1 and 65535".to_owned())
+        })
+        .transpose()?;
+
+    let suffix = host.strip_prefix("*.");
+    let wildcard = suffix.is_some();
+    let host = suffix.unwrap_or(host);
+    let is_ip = host.parse::<IpAddr>().is_ok();
+    if wildcard && is_ip {
+        return Err("wildcards cannot be used with IP addresses".into());
+    }
+    if !is_ip {
+        validate_dns_name(host)?;
+    }
+    Ok(NetworkAllowRule {
+        host: host.to_ascii_lowercase(),
+        wildcard,
+        port,
+        is_ip,
+    })
+}
+
+fn validate_network_rule(rule: &str) -> std::result::Result<(), String> {
+    parse_network_allow_rule(rule).map(|_| ())
+}
+
+fn split_network_rule(rule: &str) -> std::result::Result<(&str, Option<&str>), String> {
+    if let Some(rest) = rule.strip_prefix('[') {
+        let (host, suffix) = rest
+            .split_once(']')
+            .ok_or_else(|| "unterminated bracketed IPv6 address".to_owned())?;
+        host.parse::<std::net::Ipv6Addr>()
+            .map_err(|_| "invalid IPv6 address".to_owned())?;
+        return if suffix.is_empty() {
+            Ok((host, None))
+        } else if let Some(port) = suffix.strip_prefix(':') {
+            Ok((host, Some(port)))
+        } else {
+            Err("unexpected text after bracketed IPv6 address".into())
+        };
+    }
+    if rule.parse::<IpAddr>().is_ok() {
+        return Ok((rule, None));
+    }
+    match rule.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') => Ok((host, Some(port))),
+        Some(_) => Err("IPv6 addresses with ports must use `[address]:port`".into()),
+        None => Ok((rule, None)),
+    }
+}
+
+fn validate_dns_name(host: &str) -> std::result::Result<(), String> {
+    if host.is_empty() || host.len() > 253 || host.ends_with('.') {
+        return Err("invalid DNS hostname".into());
+    }
+    for label in host.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return Err("invalid DNS hostname".into());
+        }
+    }
+    Ok(())
 }
 
 pub fn save(path: &Path, config: &Config) -> Result<()> {
@@ -312,6 +603,7 @@ mod tests {
             &paths.global,
             &Config {
                 model: Some(ModelSelection::parse("openai/global-model").unwrap()),
+                sandbox: SandboxConfig::default(),
             },
         )
         .unwrap();
@@ -321,6 +613,7 @@ mod tests {
             &context.config_path(),
             &Config {
                 model: Some(ModelSelection::parse("codex/local-model").unwrap()),
+                sandbox: SandboxConfig::default(),
             },
         )
         .unwrap();
@@ -333,5 +626,94 @@ mod tests {
                 model: "local-model".into(),
             })
         );
+    }
+
+    #[test]
+    fn sandbox_defaults_and_merges_fields() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let paths = ConfigPaths {
+            global: temp.path().join("global.toml"),
+        };
+        std::fs::write(
+            &paths.global,
+            "[sandbox]\nimage = \"global-image\"\nmemory_mib = 2048\nnetwork_allowlist = [\"global.example:443\"]\n",
+        )
+        .unwrap();
+        let context = Context::at(temp.path().join("project"));
+        std::fs::create_dir_all(&context.lm_dir).unwrap();
+        std::fs::write(
+            context.config_path(),
+            "[sandbox]\nvcpus = 2\nnetwork_allowlist = []\n",
+        )
+        .unwrap();
+
+        let merged = effective(&paths, Some(&context)).unwrap();
+        assert_eq!(
+            merged.sandbox,
+            EffectiveSandboxConfig {
+                image: "global-image".into(),
+                memory_mib: 2048,
+                vcpus: 2,
+                network_allowlist: Vec::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn sandbox_has_alpine_and_deny_all_defaults() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let merged = effective(
+            &ConfigPaths {
+                global: temp.path().join("missing.toml"),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(merged.sandbox.image, "alpine");
+        assert_eq!(merged.sandbox.memory_mib, 1024);
+        assert_eq!(merged.sandbox.vcpus, 1);
+        assert!(merged.sandbox.network_allowlist.is_empty());
+    }
+
+    #[test]
+    fn rejects_host_paths_as_sandbox_images() {
+        for image in ["/", ".", "..", "./rootfs", "../rootfs"] {
+            assert!(
+                set(&mut Config::default(), "sandbox.image", image).is_err(),
+                "accepted {image:?}"
+            );
+        }
+        set(
+            &mut Config::default(),
+            "sandbox.image",
+            "mirror.gcr.io/library/alpine:latest",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn validates_and_formats_network_allowlist() {
+        let mut config = Config::default();
+        set(
+            &mut config,
+            "sandbox.network_allowlist",
+            r#"["example.com:443", "*.example.org", "[2001:db8::1]:8443"]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            value(&config, "sandbox.network_allowlist").unwrap(),
+            Some(r#"["example.com:443","*.example.org","[2001:db8::1]:8443"]"#.into())
+        );
+        for invalid in [
+            r#"["https://example.com"]"#,
+            r#"["foo.*.example.com"]"#,
+            r#"["example.com:0"]"#,
+            r#"["example.com/path"]"#,
+        ] {
+            assert!(
+                set(&mut Config::default(), "sandbox.network_allowlist", invalid).is_err(),
+                "accepted {invalid}"
+            );
+        }
     }
 }

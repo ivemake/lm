@@ -22,6 +22,12 @@ pub enum Error {
         source: toml::de::Error,
     },
 
+    #[error("invalid sandbox configuration in {path}: {message}")]
+    InvalidSandboxConfig { path: PathBuf, message: String },
+
+    #[error("sandbox failed: {0}")]
+    Sandbox(String),
+
     #[error("invalid session log {path}: {message}")]
     InvalidSession { path: PathBuf, message: String },
 

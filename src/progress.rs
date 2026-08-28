@@ -1,5 +1,3 @@
-use std::{path::PathBuf, sync::Arc};
-
 use rig::{
     agent::{AgentHook, Flow, HookContext, StepEvent, StepEventKind},
     completion::CompletionModel,
@@ -7,22 +5,22 @@ use rig::{
 };
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::event::{EditSnapshot, Outcome, ProgressEvent};
+use crate::{
+    event::{EditSnapshot, Outcome, ProgressEvent},
+    sandbox::SandboxTurn,
+};
 
-/// A lightweight hook that copies borrowed Rig events into the progress queue.
-/// Sending is synchronous and unbounded so it never delays model streaming.
+/// Copies borrowed Rig events into the progress queue. Edit calls also read
+/// pre-edit context through the sandbox before the tool mutates the file.
 #[derive(Clone, Debug)]
 pub struct Progress {
     sender: UnboundedSender<ProgressEvent>,
-    cwd: Arc<PathBuf>,
+    sandbox: SandboxTurn,
 }
 
 impl Progress {
-    pub fn new(sender: UnboundedSender<ProgressEvent>, cwd: PathBuf) -> Self {
-        Self {
-            sender,
-            cwd: Arc::new(cwd),
-        }
+    pub fn new(sender: UnboundedSender<ProgressEvent>, sandbox: SandboxTurn) -> Self {
+        Self { sender, sandbox }
     }
 
     fn send(&self, event: ProgressEvent) {
@@ -48,9 +46,11 @@ impl<M: CompletionModel> AgentHook<M> for Progress {
                 args,
                 ..
             } => {
-                let edit_snapshot = (tool_name == "edit")
-                    .then(|| EditSnapshot::capture(&self.cwd, args))
-                    .flatten();
+                let edit_snapshot = if tool_name == "edit" {
+                    capture_edit_snapshot(&self.sandbox, args).await
+                } else {
+                    None
+                };
                 self.send(ProgressEvent::ToolCall {
                     name: tool_name.to_owned(),
                     internal_call_id: internal_call_id.to_owned(),
@@ -92,6 +92,22 @@ impl<M: CompletionModel> AgentHook<M> for Progress {
                 | StepEventKind::InvalidToolCall
         )
     }
+}
+
+async fn capture_edit_snapshot(sandbox: &SandboxTurn, args: &str) -> Option<EditSnapshot> {
+    let value: serde_json::Value = serde_json::from_str(args).ok()?;
+    let raw_path = value.get("path")?.as_str()?;
+    let path = sandbox.resolve(raw_path).ok()?;
+    let metadata = sandbox.stat(&path, true).await.ok()?;
+    if !metadata.is_file || metadata.size > 32 * 1024 * 1024 {
+        return None;
+    }
+    let bytes = sandbox
+        .read_bytes_limited(&path, 32 * 1024 * 1024)
+        .await
+        .ok()?;
+    let source = String::from_utf8(bytes).ok()?;
+    EditSnapshot::from_source(args, &source)
 }
 
 fn classify(outcome: &ToolOutcome) -> Outcome {

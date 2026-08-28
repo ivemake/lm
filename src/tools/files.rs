@@ -1,12 +1,12 @@
-use std::{
-    io::{BufRead, BufReader, Write as _},
-    path::{Path, PathBuf},
-};
+use std::path::Path;
 
 use serde::Deserialize;
 
+use crate::sandbox::SandboxTurn;
+
 const MAX_READ_LINES: usize = 2_000;
 const MAX_READ_BYTES: usize = 50 * 1024;
+const MAX_EDIT_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct ReadArgs {
@@ -38,16 +38,10 @@ pub struct EditArgs {
     pub new_text: String,
 }
 
-pub fn resolve(cwd: &Path, raw: &str) -> PathBuf {
-    let path = Path::new(raw);
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        cwd.join(path)
-    }
-}
-
-pub fn read(cwd: &Path, args: ReadArgs) -> std::result::Result<String, String> {
+pub async fn read(
+    sandbox: &SandboxTurn,
+    args: ReadArgs,
+) -> std::result::Result<String, String> {
     if args.offset == 0 {
         return Err("offset must be at least 1".into());
     }
@@ -55,124 +49,125 @@ pub fn read(cwd: &Path, args: ReadArgs) -> std::result::Result<String, String> {
         return Err("limit must be at least 1".into());
     }
 
-    let path = resolve(cwd, &args.path);
-    let metadata =
-        std::fs::metadata(&path).map_err(|error| format!("inspect {}: {error}", path.display()))?;
-    if !metadata.file_type().is_file() {
+    let path = sandbox.resolve(&args.path)?;
+    let metadata = sandbox
+        .stat(&path, true)
+        .await
+        .map_err(|error| format!("inspect {}: {error}", path.display()))?;
+    if !metadata.is_file {
         return Err(format!("{} is not a regular text file", path.display()));
     }
-    let file =
-        std::fs::File::open(&path).map_err(|error| format!("read {}: {error}", path.display()))?;
-    let mut reader = BufReader::new(file);
-    let mut line_number = 1usize;
-    while line_number < args.offset {
-        let line = consume_line(&mut reader, None)
-            .map_err(|error| format!("read {}: {error}", path.display()))?;
-        if !line.had_data {
-            return Ok(format!(
-                "[offset {} is past end of file ({} lines)]",
-                args.offset,
-                line_number - 1
+    let mut collector = ReadCollector::new(args.offset, args.limit.min(MAX_READ_LINES));
+    sandbox
+        .read_chunks(&path, |chunk| collector.consume(chunk))
+        .await
+        .map_err(|error| format!("read {}: {error}", path.display()))?;
+    collector.finish(&path)
+}
+
+struct ReadCollector {
+    offset: usize,
+    requested: usize,
+    line_number: usize,
+    skipped_partial_line: bool,
+    taken: usize,
+    bytes: Vec<u8>,
+    byte_truncated: bool,
+    more_lines: bool,
+}
+
+impl ReadCollector {
+    fn new(offset: usize, requested: usize) -> Self {
+        Self {
+            offset,
+            requested,
+            line_number: 1,
+            skipped_partial_line: false,
+            taken: 0,
+            bytes: Vec::with_capacity(MAX_READ_BYTES.min(8 * 1024)),
+            byte_truncated: false,
+            more_lines: false,
+        }
+    }
+
+    fn consume(&mut self, chunk: &[u8]) -> bool {
+        for &byte in chunk {
+            if self.line_number < self.offset {
+                self.skipped_partial_line = true;
+                if byte == b'\n' {
+                    self.line_number += 1;
+                    self.skipped_partial_line = false;
+                }
+                continue;
+            }
+            if self.taken == self.requested {
+                self.more_lines = true;
+                return false;
+            }
+            if self.bytes.len() == MAX_READ_BYTES {
+                self.byte_truncated = true;
+                return false;
+            }
+            self.bytes.push(byte);
+            if byte == b'\n' {
+                self.taken += 1;
+                self.line_number += 1;
+            }
+        }
+        true
+    }
+
+    fn finish(mut self, path: &Path) -> std::result::Result<String, String> {
+        if self.line_number < self.offset {
+            if self.skipped_partial_line {
+                self.line_number += 1;
+            }
+            if self.line_number < self.offset {
+                return Ok(format!(
+                    "[offset {} is past end of file ({} lines)]",
+                    self.offset,
+                    self.line_number - 1
+                ));
+            }
+        }
+
+        let text = match String::from_utf8(self.bytes) {
+            Ok(text) => text,
+            Err(error) if self.byte_truncated && error.utf8_error().error_len().is_none() => {
+                let valid = error.utf8_error().valid_up_to();
+                String::from_utf8(error.into_bytes()[..valid].to_vec())
+                    .expect("valid UTF-8 prefix reported by the standard library")
+            }
+            Err(_) => return Err(format!("{} is not valid UTF-8 text", path.display())),
+        };
+        let mut output = text;
+        if self.byte_truncated {
+            if !output.ends_with('\n') {
+                output.push('\n');
+            }
+            output.push_str(&format!(
+                "[truncated within line {}; remaining bytes of that line were not returned]",
+                self.offset + self.taken
+            ));
+        } else if self.more_lines {
+            if !output.ends_with('\n') {
+                output.push('\n');
+            }
+            output.push_str(&format!(
+                "[truncated; continue with offset {}]",
+                self.offset + self.taken
             ));
         }
-        line_number += 1;
-    }
-
-    let requested = args.limit.min(MAX_READ_LINES);
-    let mut bytes = Vec::with_capacity(MAX_READ_BYTES.min(8 * 1024));
-    let mut taken = 0usize;
-    let mut byte_truncated = false;
-    while taken < requested {
-        let line = consume_line(&mut reader, Some(&mut bytes))
-            .map_err(|error| format!("read {}: {error}", path.display()))?;
-        if !line.had_data {
-            break;
-        }
-        taken += 1;
-        if line.overflow {
-            byte_truncated = true;
-            break;
-        }
-        if !line.ended_with_newline {
-            break;
-        }
-    }
-
-    let more_lines = !byte_truncated
-        && taken == requested
-        && !reader
-            .fill_buf()
-            .map_err(|error| format!("read {}: {error}", path.display()))?
-            .is_empty();
-    let text = match String::from_utf8(bytes) {
-        Ok(text) => text,
-        Err(error) if byte_truncated && error.utf8_error().error_len().is_none() => {
-            let valid = error.utf8_error().valid_up_to();
-            String::from_utf8(error.into_bytes()[..valid].to_vec())
-                .expect("valid UTF-8 prefix reported by the standard library")
-        }
-        Err(_) => return Err(format!("{} is not valid UTF-8 text", path.display())),
-    };
-    let mut output = text;
-    if byte_truncated {
-        if !output.ends_with('\n') {
-            output.push('\n');
-        }
-        output.push_str(&format!(
-            "[truncated within line {}; remaining bytes of that line were not returned]",
-            args.offset + taken.saturating_sub(1)
-        ));
-    } else if more_lines {
-        if !output.ends_with('\n') {
-            output.push('\n');
-        }
-        output.push_str(&format!(
-            "[truncated; continue with offset {}]",
-            args.offset + taken
-        ));
-    }
-    Ok(output)
-}
-
-#[derive(Default)]
-struct ConsumedLine {
-    had_data: bool,
-    ended_with_newline: bool,
-    overflow: bool,
-}
-
-fn consume_line<R: BufRead>(
-    reader: &mut R,
-    mut output: Option<&mut Vec<u8>>,
-) -> std::io::Result<ConsumedLine> {
-    let mut consumed = ConsumedLine::default();
-    loop {
-        let available = reader.fill_buf()?;
-        if available.is_empty() {
-            return Ok(consumed);
-        }
-        consumed.had_data = true;
-        let length = available
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .map_or(available.len(), |index| index + 1);
-        if let Some(output) = output.as_deref_mut() {
-            let remaining = MAX_READ_BYTES.saturating_sub(output.len());
-            let keep = remaining.min(length);
-            output.extend_from_slice(&available[..keep]);
-            consumed.overflow |= keep < length;
-        }
-        consumed.ended_with_newline = available[length - 1] == b'\n';
-        reader.consume(length);
-        if consumed.overflow || consumed.ended_with_newline {
-            return Ok(consumed);
-        }
+        Ok(output)
     }
 }
 
-pub fn write(cwd: &Path, args: WriteArgs) -> std::result::Result<String, String> {
-    let path = resolve(cwd, &args.path);
-    atomic_write(&path, args.content.as_bytes())?;
+pub async fn write(
+    sandbox: &SandboxTurn,
+    args: WriteArgs,
+) -> std::result::Result<String, String> {
+    let path = sandbox.resolve(&args.path)?;
+    atomic_write(sandbox, &path, args.content.as_bytes()).await?;
     Ok(format!(
         "wrote {} bytes to {}",
         args.content.len(),
@@ -180,13 +175,32 @@ pub fn write(cwd: &Path, args: WriteArgs) -> std::result::Result<String, String>
     ))
 }
 
-pub fn edit(cwd: &Path, args: EditArgs) -> std::result::Result<String, String> {
+pub async fn edit(
+    sandbox: &SandboxTurn,
+    args: EditArgs,
+) -> std::result::Result<String, String> {
     if args.old_text.is_empty() {
         return Err("old_text cannot be empty".into());
     }
-    let path = resolve(cwd, &args.path);
-    let bytes =
-        std::fs::read(&path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    let path = sandbox.resolve(&args.path)?;
+    let metadata = sandbox
+        .stat(&path, true)
+        .await
+        .map_err(|error| format!("inspect {}: {error}", path.display()))?;
+    if !metadata.is_file {
+        return Err(format!("{} is not a regular text file", path.display()));
+    }
+    if metadata.size > MAX_EDIT_BYTES {
+        return Err(format!(
+            "{} is too large to edit (maximum {} MiB)",
+            path.display(),
+            MAX_EDIT_BYTES / (1024 * 1024)
+        ));
+    }
+    let bytes = sandbox
+        .read_bytes_limited(&path, MAX_EDIT_BYTES as usize)
+        .await
+        .map_err(|error| format!("read {}: {error}", path.display()))?;
     let text = String::from_utf8(bytes)
         .map_err(|_| format!("{} is not valid UTF-8 text", path.display()))?;
     let matches: Vec<_> = text
@@ -201,7 +215,7 @@ pub fn edit(cwd: &Path, args: EditArgs) -> std::result::Result<String, String> {
             updated.push_str(&text[..*index]);
             updated.push_str(&args.new_text);
             updated.push_str(&text[*index + args.old_text.len()..]);
-            atomic_write(&path, updated.as_bytes())?;
+            atomic_write(sandbox, &path, updated.as_bytes()).await?;
             Ok(format!("updated {}", args.path))
         }
         _ => Err(format!(
@@ -211,36 +225,47 @@ pub fn edit(cwd: &Path, args: EditArgs) -> std::result::Result<String, String> {
     }
 }
 
-fn atomic_write(path: &Path, contents: &[u8]) -> std::result::Result<(), String> {
+async fn atomic_write(
+    sandbox: &SandboxTurn,
+    path: &Path,
+    contents: &[u8],
+) -> std::result::Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| format!("invalid path {}", path.display()))?;
     let temporary = parent.join(format!(".lm-write-{}.tmp", uuid::Uuid::new_v4()));
-    let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)
+    let existing_mode = sandbox
+        .stat(path, false)
+        .await
+        .ok()
+        .filter(|metadata| metadata.is_file)
+        .map(|metadata| metadata.mode & 0o7777);
+
+    let result = async {
+        sandbox
+            .write_bytes(&temporary, contents)
+            .await
             .map_err(|error| format!("create {}: {error}", temporary.display()))?;
-        if let Ok(metadata) = std::fs::symlink_metadata(path)
-            && metadata.file_type().is_file()
-        {
-            file.set_permissions(metadata.permissions())
+        if let Some(mode) = existing_mode {
+            sandbox
+                .set_mode(&temporary, mode)
+                .await
                 .map_err(|error| format!("set permissions on {}: {error}", temporary.display()))?;
         }
-        file.write_all(contents)
-            .map_err(|error| format!("write {}: {error}", temporary.display()))?;
-        file.sync_all()
+        sandbox
+            .sync_filesystem()
+            .await
             .map_err(|error| format!("flush {}: {error}", temporary.display()))?;
-        std::fs::rename(&temporary, path)
+        sandbox
+            .rename(&temporary, path)
+            .await
             .map_err(|error| format!("replace {}: {error}", path.display()))?;
-        if let Ok(directory) = std::fs::File::open(parent) {
-            let _ = directory.sync_all();
-        }
+        let _ = sandbox.sync_filesystem().await;
         Ok(())
-    })();
+    }
+    .await;
     if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
+        sandbox.remove_file(&temporary).await;
     }
     result
 }
@@ -249,51 +274,57 @@ fn atomic_write(path: &Path, contents: &[u8]) -> std::result::Result<(), String>
 mod tests {
     use super::*;
 
-    #[test]
-    fn edit_requires_one_match() {
+    #[tokio::test]
+    async fn edit_requires_one_match() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         std::fs::write(temp.path().join("file"), "one two one").unwrap();
+        let sandbox = SandboxTurn::for_test(temp.path());
         let result = edit(
-            temp.path(),
+            &sandbox,
             EditArgs {
                 path: "file".into(),
                 old_text: "one".into(),
                 new_text: "1".into(),
             },
-        );
+        )
+        .await;
         assert!(result.unwrap_err().contains("2 locations"));
     }
 
-    #[test]
-    fn oversized_line_is_bounded_without_false_continuation() {
+    #[tokio::test]
+    async fn oversized_line_is_bounded_without_false_continuation() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         std::fs::write(temp.path().join("file"), vec![b'x'; MAX_READ_BYTES * 2]).unwrap();
+        let sandbox = SandboxTurn::for_test(temp.path());
         let result = read(
-            temp.path(),
+            &sandbox,
             ReadArgs {
                 path: "file".into(),
                 offset: 1,
                 limit: 1,
             },
         )
+        .await
         .unwrap();
         assert!(result.len() < MAX_READ_BYTES + 100);
         assert!(result.contains("truncated within line 1"));
         assert!(!result.contains("continue with offset"));
     }
 
-    #[test]
-    fn read_supports_line_offsets() {
+    #[tokio::test]
+    async fn read_supports_line_offsets() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         std::fs::write(temp.path().join("file"), "a\nb\nc\n").unwrap();
+        let sandbox = SandboxTurn::for_test(temp.path());
         let result = read(
-            temp.path(),
+            &sandbox,
             ReadArgs {
                 path: "file".into(),
                 offset: 2,
                 limit: 1,
             },
         )
+        .await
         .unwrap();
         assert_eq!(result, "b\n[truncated; continue with offset 3]");
     }

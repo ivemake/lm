@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use serde_json::Value;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,19 +26,12 @@ pub struct EditSnapshot {
 }
 
 impl EditSnapshot {
-    /// Capture location and context before the edit tool mutates the file.
-    pub fn capture(cwd: &Path, args: &str) -> Option<Self> {
+    /// Build location and context from source captured inside the sandbox
+    /// before the edit tool mutates the file.
+    pub fn from_source(args: &str, source: &str) -> Option<Self> {
         let value: Value = serde_json::from_str(args).ok()?;
-        let path = value.get("path")?.as_str()?;
         let old_text = value.get("old_text")?.as_str()?.to_owned();
         let new_text = value.get("new_text")?.as_str()?.to_owned();
-        let path = Path::new(path);
-        let path = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            cwd.join(path)
-        };
-        let source = std::fs::read_to_string(path).ok()?;
         let mut matches = source.match_indices(&old_text);
         let (index, _) = matches.next()?;
         if matches.next().is_some() {
@@ -108,4 +99,5 @@ pub enum ProgressEvent {
         code: String,
     },
     AuthWaiting,
+    Warning(String),
 }

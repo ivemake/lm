@@ -1,7 +1,7 @@
 pub mod bash;
 pub mod files;
 
-use std::{fmt, path::PathBuf};
+use std::fmt;
 
 use rig::tool::{Tool, ToolDyn};
 use serde_json::json;
@@ -10,6 +10,7 @@ use self::{
     bash::{BashArgs, run as run_bash},
     files::{EditArgs, ReadArgs, WriteArgs},
 };
+use crate::sandbox::SandboxTurn;
 
 #[derive(Debug)]
 pub struct ToolError(String);
@@ -24,7 +25,7 @@ impl std::error::Error for ToolError {}
 
 #[derive(Clone)]
 struct ReadTool {
-    cwd: PathBuf,
+    sandbox: SandboxTurn,
 }
 
 impl Tool for ReadTool {
@@ -51,13 +52,13 @@ impl Tool for ReadTool {
     }
 
     async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
-        files::read(&self.cwd, args).map_err(ToolError)
+        files::read(&self.sandbox, args).await.map_err(ToolError)
     }
 }
 
 #[derive(Clone)]
 struct WriteTool {
-    cwd: PathBuf,
+    sandbox: SandboxTurn,
 }
 
 impl Tool for WriteTool {
@@ -83,13 +84,13 @@ impl Tool for WriteTool {
     }
 
     async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
-        files::write(&self.cwd, args).map_err(ToolError)
+        files::write(&self.sandbox, args).await.map_err(ToolError)
     }
 }
 
 #[derive(Clone)]
 struct EditTool {
-    cwd: PathBuf,
+    sandbox: SandboxTurn,
 }
 
 impl Tool for EditTool {
@@ -116,13 +117,13 @@ impl Tool for EditTool {
     }
 
     async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
-        files::edit(&self.cwd, args).map_err(ToolError)
+        files::edit(&self.sandbox, args).await.map_err(ToolError)
     }
 }
 
 #[derive(Clone)]
 struct BashTool {
-    cwd: PathBuf,
+    sandbox: SandboxTurn,
 }
 
 impl Tool for BashTool {
@@ -132,7 +133,7 @@ impl Tool for BashTool {
     type Output = String;
 
     fn description(&self) -> String {
-        "Execute a command with /bin/sh -lc in the invocation directory. Output is bounded and the process group is killed on timeout.".into()
+        "Execute a command with Alpine /bin/sh -lc in the sandbox invocation directory. Output is bounded and the guest process is killed on timeout.".into()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -148,15 +149,21 @@ impl Tool for BashTool {
     }
 
     async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
-        run_bash(&self.cwd, args).await.map_err(ToolError)
+        run_bash(&self.sandbox, args).await.map_err(ToolError)
     }
 }
 
-pub fn default_tools(cwd: PathBuf) -> Vec<Box<dyn ToolDyn>> {
+pub fn default_tools(sandbox: SandboxTurn) -> Vec<Box<dyn ToolDyn>> {
     vec![
-        Box::new(ReadTool { cwd: cwd.clone() }),
-        Box::new(WriteTool { cwd: cwd.clone() }),
-        Box::new(EditTool { cwd: cwd.clone() }),
-        Box::new(BashTool { cwd }),
+        Box::new(ReadTool {
+            sandbox: sandbox.clone(),
+        }),
+        Box::new(WriteTool {
+            sandbox: sandbox.clone(),
+        }),
+        Box::new(EditTool {
+            sandbox: sandbox.clone(),
+        }),
+        Box::new(BashTool { sandbox }),
     ]
 }

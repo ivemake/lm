@@ -7,6 +7,7 @@ pub mod error;
 pub mod event;
 pub mod oauth;
 pub mod progress;
+pub mod sandbox;
 pub mod session;
 pub mod tools;
 pub mod ui;

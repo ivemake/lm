@@ -1,0 +1,668 @@
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use microsandbox::{ExecControl, ExecEvent, NetworkPolicy, Sandbox};
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+use crate::{
+    config::{EffectiveSandboxConfig, parse_network_allow_rule},
+    error::{Error, Result},
+};
+
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone)]
+pub struct SandboxTurn {
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for SandboxTurn {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SandboxTurn")
+            .field("cwd", &self.inner.cwd)
+            .field("stopped", &self.inner.stopped.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+struct Inner {
+    runtime: Runtime,
+    cwd: PathBuf,
+    active_exec: Mutex<Option<ExecControl>>,
+    shutdown_lock: Mutex<()>,
+    stopped: AtomicBool,
+}
+
+enum Runtime {
+    Microsandbox(Sandbox),
+    #[cfg(test)]
+    Host,
+}
+
+#[derive(Debug)]
+pub(crate) struct CommandOutput {
+    pub code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+}
+
+#[derive(Debug)]
+pub(crate) enum CommandError {
+    Timeout,
+    Message(String),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FileMetadata {
+    pub is_file: bool,
+    pub mode: u32,
+    pub size: u64,
+}
+
+impl SandboxTurn {
+    pub async fn start(
+        config: &EffectiveSandboxConfig,
+        workspace_root: &Path,
+        cwd: &Path,
+    ) -> Result<Self> {
+        if microsandbox::default_backend_info().kind != microsandbox::BackendKind::Local {
+            return Err(Error::Sandbox(
+                "lm requires microsandbox's local microVM backend for workspace isolation".into(),
+            ));
+        }
+        let workspace_root = std::fs::canonicalize(workspace_root).map_err(|error| {
+            Error::Sandbox(format!(
+                "resolve workspace {}: {error}",
+                workspace_root.display()
+            ))
+        })?;
+        let cwd = std::fs::canonicalize(cwd).map_err(|error| {
+            Error::Sandbox(format!("resolve invocation directory {}: {error}", cwd.display()))
+        })?;
+        if workspace_root == Path::new("/") {
+            return Err(Error::Sandbox(
+                "the host filesystem root cannot be mounted as a sandbox workspace".into(),
+            ));
+        }
+        if !cwd.starts_with(&workspace_root) {
+            return Err(Error::Sandbox(format!(
+                "invocation directory {} is outside workspace {}",
+                cwd.display(),
+                workspace_root.display()
+            )));
+        }
+        let lm_dir = workspace_root.join(".lm");
+        if lm_dir.is_dir() && cwd.starts_with(&lm_dir) {
+            return Err(Error::Sandbox(
+                "lm cannot be invoked from inside its .lm control directory".into(),
+            ));
+        }
+        let guest_root = utf8_path(&workspace_root, "workspace")?;
+        let guest_cwd = utf8_path(&cwd, "invocation directory")?;
+        let name = format!("lm-{}", Uuid::new_v4().simple());
+
+        let mut builder = Sandbox::builder(&name)
+            .image(config.image.clone())
+            .cpus(config.vcpus)
+            .memory(config.memory_mib)
+            .security(microsandbox::sandbox::SecurityProfile::Restricted)
+            .workdir(guest_cwd.clone())
+            .volume(guest_root.clone(), |mount| {
+                mount
+                    .bind(&workspace_root)
+                    .stat_virtualization(microsandbox::sandbox::StatVirtualization::Off)
+            })
+            .ephemeral(true);
+        if lm_dir.is_dir() {
+            let guest_lm_dir = utf8_path(&lm_dir, ".lm control directory")?;
+            builder = builder.volume(guest_lm_dir, |mount| mount.tmpfs());
+        }
+
+        if config.network_allowlist.is_empty() {
+            builder = builder.disable_network();
+        } else {
+            let policy = network_policy(&config.network_allowlist)
+                .map_err(|message| Error::Sandbox(format!("configure network policy: {message}")))?;
+            builder = builder.network(|network| network.policy(policy));
+        }
+
+        let sandbox = builder
+            .create()
+            .await
+            .map_err(|error| Error::Sandbox(format!("start microVM: {error}")))?;
+        Ok(Self {
+            inner: Arc::new(Inner {
+                runtime: Runtime::Microsandbox(sandbox),
+                cwd: cwd.to_path_buf(),
+                active_exec: Mutex::new(None),
+                shutdown_lock: Mutex::new(()),
+                stopped: AtomicBool::new(false),
+            }),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(cwd: &Path) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                runtime: Runtime::Host,
+                cwd: cwd.to_path_buf(),
+                active_exec: Mutex::new(None),
+                shutdown_lock: Mutex::new(()),
+                stopped: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    pub(crate) fn resolve(&self, raw: &str) -> std::result::Result<PathBuf, String> {
+        if raw.contains('\0') {
+            return Err("path cannot contain NUL".into());
+        }
+        let path = Path::new(raw);
+        Ok(if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.inner.cwd.join(path)
+        })
+    }
+
+    pub(crate) async fn stat(
+        &self,
+        path: &Path,
+        follow_symlink: bool,
+    ) -> std::result::Result<FileMetadata, String> {
+        match &self.inner.runtime {
+            Runtime::Microsandbox(sandbox) => {
+                let path = guest_path(path)?;
+                let metadata = sandbox
+                    .fs()
+                    .stat_with_follow(&path, follow_symlink)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Ok(FileMetadata {
+                    is_file: metadata.kind == microsandbox::sandbox::FsEntryKind::File,
+                    mode: metadata.mode,
+                    size: metadata.size,
+                })
+            }
+            #[cfg(test)]
+            Runtime::Host => {
+                let metadata = if follow_symlink {
+                    std::fs::metadata(path)
+                } else {
+                    std::fs::symlink_metadata(path)
+                }
+                .map_err(|error| error.to_string())?;
+                #[cfg(unix)]
+                let mode = {
+                    use std::os::unix::fs::PermissionsExt;
+                    metadata.permissions().mode()
+                };
+                #[cfg(not(unix))]
+                let mode = 0o644;
+                Ok(FileMetadata {
+                    is_file: metadata.file_type().is_file(),
+                    mode,
+                    size: metadata.len(),
+                })
+            }
+        }
+    }
+
+    pub(crate) async fn read_chunks<F>(
+        &self,
+        path: &Path,
+        mut consume: F,
+    ) -> std::result::Result<(), String>
+    where
+        F: FnMut(&[u8]) -> bool,
+    {
+        const CHUNK_SIZE: u64 = 64 * 1024;
+        match &self.inner.runtime {
+            Runtime::Microsandbox(sandbox) => {
+                let fs = sandbox.fs();
+                let handle = fs
+                    .open_file(
+                        &guest_path(path)?,
+                        microsandbox::sandbox::FsOpenOptions {
+                            read: true,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let result = async {
+                    let mut offset = 0u64;
+                    loop {
+                        let bytes = fs
+                            .read_handle(handle, offset, Some(CHUNK_SIZE))
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        if bytes.is_empty() {
+                            break;
+                        }
+                        offset = offset.saturating_add(bytes.len() as u64);
+                        if !consume(&bytes) {
+                            break;
+                        }
+                    }
+                    Ok(())
+                }
+                .await;
+                let close = fs
+                    .close_handle(handle)
+                    .await
+                    .map_err(|error| error.to_string());
+                result.and(close)
+            }
+            #[cfg(test)]
+            Runtime::Host => {
+                use std::io::Read as _;
+                let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+                let mut buffer = vec![0u8; CHUNK_SIZE as usize];
+                loop {
+                    let count = file
+                        .read(&mut buffer)
+                        .map_err(|error| error.to_string())?;
+                    if count == 0 || !consume(&buffer[..count]) {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) async fn read_bytes_limited(
+        &self,
+        path: &Path,
+        limit: usize,
+    ) -> std::result::Result<Vec<u8>, String> {
+        let mut bytes = Vec::new();
+        let mut exceeded = false;
+        self.read_chunks(path, |chunk| {
+            let remaining = limit.saturating_add(1).saturating_sub(bytes.len());
+            let keep = remaining.min(chunk.len());
+            bytes.extend_from_slice(&chunk[..keep]);
+            if bytes.len() > limit {
+                exceeded = true;
+                false
+            } else {
+                true
+            }
+        })
+        .await?;
+        if exceeded {
+            Err(format!("file exceeds {limit} bytes"))
+        } else {
+            Ok(bytes)
+        }
+    }
+
+    pub(crate) async fn write_bytes(
+        &self,
+        path: &Path,
+        contents: &[u8],
+    ) -> std::result::Result<(), String> {
+        match &self.inner.runtime {
+            Runtime::Microsandbox(sandbox) => sandbox
+                .fs()
+                .write(&guest_path(path)?, contents)
+                .await
+                .map_err(|error| error.to_string()),
+            #[cfg(test)]
+            Runtime::Host => std::fs::write(path, contents).map_err(|error| error.to_string()),
+        }
+    }
+
+    pub(crate) async fn set_mode(
+        &self,
+        path: &Path,
+        mode: u32,
+    ) -> std::result::Result<(), String> {
+        match &self.inner.runtime {
+            Runtime::Microsandbox(sandbox) => sandbox
+                .fs()
+                .set_stat(
+                    &guest_path(path)?,
+                    false,
+                    microsandbox::sandbox::FsSetAttrs {
+                        mode: Some(mode),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(|error| error.to_string()),
+            #[cfg(test)]
+            Runtime::Host => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+                        .map_err(|error| error.to_string())
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = (path, mode);
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn rename(
+        &self,
+        from: &Path,
+        to: &Path,
+    ) -> std::result::Result<(), String> {
+        match &self.inner.runtime {
+            Runtime::Microsandbox(sandbox) => sandbox
+                .fs()
+                .rename(&guest_path(from)?, &guest_path(to)?)
+                .await
+                .map_err(|error| error.to_string()),
+            #[cfg(test)]
+            Runtime::Host => std::fs::rename(from, to).map_err(|error| error.to_string()),
+        }
+    }
+
+    pub(crate) async fn remove_file(&self, path: &Path) {
+        match &self.inner.runtime {
+            Runtime::Microsandbox(sandbox) => {
+                if let Ok(path) = guest_path(path) {
+                    let _ = sandbox.fs().remove(&path).await;
+                }
+            }
+            #[cfg(test)]
+            Runtime::Host => {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    pub(crate) async fn sync_filesystem(&self) -> std::result::Result<(), String> {
+        match &self.inner.runtime {
+            Runtime::Microsandbox(sandbox) => {
+                let output = sandbox
+                    .exec("sync", std::iter::empty::<&str>())
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if output.status().success {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "guest sync exited with status {}: {}",
+                        output.status().code,
+                        String::from_utf8_lossy(output.stderr_bytes()).trim()
+                    ))
+                }
+            }
+            #[cfg(test)]
+            Runtime::Host => Ok(()),
+        }
+    }
+
+    pub(crate) async fn run_shell(
+        &self,
+        command: &str,
+        timeout: Duration,
+        max_output_bytes: usize,
+    ) -> std::result::Result<CommandOutput, CommandError> {
+        match &self.inner.runtime {
+            Runtime::Microsandbox(sandbox) => {
+                let cwd = guest_path(&self.inner.cwd).map_err(CommandError::Message)?;
+                let mut handle = sandbox
+                    .shell_stream_with(command, |exec| exec.cwd(cwd).stdin_null())
+                    .await
+                    .map_err(|error| CommandError::Message(format!("start shell: {error}")))?;
+                let control = handle.control();
+                *self.inner.active_exec.lock().await = Some(control.clone());
+                let result = tokio::time::timeout(
+                    timeout,
+                    collect_bounded(&mut handle, max_output_bytes),
+                )
+                .await;
+                *self.inner.active_exec.lock().await = None;
+                match result {
+                    Ok(result) => result,
+                    Err(_) => {
+                        let _ = control.kill().await;
+                        let _ = tokio::time::timeout(CLEANUP_TIMEOUT, handle.wait()).await;
+                        Err(CommandError::Timeout)
+                    }
+                }
+            }
+            #[cfg(test)]
+            Runtime::Host => {
+                crate::tools::bash::run_host_for_test(
+                    &self.inner.cwd,
+                    command,
+                    timeout,
+                    max_output_bytes,
+                )
+                .await
+            }
+        }
+    }
+
+    pub async fn cancel_active(&self) {
+        let control = self.inner.active_exec.lock().await.clone();
+        if let Some(control) = control {
+            let _ = control.kill().await;
+        }
+    }
+
+    pub async fn shutdown(&self) -> std::result::Result<(), String> {
+        let _guard = self.inner.shutdown_lock.lock().await;
+        if self.inner.stopped.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.cancel_active().await;
+        let result = match &self.inner.runtime {
+            Runtime::Microsandbox(sandbox) => sandbox
+                .stop_with_timeout(CLEANUP_TIMEOUT)
+                .await
+                .map_err(|error| error.to_string()),
+            #[cfg(test)]
+            Runtime::Host => Ok(()),
+        };
+        if result.is_ok() {
+            self.inner.stopped.store(true, Ordering::SeqCst);
+        }
+        result
+    }
+}
+
+async fn collect_bounded(
+    handle: &mut microsandbox::ExecHandle,
+    max_output_bytes: usize,
+) -> std::result::Result<CommandOutput, CommandError> {
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut stdout_truncated = false;
+    let mut stderr_truncated = false;
+    while let Some(event) = handle.recv().await {
+        match event {
+            ExecEvent::Started { .. } => {}
+            ExecEvent::Stdout(bytes) => {
+                append_bounded(
+                    &mut stdout,
+                    &bytes,
+                    max_output_bytes,
+                    &mut stdout_truncated,
+                );
+            }
+            ExecEvent::Stderr(bytes) => {
+                append_bounded(
+                    &mut stderr,
+                    &bytes,
+                    max_output_bytes,
+                    &mut stderr_truncated,
+                );
+            }
+            ExecEvent::Exited { code } => {
+                return Ok(CommandOutput {
+                    code,
+                    stdout,
+                    stderr,
+                    stdout_truncated,
+                    stderr_truncated,
+                });
+            }
+            ExecEvent::Failed(error) => {
+                return Err(CommandError::Message(format!(
+                    "start shell in guest: {error:?}"
+                )));
+            }
+            // Stdin errors are explicitly non-terminal in the SDK. This
+            // execution uses null stdin, so keep draining until the exit event.
+            ExecEvent::StdinError(_) => {}
+        }
+    }
+    Err(CommandError::Message(
+        "shell stream ended without an exit status".into(),
+    ))
+}
+
+fn append_bounded(target: &mut Vec<u8>, bytes: &[u8], limit: usize, truncated: &mut bool) {
+    let remaining = limit.saturating_sub(target.len());
+    let keep = remaining.min(bytes.len());
+    target.extend_from_slice(&bytes[..keep]);
+    *truncated |= keep < bytes.len();
+}
+
+fn network_policy(rules: &[String]) -> std::result::Result<NetworkPolicy, String> {
+    let parsed = rules
+        .iter()
+        .map(|rule| parse_network_allow_rule(rule))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut builder = NetworkPolicy::builder().default_deny();
+
+    // Exact rules precede wildcard apex-deny rules so an explicitly listed
+    // apex can still be allowed alongside a wildcard for its subdomains.
+    for rule in parsed.iter().filter(|rule| !rule.wildcard) {
+        builder = builder.egress(|egress| {
+            egress.tcp();
+            if let Some(port) = rule.port {
+                egress.port(port);
+            }
+            if rule.is_ip {
+                egress.allow().ip(rule.host.clone())
+            } else {
+                egress.allow().domain(rule.host.clone())
+            }
+        });
+    }
+    for rule in parsed.iter().filter(|rule| rule.wildcard) {
+        builder = builder.egress(|egress| {
+            egress.tcp();
+            if let Some(port) = rule.port {
+                egress.port(port);
+            }
+            egress.deny().domain(rule.host.clone())
+        });
+        builder = builder.egress(|egress| {
+            egress.tcp();
+            if let Some(port) = rule.port {
+                egress.port(port);
+            }
+            egress.allow().domain_suffix(rule.host.clone())
+        });
+    }
+    builder.build().map_err(|error| error.to_string())
+}
+
+fn utf8_path(path: &Path, label: &str) -> Result<String> {
+    path.to_str().map(ToOwned::to_owned).ok_or_else(|| {
+        Error::Sandbox(format!(
+            "{label} path must be valid UTF-8: {}",
+            path.display()
+        ))
+    })
+}
+
+fn guest_path(path: &Path) -> std::result::Result<String, String> {
+    path.to_str()
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| format!("path must be valid UTF-8: {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use microsandbox::NetworkAction;
+
+    #[test]
+    fn network_policy_is_deny_by_default() {
+        let policy = network_policy(&["example.com:443".into()]).unwrap();
+        assert_eq!(policy.default_egress, NetworkAction::Deny);
+        assert_eq!(policy.default_ingress, NetworkAction::Deny);
+        assert_eq!(policy.rules.len(), 1);
+    }
+
+    #[test]
+    fn wildcard_policy_denies_apex_before_allowing_suffix() {
+        let policy = network_policy(&["*.example.com:443".into()]).unwrap();
+        assert_eq!(policy.rules.len(), 2);
+        assert_eq!(policy.rules[0].action, NetworkAction::Deny);
+        assert_eq!(policy.rules[1].action, NetworkAction::Allow);
+    }
+
+    #[test]
+    fn relative_paths_resolve_from_invocation_directory() {
+        let sandbox = SandboxTurn::for_test(Path::new("/tmp/project/src"));
+        assert_eq!(
+            sandbox.resolve("../Cargo.toml").unwrap(),
+            Path::new("/tmp/project/src/../Cargo.toml")
+        );
+        assert_eq!(
+            sandbox.resolve("/etc/hosts").unwrap(),
+            Path::new("/etc/hosts")
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the microsandbox runtime and hardware virtualization"]
+    async fn real_microvm_persists_workspace_and_hides_lm_state() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        std::fs::create_dir(temp.path().join(".lm")).unwrap();
+        std::fs::write(temp.path().join(".lm/secret"), "host state").unwrap();
+        let config = EffectiveSandboxConfig {
+            image: "alpine".into(),
+            memory_mib: 512,
+            vcpus: 1,
+            network_allowlist: Vec::new(),
+        };
+        let sandbox = SandboxTurn::start(&config, temp.path(), temp.path())
+            .await
+            .unwrap();
+        let output = sandbox
+            .run_shell(
+                "test ! -e .lm/secret && printf isolated > result.txt",
+                Duration::from_secs(30),
+                1024,
+            )
+            .await
+            .unwrap();
+        assert_eq!(output.code, 0);
+        sandbox.shutdown().await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("result.txt")).unwrap(),
+            "isolated"
+        );
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join(".lm/secret")).unwrap(),
+            "host state"
+        );
+    }
+}

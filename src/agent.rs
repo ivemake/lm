@@ -11,10 +11,11 @@ use rig::{
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::{
-    config::Provider,
+    config::{EffectiveSandboxConfig, Provider},
     error::{Error, Result},
     event::ProgressEvent,
     progress::Progress,
+    sandbox::SandboxTurn,
     tools,
 };
 
@@ -30,7 +31,9 @@ pub struct AgentOutcome {
 pub async fn run(
     provider: Provider,
     model_name: &str,
+    workspace_root: &Path,
     cwd: &Path,
+    sandbox_config: &EffectiveSandboxConfig,
     history: Vec<serde_json::Value>,
     prompt: &str,
     progress: UnboundedSender<ProgressEvent>,
@@ -42,6 +45,15 @@ pub async fn run(
                 .map_err(|error| Error::Agent(format!("decode session history: {error}")))
         })
         .collect::<Result<Vec<_>>>()?;
+    let sandbox = tokio::select! {
+        result = SandboxTurn::start(sandbox_config, workspace_root, cwd) => result?,
+        signal = tokio::signal::ctrl_c() => {
+            return match signal {
+                Ok(()) => Err(Error::Interrupted),
+                Err(error) => Err(Error::Message(format!("listen for interrupt: {error}"))),
+            };
+        }
+    };
 
     let future = async {
         match provider {
@@ -49,7 +61,14 @@ pub async fn run(
                 let client = openai::Client::from_env()
                     .map_err(|error| Error::Agent(format!("configure OpenAI: {error}")))?;
                 let model = client.completion_model(model_name);
-                run_with_model(model, cwd, history, prompt, progress).await
+                run_with_model(
+                    model,
+                    sandbox.clone(),
+                    history,
+                    prompt,
+                    progress.clone(),
+                )
+                .await
             }
             Provider::Codex => {
                 let access = crate::oauth::access().await?;
@@ -63,25 +82,39 @@ pub async fn run(
                     .build()
                     .map_err(|error| Error::Agent(format!("configure Codex: {error}")))?;
                 let model = client.completion_model(model_name);
-                run_with_model(model, cwd, history, prompt, progress).await
+                run_with_model(
+                    model,
+                    sandbox.clone(),
+                    history,
+                    prompt,
+                    progress.clone(),
+                )
+                .await
             }
         }
     };
 
-    tokio::select! {
+    let result = tokio::select! {
         result = future => result,
         signal = tokio::signal::ctrl_c() => {
+            sandbox.cancel_active().await;
             match signal {
                 Ok(()) => Err(Error::Interrupted),
                 Err(error) => Err(Error::Message(format!("listen for interrupt: {error}"))),
             }
         }
+    };
+    if let Err(error) = sandbox.shutdown().await {
+        let _ = progress.send(ProgressEvent::Warning(format!(
+            "failed to clean up sandbox: {error}"
+        )));
     }
+    result
 }
 
 async fn run_with_model<M>(
     model: M,
-    cwd: &Path,
+    sandbox: SandboxTurn,
     history: Vec<Message>,
     prompt: &str,
     progress: UnboundedSender<ProgressEvent>,
@@ -92,9 +125,9 @@ where
     let agent = AgentBuilder::new(model)
         .name("lm")
         .preamble(PREAMBLE)
-        .tools(tools::default_tools(cwd.to_path_buf()))
+        .tools(tools::default_tools(sandbox.clone()))
         .default_max_turns(MAX_TURNS)
-        .add_hook(Progress::new(progress, cwd.to_path_buf()))
+        .add_hook(Progress::new(progress, sandbox))
         .build();
     let mut stream = agent
         .runner(prompt)
@@ -166,7 +199,7 @@ mod tests {
         let (progress, mut events) = tokio::sync::mpsc::unbounded_channel();
         let outcome = run_with_model(
             model,
-            temp.path(),
+            SandboxTurn::for_test(temp.path()),
             Vec::new(),
             "Read the note",
             progress,

@@ -1,7 +1,8 @@
-use std::{path::Path, process::Stdio, time::Duration};
+use std::time::Duration;
 
 use serde::Deserialize;
-use tokio::io::{AsyncRead, AsyncReadExt};
+
+use crate::sandbox::{CommandError, CommandOutput, SandboxTurn};
 
 const MAX_OUTPUT_BYTES: usize = 50 * 1024;
 const DEFAULT_TIMEOUT_SECONDS: u64 = 120;
@@ -18,33 +19,10 @@ fn default_timeout() -> u64 {
     DEFAULT_TIMEOUT_SECONDS
 }
 
-#[derive(Debug)]
-struct Captured {
-    bytes: Vec<u8>,
-    truncated: bool,
-}
-
-async fn drain<R>(mut reader: R) -> std::io::Result<Captured>
-where
-    R: AsyncRead + Unpin,
-{
-    let mut bytes = Vec::new();
-    let mut buffer = [0u8; 8 * 1024];
-    let mut truncated = false;
-    loop {
-        let count = reader.read(&mut buffer).await?;
-        if count == 0 {
-            break;
-        }
-        let remaining = MAX_OUTPUT_BYTES.saturating_sub(bytes.len());
-        let keep = remaining.min(count);
-        bytes.extend_from_slice(&buffer[..keep]);
-        truncated |= keep < count;
-    }
-    Ok(Captured { bytes, truncated })
-}
-
-pub async fn run(cwd: &Path, args: BashArgs) -> std::result::Result<String, String> {
+pub async fn run(
+    sandbox: &SandboxTurn,
+    args: BashArgs,
+) -> std::result::Result<String, String> {
     if args.command.trim().is_empty() {
         return Err("command cannot be empty".into());
     }
@@ -54,16 +32,87 @@ pub async fn run(cwd: &Path, args: BashArgs) -> std::result::Result<String, Stri
         ));
     }
 
+    let output = sandbox
+        .run_shell(
+            &args.command,
+            Duration::from_secs(args.timeout_seconds),
+            MAX_OUTPUT_BYTES,
+        )
+        .await;
+    match output {
+        Ok(output) => format_output(output),
+        Err(CommandError::Timeout) => Err(format!(
+            "status: timed out after {}s\nstdout:\n[discarded after timeout]\nstderr:\n[discarded after timeout]",
+            args.timeout_seconds
+        )),
+        Err(CommandError::Message(message)) => Err(message),
+    }
+}
+
+fn format_output(output: CommandOutput) -> std::result::Result<String, String> {
+    let succeeded = output.code == 0;
+    let mut result = String::new();
+    if output.code < 0 {
+        result.push_str("status: terminated by signal\n");
+    } else {
+        result.push_str(&format!("status: {}\n", output.code));
+    }
+
+    result.push_str("stdout:\n");
+    result.push_str(&String::from_utf8_lossy(&output.stdout));
+    if output.stdout_truncated {
+        result.push_str("\n[stdout truncated]");
+    }
+    if !result.ends_with('\n') {
+        result.push('\n');
+    }
+    result.push_str("stderr:\n");
+    result.push_str(&String::from_utf8_lossy(&output.stderr));
+    if output.stderr_truncated {
+        result.push_str("\n[stderr truncated]");
+    }
+    if succeeded { Ok(result) } else { Err(result) }
+}
+
+#[cfg(test)]
+pub(crate) async fn run_host_for_test(
+    cwd: &std::path::Path,
+    command_text: &str,
+    timeout: Duration,
+    max_output_bytes: usize,
+) -> std::result::Result<CommandOutput, CommandError> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncRead, AsyncReadExt};
+
+    async fn drain<R>(mut reader: R, limit: usize) -> std::io::Result<(Vec<u8>, bool)>
+    where
+        R: AsyncRead + Unpin,
+    {
+        let mut bytes = Vec::new();
+        let mut buffer = [0u8; 8 * 1024];
+        let mut truncated = false;
+        loop {
+            let count = reader.read(&mut buffer).await?;
+            if count == 0 {
+                break;
+            }
+            let remaining = limit.saturating_sub(bytes.len());
+            let keep = remaining.min(count);
+            bytes.extend_from_slice(&buffer[..keep]);
+            truncated |= keep < count;
+        }
+        Ok((bytes, truncated))
+    }
+
     let mut command = tokio::process::Command::new("/bin/sh");
     command
         .arg("-lc")
-        .arg(&args.command)
+        .arg(command_text)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-
     #[cfg(unix)]
     unsafe {
         command.pre_exec(|| {
@@ -73,96 +122,76 @@ pub async fn run(cwd: &Path, args: BashArgs) -> std::result::Result<String, Stri
             Ok(())
         });
     }
-
     let mut child = command
         .spawn()
-        .map_err(|error| format!("start shell: {error}"))?;
+        .map_err(|error| CommandError::Message(format!("start shell: {error}")))?;
     let pid = child.id();
-    let mut process_group = ProcessGroupGuard::new(pid);
+    let mut guard = ProcessGroupGuard(pid);
     let stdout = child
         .stdout
         .take()
-        .ok_or("failed to capture shell stdout")?;
+        .ok_or_else(|| CommandError::Message("failed to capture shell stdout".into()))?;
     let stderr = child
         .stderr
         .take()
-        .ok_or("failed to capture shell stderr")?;
-    let timeout = Duration::from_secs(args.timeout_seconds);
+        .ok_or_else(|| CommandError::Message("failed to capture shell stderr".into()))?;
     let completed = tokio::time::timeout(timeout, async {
-        let (status, stdout, stderr) = tokio::join!(child.wait(), drain(stdout), drain(stderr));
+        let (status, stdout, stderr) = tokio::join!(
+            child.wait(),
+            drain(stdout, max_output_bytes),
+            drain(stderr, max_output_bytes)
+        );
         (status, stdout, stderr)
     })
     .await;
-    let (status, stdout, stderr) = match completed {
+    match completed {
         Ok((status, stdout, stderr)) => {
-            process_group.disarm();
-            (
-                status.map_err(|error| format!("wait for shell: {error}"))?,
-                stdout.map_err(|error| format!("read stdout: {error}"))?,
-                stderr.map_err(|error| format!("read stderr: {error}"))?,
-            )
+            guard.0 = None;
+            let status = status
+                .map_err(|error| CommandError::Message(format!("wait for shell: {error}")))?;
+            let (stdout, stdout_truncated) = stdout
+                .map_err(|error| CommandError::Message(format!("read stdout: {error}")))?;
+            let (stderr, stderr_truncated) = stderr
+                .map_err(|error| CommandError::Message(format!("read stderr: {error}")))?;
+            #[cfg(unix)]
+            let code = {
+                use std::os::unix::process::ExitStatusExt;
+                status
+                    .code()
+                    .or_else(|| status.signal().map(|signal| -signal))
+                    .unwrap_or(-1)
+            };
+            #[cfg(not(unix))]
+            let code = status.code().unwrap_or(-1);
+            Ok(CommandOutput {
+                code,
+                stdout,
+                stderr,
+                stdout_truncated,
+                stderr_truncated,
+            })
         }
         Err(_) => {
-            process_group.kill();
+            drop(guard);
             let _ = child.kill().await;
             let _ = child.wait().await;
-            process_group.disarm();
-            return Err(format!(
-                "status: timed out after {}s\nstdout:\n[discarded after timeout]\nstderr:\n[discarded after timeout]",
-                args.timeout_seconds
-            ));
+            Err(CommandError::Timeout)
         }
-    };
-
-    let succeeded = status.success();
-    let mut result = String::new();
-    match status.code() {
-        Some(code) => result.push_str(&format!("status: {code}\n")),
-        None => result.push_str("status: terminated by signal\n"),
     }
-
-    result.push_str("stdout:\n");
-    result.push_str(&String::from_utf8_lossy(&stdout.bytes));
-    if stdout.truncated {
-        result.push_str("\n[stdout truncated]");
-    }
-    if !result.ends_with('\n') {
-        result.push('\n');
-    }
-    result.push_str("stderr:\n");
-    result.push_str(&String::from_utf8_lossy(&stderr.bytes));
-    if stderr.truncated {
-        result.push_str("\n[stderr truncated]");
-    }
-    if succeeded { Ok(result) } else { Err(result) }
 }
 
-struct ProcessGroupGuard {
-    pid: Option<u32>,
-}
+#[cfg(test)]
+struct ProcessGroupGuard(Option<u32>);
 
-impl ProcessGroupGuard {
-    fn new(pid: Option<u32>) -> Self {
-        Self { pid }
-    }
-
-    fn kill(&self) {
+#[cfg(test)]
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
         #[cfg(unix)]
-        if let Some(pid) = self.pid {
+        if let Some(pid) = self.0 {
             unsafe {
                 libc::kill(-(pid as i32), libc::SIGKILL);
             }
         }
-    }
-
-    fn disarm(&mut self) {
-        self.pid = None;
-    }
-}
-
-impl Drop for ProcessGroupGuard {
-    fn drop(&mut self) {
-        self.kill();
     }
 }
 
@@ -172,9 +201,11 @@ mod tests {
 
     #[tokio::test]
     async fn background_descendants_cannot_bypass_timeout() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let sandbox = SandboxTurn::for_test(temp.path());
         let started = std::time::Instant::now();
         let output = run(
-            Path::new("."),
+            &sandbox,
             BashArgs {
                 command: "sleep 30 & echo started".into(),
                 timeout_seconds: 1,
@@ -188,8 +219,10 @@ mod tests {
 
     #[tokio::test]
     async fn captures_status_and_both_streams() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let sandbox = SandboxTurn::for_test(temp.path());
         let output = run(
-            Path::new("."),
+            &sandbox,
             BashArgs {
                 command: "echo out; echo err >&2; exit 7".into(),
                 timeout_seconds: 5,

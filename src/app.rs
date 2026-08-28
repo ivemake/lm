@@ -144,12 +144,16 @@ async fn run_prompt(
     let selection = effective.model.ok_or(Error::ModelNotConfigured)?;
     let provider = selection.provider;
     let model = selection.model;
+    let sandbox = effective.sandbox;
+    let workspace_root = context.map_or(cwd, |context| context.root.as_path());
 
     if context.is_none() {
         let outcome = agent::run(
             provider,
             &model,
+            workspace_root,
             cwd,
+            &sandbox,
             Vec::new(),
             prompt,
             progress.clone(),
@@ -167,7 +171,9 @@ async fn run_prompt(
         let outcome = agent::run(
             provider,
             &model,
+            workspace_root,
             cwd,
+            &sandbox,
             history,
             prompt,
             progress.clone(),
@@ -188,7 +194,9 @@ async fn run_prompt(
     let outcome = agent::run(
         provider,
         &model,
+        workspace_root,
         cwd,
+        &sandbox,
         history,
         prompt,
         progress.clone(),

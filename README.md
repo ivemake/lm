@@ -6,7 +6,7 @@ It is written in Rust and uses [Rig](https://github.com/0xPlaygrounds/rig) for m
 
 ## Build
 
-Rust 1.85 or newer is required.
+Rust 1.88 or newer is required.
 
 ```sh
 cargo build --release
@@ -24,9 +24,36 @@ lm init
 lm config set model codex/gpt-5.3-codex
 ```
 
-The only supported key is `model`. Its value must be `<provider>/<model>`, where the provider is `openai` or `codex`; model IDs may contain additional `/` characters. A project model selection overrides the complete global selection.
+The `model` value must be `<provider>/<model>`, where the provider is `openai` or `codex`; model IDs may contain additional `/` characters. A project model selection overrides the complete global selection.
 
-Global configuration is stored at `$XDG_CONFIG_HOME/lm/config.toml`, falling back to `$HOME/.config/lm/config.toml`. Project configuration is stored in `.lm/config.toml`. Each file stores the selection as one value, for example `model = "openai/gpt-5.2"`. API keys are never written to either file.
+Global configuration is stored at `$XDG_CONFIG_HOME/lm/config.toml`, falling back to `$HOME/.config/lm/config.toml`. Project configuration is stored in `.lm/config.toml`. API keys are never written to either file.
+
+Every agent invocation runs its tools in a [microsandbox](https://microsandbox.dev/) microVM. Sandbox configuration is optional because it has built-in defaults, but sandboxing itself is always enabled:
+
+```toml
+model = "openai/gpt-5.2"
+
+[sandbox]
+image = "alpine"
+memory_mib = 1024
+vcpus = 1
+network_allowlist = [
+  "api.example.com:443",
+  "*.githubusercontent.com:443",
+]
+```
+
+Sandbox fields merge independently from built-in defaults to global configuration to project configuration. Project values win. `network_allowlist` is replaced as one field rather than combined, so a project can set `[]` to override a global list and deny all network access.
+
+Supported sandbox keys are `sandbox.image`, `sandbox.memory_mib`, `sandbox.vcpus`, and `sandbox.network_allowlist`. `sandbox.image` must be an OCI image reference; host rootfs paths are rejected. The keys can also be changed through the CLI:
+
+```sh
+lm config --global set sandbox.memory_mib 2048
+lm config set sandbox.vcpus 2
+lm config set sandbox.network_allowlist '["api.example.com:443"]'
+```
+
+The allowlist accepts exact DNS names, IP addresses, and leftmost `*.` DNS wildcards, with an optional TCP port. An omitted port permits that destination on any TCP port. `*.example.com` permits subdomains but not the apex `example.com`. An empty list disables the VM's network interface. DNS and direct-IP traffic are enforced by microsandbox's deny-by-default network policy; private, link-local, host, and metadata destinations remain denied unless their IP is explicitly listed.
 
 ### OpenAI API key
 
@@ -106,18 +133,25 @@ For an agent invocation:
 
 If an agent, persistence, or output error occurs after streaming starts, stdout may contain a partial or complete assistant response.
 
-## Default tools
+## Sandboxing and default tools
+
+One Alpine microVM is created per prompt and shared by all tool calls in that prompt:
 
 - `read`: bounded UTF-8 text reads with one-based line offsets.
-- `write`: create or completely overwrite a file.
-- `edit`: replace text that occurs exactly once.
-- `bash`: run `/bin/sh -lc` with bounded output and a timeout.
+- `write`: atomically create or completely overwrite a file.
+- `edit`: atomically replace text that occurs exactly once (files up to 32 MiB).
+- `bash`: run Alpine `/bin/sh -lc` with bounded output and a timeout.
 
-Relative paths and shell commands run from the directory where `lm` was invoked, not necessarily the context root. These tools are not a sandbox: they have all permissions of the operating-system user running `lm`.
+Inside a context, its root is mounted read-write at the same absolute path in the guest, with the `.lm` control directory hidden behind an ephemeral mount. Outside a context, the invocation directory is mounted. Relative paths and shell commands still run from the directory where `lm` was invoked. Workspace changes persist on the host and are immediately visible across tools. Absolute paths outside the mounted workspace refer to the guest filesystem, are isolated from the host, and disappear when the VM stops.
+
+Host environment variables, home directories, provider credentials, and global lm configuration are not forwarded or mounted. Provider API and OAuth traffic remains in the host process. Alpine uses BusyBox by default, so host-installed commands are not automatically available in `bash`. Custom images must provide `/bin/sh` and `sync`.
+
+Sandbox startup, image, mount, and network-policy errors fail the invocation without falling back to host execution. OCI image pulls are host-side provisioning and are not controlled by the guest allowlist. Ctrl-C and command timeouts terminate active guest processes before stopping the VM. Cleanup errors are printed as warnings on stderr but do not change an otherwise successful result.
 
 ## Limitations
 
-- Unix is required for session symlinks, advisory locks, and shell process groups.
+- Unix is required for session symlinks and advisory locks.
+- Microsandbox requires its local hardware-virtualization backend: Linux with KVM or macOS on Apple Silicon. Cloud backend profiles are rejected because lm requires a local host-workspace mount. The first use may need to pull the configured OCI image.
 - Session history is unbounded and may eventually exceed a model's context window.
 - Rig message serialization is part of the log format, so `rig-core` is pinned while schema version 1 is in use.
 - Codex OAuth currently supports file credentials and device login, not Codex keyring storage.
