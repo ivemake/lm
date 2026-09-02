@@ -142,7 +142,7 @@ One Alpine microVM is created per prompt and shared by all tool calls in that pr
 - `edit`: atomically replace text that occurs exactly once (files up to 32 MiB).
 - `bash`: run Alpine `/bin/sh -lc` with bounded output and a timeout.
 
-Inside a context, its root is mounted read-write at the same absolute path in the guest, with the `.lm` control directory hidden behind an ephemeral mount. Outside a context, the invocation directory is mounted. Relative paths and shell commands still run from the directory where `lm` was invoked. Workspace changes persist on the host and are immediately visible across tools. Absolute paths outside the mounted workspace refer to the guest filesystem, are isolated from the host, and disappear when the VM stops.
+Inside a context, its root is mounted read-write at `/workspace` in the guest, with the `.lm` control directory hidden behind an ephemeral mount. Outside a context, the invocation directory is mounted at `/workspace`. Relative paths and shell commands still run from the corresponding directory beneath `/workspace` where `lm` was invoked. Workspace changes persist on the host and are immediately visible across tools. Absolute paths outside the mounted workspace refer to the guest filesystem, are isolated from the host, and disappear when the VM stops.
 
 Host environment variables, home directories, provider credentials, and global lm configuration are not forwarded or mounted. Provider API and OAuth traffic remains in the host process. Alpine uses BusyBox by default, so host-installed commands are not automatically available in `bash`. Custom images must provide `/bin/sh` and `sync`.
 

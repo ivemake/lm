@@ -17,6 +17,7 @@ use crate::{
 };
 
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+const GUEST_WORKSPACE_ROOT: &str = "/workspace";
 
 #[derive(Clone)]
 pub struct SandboxTurn {
@@ -107,8 +108,13 @@ impl SandboxTurn {
                 "lm cannot be invoked from inside its .lm control directory".into(),
             ));
         }
-        let guest_root = utf8_path(&workspace_root, "workspace")?;
-        let guest_cwd = utf8_path(&cwd, "invocation directory")?;
+        let guest_root = PathBuf::from(GUEST_WORKSPACE_ROOT);
+        let guest_cwd = guest_root.join(
+            cwd.strip_prefix(&workspace_root)
+                .expect("invocation directory was verified to be inside workspace"),
+        );
+        let guest_root_utf8 = utf8_path(&guest_root, "guest workspace")?;
+        let guest_cwd_utf8 = utf8_path(&guest_cwd, "guest invocation directory")?;
         let name = format!("lm-{}", Uuid::new_v4().simple());
 
         let mut builder = Sandbox::builder(&name)
@@ -116,15 +122,15 @@ impl SandboxTurn {
             .cpus(config.vcpus)
             .memory(config.memory_mib)
             .security(microsandbox::sandbox::SecurityProfile::Restricted)
-            .workdir(guest_cwd.clone())
-            .volume(guest_root.clone(), |mount| {
+            .workdir(guest_cwd_utf8)
+            .volume(guest_root_utf8, |mount| {
                 mount
                     .bind(&workspace_root)
                     .stat_virtualization(microsandbox::sandbox::StatVirtualization::Off)
             })
             .ephemeral(true);
         if lm_dir.is_dir() {
-            let guest_lm_dir = utf8_path(&lm_dir, ".lm control directory")?;
+            let guest_lm_dir = utf8_path(&guest_root.join(".lm"), "guest .lm control directory")?;
             builder = builder.volume(guest_lm_dir, |mount| mount.tmpfs());
         }
 
@@ -143,7 +149,7 @@ impl SandboxTurn {
         Ok(Self {
             inner: Arc::new(Inner {
                 runtime: Runtime::Microsandbox(sandbox),
-                cwd: cwd.to_path_buf(),
+                cwd: guest_cwd,
                 active_exec: Mutex::new(None),
                 shutdown_lock: Mutex::new(()),
                 stopped: AtomicBool::new(false),
@@ -643,12 +649,14 @@ mod tests {
             vcpus: 1,
             network_allowlist: Vec::new(),
         };
-        let sandbox = SandboxTurn::start(&config, temp.path(), temp.path())
+        let invocation_dir = temp.path().join("nested");
+        std::fs::create_dir(&invocation_dir).unwrap();
+        let sandbox = SandboxTurn::start(&config, temp.path(), &invocation_dir)
             .await
             .unwrap();
         let output = sandbox
             .run_shell(
-                "test ! -e .lm/secret && printf isolated > result.txt",
+                "test \"$(pwd)\" = /workspace/nested && test ! -e ../.lm/secret && printf isolated > ../result.txt",
                 Duration::from_secs(30),
                 1024,
             )
