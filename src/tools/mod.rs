@@ -92,6 +92,7 @@ impl Tool for WriteTool {
 #[derive(Clone)]
 struct EditTool {
     sandbox: SandboxTurn,
+    progress: UnboundedSender<ProgressEvent>,
 }
 
 impl Tool for EditTool {
@@ -118,7 +119,11 @@ impl Tool for EditTool {
     }
 
     async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
-        files::edit(&self.sandbox, args).await.map_err(ToolError)
+        let (result, snapshot) = files::edit_with_snapshot(&self.sandbox, args)
+            .await
+            .map_err(ToolError)?;
+        let _ = self.progress.send(ProgressEvent::EditPreview(snapshot));
+        Ok(result)
     }
 }
 
@@ -170,6 +175,7 @@ pub fn default_tools(
         }),
         Box::new(EditTool {
             sandbox: sandbox.clone(),
+            progress: progress.clone(),
         }),
         Box::new(BashTool { sandbox, progress }),
     ]

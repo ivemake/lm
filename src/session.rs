@@ -12,6 +12,7 @@ use crate::{
     config::Provider,
     context::Context,
     error::{Error, Result},
+    history::StoredHistory,
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -36,7 +37,7 @@ pub struct Turn {
     pub model: String,
     pub prompt: String,
     pub response: String,
-    pub messages: Vec<serde_json::Value>,
+    pub messages: StoredHistory,
 }
 
 #[derive(Clone, Debug)]
@@ -414,14 +415,14 @@ mod tests {
                 model: "test-model".into(),
                 prompt: "hello".into(),
                 response: "world".into(),
-                messages: vec![serde_json::json!({"role": "user"})],
+                messages: StoredHistory::from_values(vec![serde_json::json!({"role": "user"})]),
             })
             .unwrap();
 
         let loaded = guard.load().unwrap();
         assert_eq!(loaded.turns.len(), 1);
         assert_eq!(loaded.turns[0].response, "world");
-        assert_eq!(loaded.turns[0].messages[0]["role"], "user");
+        assert_eq!(loaded.turns[0].messages.values()[0]["role"], "user");
 
         let encoded = std::fs::read_to_string(&guard.session.log_path).unwrap();
         let turn: serde_json::Value =

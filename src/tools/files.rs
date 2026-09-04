@@ -2,7 +2,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use crate::sandbox::SandboxTurn;
+use crate::{event::EditSnapshot, sandbox::SandboxTurn};
 
 const MAX_READ_LINES: usize = 2_000;
 const MAX_READ_BYTES: usize = 50 * 1024;
@@ -170,6 +170,15 @@ pub async fn write(sandbox: &SandboxTurn, args: WriteArgs) -> std::result::Resul
 }
 
 pub async fn edit(sandbox: &SandboxTurn, args: EditArgs) -> std::result::Result<String, String> {
+    edit_with_snapshot(sandbox, args)
+        .await
+        .map(|(result, _)| result)
+}
+
+pub async fn edit_with_snapshot(
+    sandbox: &SandboxTurn,
+    args: EditArgs,
+) -> std::result::Result<(String, EditSnapshot), String> {
     if args.old_text.is_empty() {
         return Err("old_text cannot be empty".into());
     }
@@ -201,13 +210,15 @@ pub async fn edit(sandbox: &SandboxTurn, args: EditArgs) -> std::result::Result<
     match matches.as_slice() {
         [] => Err("old_text was not found".into()),
         [index] => {
+            let snapshot = EditSnapshot::from_edit(&text, &args.old_text, &args.new_text)
+                .expect("old_text was verified to have exactly one match");
             let mut updated =
                 String::with_capacity(text.len() - args.old_text.len() + args.new_text.len());
             updated.push_str(&text[..*index]);
             updated.push_str(&args.new_text);
             updated.push_str(&text[*index + args.old_text.len()..]);
             atomic_write(sandbox, &path, updated.as_bytes()).await?;
-            Ok(format!("updated {}", args.path))
+            Ok((format!("updated {}", args.path), snapshot))
         }
         _ => Err(format!(
             "old_text matched {} locations; it must match exactly once",
@@ -280,6 +291,31 @@ mod tests {
         )
         .await;
         assert!(result.unwrap_err().contains("2 locations"));
+    }
+
+    #[tokio::test]
+    async fn edit_returns_preview_from_the_mutated_source() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        std::fs::write(temp.path().join("file"), "before\nold\nafter\n").unwrap();
+        let sandbox = SandboxTurn::for_test(temp.path());
+        let (_, snapshot) = edit_with_snapshot(
+            &sandbox,
+            EditArgs {
+                path: "file".into(),
+                old_text: "old".into(),
+                new_text: "new".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(snapshot.start_line, 2);
+        assert_eq!(snapshot.before, vec![(1, "before".into())]);
+        assert_eq!(snapshot.after, vec![(3, "after".into())]);
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("file")).unwrap(),
+            "before\nnew\nafter\n"
+        );
     }
 
     #[tokio::test]

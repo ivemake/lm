@@ -3,13 +3,15 @@ use std::path::Path;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::{
-    agent,
+    agent::{self, AgentRequest},
+    cancellation::Cancellation,
     cli::{AuthOperation, Cli, Command, ConfigOperation, ReasoningEffort},
     config::{self, ConfigPaths},
     context::{self, Context},
     error::{Error, Result},
     event::ProgressEvent,
-    session::{self, Turn},
+    history::StoredHistory,
+    session::{self, SessionGuard, Turn},
 };
 
 pub async fn execute(
@@ -17,6 +19,7 @@ pub async fn execute(
     cwd: &Path,
     paths: &ConfigPaths,
     progress: UnboundedSender<ProgressEvent>,
+    cancellation: Cancellation,
 ) -> Result<String> {
     if let Some(command) = cli.command {
         if cli.new || cli.btw || cli.effort.is_some() || cli.prompt.is_some() {
@@ -24,7 +27,7 @@ pub async fn execute(
                 "--new, --btw, --effort, and PROMPT cannot be used with a subcommand".into(),
             ));
         }
-        return execute_command(command, cwd, paths, &progress).await;
+        return execute_command(command, cwd, paths, &progress, &cancellation).await;
     }
 
     let context = context::discover(cwd)?;
@@ -38,16 +41,17 @@ pub async fn execute(
             status(context.as_ref(), paths)
         }
         Some(prompt) => {
-            run_prompt(
-                context.as_ref(),
+            run_prompt(PromptRequest {
+                context: context.as_ref(),
                 paths,
                 cwd,
-                &prompt,
-                cli.new,
-                cli.btw,
-                cli.effort,
-                &progress,
-            )
+                prompt: &prompt,
+                new: cli.new,
+                btw: cli.btw,
+                effort: cli.effort,
+                progress: &progress,
+                cancellation,
+            })
             .await
         }
     }
@@ -58,6 +62,7 @@ async fn execute_command(
     cwd: &Path,
     paths: &ConfigPaths,
     progress: &UnboundedSender<ProgressEvent>,
+    cancellation: &Cancellation,
 ) -> Result<String> {
     match command {
         Command::Init => {
@@ -89,7 +94,10 @@ async fn execute_command(
         }
         Command::Auth(args) => match args.operation {
             AuthOperation::Login { provider } if provider == "codex" => {
-                crate::oauth::login(progress).await?;
+                tokio::select! {
+                    result = crate::oauth::login(progress) => result?,
+                    _ = cancellation.cancelled() => return Err(Error::Interrupted),
+                }
                 Ok("Codex login saved.\n".into())
             }
             AuthOperation::Login { provider } => Err(Error::Message(format!(
@@ -131,100 +139,114 @@ fn indent_continuation(value: &str) -> String {
     value.replace('\n', "\n  ")
 }
 
-async fn run_prompt(
-    context: Option<&Context>,
-    paths: &ConfigPaths,
-    cwd: &Path,
-    prompt: &str,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionMode {
+    Ephemeral,
+    ReadOnlyHistory,
+    Persist,
+}
+
+struct PreparedSession {
+    mode: SessionMode,
+    guard: Option<SessionGuard>,
+    history: StoredHistory,
+}
+
+struct PromptRequest<'a> {
+    context: Option<&'a Context>,
+    paths: &'a ConfigPaths,
+    cwd: &'a Path,
+    prompt: &'a str,
     new: bool,
     btw: bool,
     effort: Option<ReasoningEffort>,
-    progress: &UnboundedSender<ProgressEvent>,
-) -> Result<String> {
+    progress: &'a UnboundedSender<ProgressEvent>,
+    cancellation: Cancellation,
+}
+
+async fn run_prompt(request: PromptRequest<'_>) -> Result<String> {
+    let PromptRequest {
+        context,
+        paths,
+        cwd,
+        prompt,
+        new,
+        btw,
+        effort,
+        progress,
+        cancellation,
+    } = request;
     if (new || btw) && context.is_none() {
         return Err(Error::NoContext);
     }
     let effective = config::effective(paths, context)?;
     let selection = effective.model.ok_or(Error::ModelNotConfigured)?;
-    let provider = selection.provider;
-    let model = selection.model;
-    let sandbox = effective.sandbox;
     let workspace_root = context.map_or(cwd, |context| context.root.as_path());
-
-    if context.is_none() {
-        let outcome = agent::run(
-            provider,
-            &model,
-            workspace_root,
-            cwd,
-            &sandbox,
-            effort,
-            Vec::new(),
-            prompt,
-            progress.clone(),
-        )
-        .await?;
-        return Ok(outcome.output);
-    }
-    let context = context.expect("checked above");
-
-    if btw {
-        let current = session::current(context)?.ok_or(Error::NoCurrentSession)?;
-        let guard = current.lock_shared()?;
-        let log = guard.load()?;
-        let history = history(&log.turns);
-        let outcome = agent::run(
-            provider,
-            &model,
-            workspace_root,
-            cwd,
-            &sandbox,
-            effort,
-            history,
-            prompt,
-            progress.clone(),
-        )
-        .await?;
-        return Ok(outcome.output);
-    }
-
-    let current = if new {
-        session::create_current(context)?
-    } else {
-        session::current_or_create(context)?
-    };
-    let guard = current.lock_exclusive()?;
-    let log = guard.load()?;
-    let history = history(&log.turns);
+    let prepared = prepare_session(context, new, btw)?;
     let started_at = session::now();
-    let outcome = agent::run(
-        provider,
-        &model,
+
+    let outcome = agent::run(AgentRequest {
+        provider: selection.provider,
+        model: &selection.model,
         workspace_root,
         cwd,
-        &sandbox,
+        sandbox: &effective.sandbox,
         effort,
-        history,
+        history: prepared.history,
         prompt,
-        progress.clone(),
-    )
+        progress: progress.clone(),
+        cancellation,
+    })
     .await?;
-    let turn = Turn {
-        started_at,
-        completed_at: session::now(),
-        provider,
-        model,
-        prompt: prompt.to_owned(),
-        response: outcome.output.clone(),
-        messages: outcome.messages,
-    };
-    guard.append(turn)?;
+
+    if prepared.mode == SessionMode::Persist {
+        prepared
+            .guard
+            .expect("persist mode owns an exclusive session guard")
+            .append(Turn {
+                started_at,
+                completed_at: session::now(),
+                provider: selection.provider,
+                model: selection.model,
+                prompt: prompt.to_owned(),
+                response: outcome.output.clone(),
+                messages: outcome.messages,
+            })?;
+    }
     Ok(outcome.output)
 }
 
-fn history(turns: &[Turn]) -> Vec<serde_json::Value> {
-    turns
-        .iter()
-        .flat_map(|turn| turn.messages.iter().cloned())
-        .collect()
+fn prepare_session(context: Option<&Context>, new: bool, btw: bool) -> Result<PreparedSession> {
+    let Some(context) = context else {
+        return Ok(PreparedSession {
+            mode: SessionMode::Ephemeral,
+            guard: None,
+            history: StoredHistory::default(),
+        });
+    };
+    let (mode, guard) = if btw {
+        let current = session::current(context)?.ok_or(Error::NoCurrentSession)?;
+        (SessionMode::ReadOnlyHistory, current.lock_shared()?)
+    } else {
+        let current = if new {
+            session::create_current(context)?
+        } else {
+            session::current_or_create(context)?
+        };
+        (SessionMode::Persist, current.lock_exclusive()?)
+    };
+    let history = history(&guard.load()?.turns);
+    Ok(PreparedSession {
+        mode,
+        guard: Some(guard),
+        history,
+    })
+}
+
+fn history(turns: &[Turn]) -> StoredHistory {
+    let mut history = StoredHistory::default();
+    for turn in turns {
+        history.extend(&turn.messages);
+    }
+    history
 }

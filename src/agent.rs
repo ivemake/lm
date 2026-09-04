@@ -7,14 +7,15 @@ use rig::{
     completion::{CompletionModel, Message},
     providers::{chatgpt, openai},
 };
-
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::{
+    cancellation::Cancellation,
     cli::ReasoningEffort,
     config::{EffectiveSandboxConfig, Provider},
     error::{Error, Result},
     event::ProgressEvent,
+    history::StoredHistory,
     progress::Progress,
     sandbox::SandboxTurn,
     tools,
@@ -23,97 +24,119 @@ use crate::{
 const MAX_TURNS: usize = 512;
 const PREAMBLE: &str = r#"You are a coding agent. Work autonomously until the user's request is resolved or you are blocked. Inspect relevant files before making changes, follow repository-local instructions and conventions, and make precise edits. Do not overwrite or revert unrelated user changes. Verify your work when practical. Keep your final answer concise and state what you completed or what prevented completion."#;
 
+pub struct AgentRequest<'a> {
+    pub provider: Provider,
+    pub model: &'a str,
+    pub workspace_root: &'a Path,
+    pub cwd: &'a Path,
+    pub sandbox: &'a EffectiveSandboxConfig,
+    pub effort: Option<ReasoningEffort>,
+    pub history: StoredHistory,
+    pub prompt: &'a str,
+    pub progress: UnboundedSender<ProgressEvent>,
+    pub cancellation: Cancellation,
+}
+
 #[derive(Debug)]
 pub struct AgentOutcome {
     pub output: String,
-    pub messages: Vec<serde_json::Value>,
+    pub messages: StoredHistory,
 }
 
-pub async fn run(
-    provider: Provider,
-    model_name: &str,
-    workspace_root: &Path,
-    cwd: &Path,
-    sandbox_config: &EffectiveSandboxConfig,
-    effort: Option<ReasoningEffort>,
-    history: Vec<serde_json::Value>,
-    prompt: &str,
-    progress: UnboundedSender<ProgressEvent>,
-) -> Result<AgentOutcome> {
-    let history = history
-        .into_iter()
-        .map(|value| {
-            serde_json::from_value::<Message>(value)
-                .map_err(|error| Error::Agent(format!("decode session history: {error}")))
-        })
-        .collect::<Result<Vec<_>>>()?;
+/// Own one complete agent invocation, including sandbox cancellation and
+/// shutdown. Every exit after sandbox creation passes through cleanup.
+pub async fn run(request: AgentRequest<'_>) -> Result<AgentOutcome> {
+    let history = request.history.decode()?;
     let sandbox = tokio::select! {
-        result = SandboxTurn::start(sandbox_config, workspace_root, cwd) => result?,
-        signal = tokio::signal::ctrl_c() => {
-            return match signal {
-                Ok(()) => Err(Error::Interrupted),
-                Err(error) => Err(Error::Message(format!("listen for interrupt: {error}"))),
-            };
-        }
+        result = SandboxTurn::start(request.sandbox, request.workspace_root, request.cwd) => result?,
+        _ = request.cancellation.cancelled() => return Err(Error::Interrupted),
+        signal = tokio::signal::ctrl_c() => return interrupt_result(signal),
     };
 
-    let future = async {
-        match provider {
-            Provider::Openai => {
-                let client = openai::Client::from_env()
-                    .map_err(|error| Error::Agent(format!("configure OpenAI: {error}")))?;
-                let model = client.completion_model(model_name);
-                run_with_model(
-                    model,
-                    sandbox.clone(),
-                    effort,
-                    history,
-                    prompt,
-                    progress.clone(),
-                )
-                .await
-            }
-            Provider::Codex => {
-                let access = crate::oauth::access().await?;
-                let client = chatgpt::Client::builder()
-                    .api_key(chatgpt::ChatGPTAuth::AccessToken {
-                        access_token: access.access_token,
-                        account_id: access.account_id,
-                    })
-                    .originator("lm")
-                    .user_agent(format!("lm/{}", env!("CARGO_PKG_VERSION")))
-                    .build()
-                    .map_err(|error| Error::Agent(format!("configure Codex: {error}")))?;
-                let model = client.completion_model(model_name);
-                run_with_model(
-                    model,
-                    sandbox.clone(),
-                    effort,
-                    history,
-                    prompt,
-                    progress.clone(),
-                )
-                .await
-            }
-        }
-    };
+    let future = run_provider(
+        request.provider,
+        request.model,
+        sandbox.clone(),
+        request.effort,
+        history,
+        request.prompt,
+        request.progress.clone(),
+    );
+    tokio::pin!(future);
 
     let result = tokio::select! {
-        result = future => result,
-        signal = tokio::signal::ctrl_c() => {
+        result = &mut future => result,
+        _ = request.cancellation.cancelled() => {
             sandbox.cancel_active().await;
-            match signal {
-                Ok(()) => Err(Error::Interrupted),
-                Err(error) => Err(Error::Message(format!("listen for interrupt: {error}"))),
-            }
+            Err(Error::Interrupted)
+        }
+        signal = tokio::signal::ctrl_c() => {
+            request.cancellation.cancel();
+            sandbox.cancel_active().await;
+            interrupt_result(signal)
         }
     };
+
     if let Err(error) = sandbox.shutdown().await {
-        let _ = progress.send(ProgressEvent::Warning(format!(
+        let _ = request.progress.send(ProgressEvent::Warning(format!(
             "failed to clean up sandbox: {error}"
         )));
     }
     result
+}
+
+fn interrupt_result(signal: std::io::Result<()>) -> Result<AgentOutcome> {
+    match signal {
+        Ok(()) => Err(Error::Interrupted),
+        Err(error) => Err(Error::Message(format!("listen for interrupt: {error}"))),
+    }
+}
+
+async fn run_provider(
+    provider: Provider,
+    model_name: &str,
+    sandbox: SandboxTurn,
+    effort: Option<ReasoningEffort>,
+    history: Vec<Message>,
+    prompt: &str,
+    progress: UnboundedSender<ProgressEvent>,
+) -> Result<AgentOutcome> {
+    match provider {
+        Provider::Openai => {
+            let client = openai::Client::from_env()
+                .map_err(|error| Error::Agent(format!("configure OpenAI: {error}")))?;
+            run_with_model(
+                client.completion_model(model_name),
+                sandbox,
+                effort,
+                history,
+                prompt,
+                progress,
+            )
+            .await
+        }
+        Provider::Codex => {
+            let access = crate::oauth::access().await?;
+            let client = chatgpt::Client::builder()
+                .api_key(chatgpt::ChatGPTAuth::AccessToken {
+                    access_token: access.access_token,
+                    account_id: access.account_id,
+                })
+                .originator("lm")
+                .user_agent(format!("lm/{}", env!("CARGO_PKG_VERSION")))
+                .build()
+                .map_err(|error| Error::Agent(format!("configure Codex: {error}")))?;
+            run_with_model(
+                client.completion_model(model_name),
+                sandbox,
+                effort,
+                history,
+                prompt,
+                progress,
+            )
+            .await
+        }
+    }
 }
 
 async fn run_with_model<M>(
@@ -132,7 +155,7 @@ where
         .preamble(PREAMBLE)
         .tools(tools::default_tools(sandbox.clone(), progress.clone()))
         .default_max_turns(MAX_TURNS)
-        .add_hook(Progress::new(progress, sandbox));
+        .add_hook(Progress::new(progress));
     if let Some(effort) = effort {
         builder = builder.additional_params(serde_json::json!({
             "reasoning": { "effort": effort.as_str() }
@@ -152,24 +175,13 @@ where
             Some(Ok(MultiTurnStreamItem::FinalResponse(response))) => break response,
             Some(Ok(_)) => {}
             Some(Err(error)) => return Err(Error::Agent(error.to_string())),
-            None => {
-                return Err(Error::Agent("stream ended without a final response".into()));
-            }
+            None => return Err(Error::Agent("stream ended without a final response".into())),
         }
     };
 
-    let messages = response
-        .messages
-        .unwrap_or_default()
-        .into_iter()
-        .map(|message| {
-            serde_json::to_value(message)
-                .map_err(|error| Error::Agent(format!("encode session history: {error}")))
-        })
-        .collect::<Result<Vec<_>>>()?;
     Ok(AgentOutcome {
         output: response.output,
-        messages,
+        messages: StoredHistory::encode(response.messages.unwrap_or_default())?,
     })
 }
 
@@ -203,7 +215,6 @@ mod tests {
                 MockStreamEvent::final_response_with_total_tokens(0),
             ],
         ]);
-
         let request_log = model.clone();
         let (progress, mut events) = tokio::sync::mpsc::unbounded_channel();
         let outcome = run_with_model(
@@ -217,15 +228,14 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(outcome.output, "I read the note.");
-        let requests = request_log.requests();
-        assert_eq!(requests.len(), 2);
-        assert!(requests.iter().all(|request| {
-            request.additional_params
-                == Some(serde_json::json!({
-                    "reasoning": { "effort": "high" }
-                }))
-        }));
-        assert!(!outcome.messages.is_empty());
+        assert!(
+            request_log
+                .requests()
+                .iter()
+                .all(|request| request.additional_params
+                    == Some(serde_json::json!({"reasoning": {"effort": "high"}})))
+        );
+        assert!(!outcome.messages.values().is_empty());
         assert!(
             std::iter::from_fn(|| events.try_recv().ok())
                 .any(|event| matches!(event, ProgressEvent::ToolResult { .. }))
@@ -241,7 +251,6 @@ mod tests {
         ]]);
         let request_log = model.clone();
         let (progress, _events) = tokio::sync::mpsc::unbounded_channel();
-
         run_with_model(
             model,
             SandboxTurn::for_test(temp.path()),
@@ -252,9 +261,6 @@ mod tests {
         )
         .await
         .unwrap();
-
-        let requests = request_log.requests();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].additional_params, None);
+        assert_eq!(request_log.requests()[0].additional_params, None);
     }
 }

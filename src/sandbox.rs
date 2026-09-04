@@ -7,14 +7,15 @@ use std::{
     time::Duration,
 };
 
-use microsandbox::{ExecControl, ExecEvent, NetworkPolicy, Sandbox};
+use microsandbox::{ExecControl, ExecEvent, Sandbox};
 use tokio::sync::{Mutex, mpsc::UnboundedSender};
 use uuid::Uuid;
 
 use crate::{
-    config::{EffectiveSandboxConfig, parse_network_allow_rule},
+    config::EffectiveSandboxConfig,
     error::{Error, Result},
     event::{BashStream, ProgressEvent},
+    sandbox_network::network_policy,
 };
 
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -44,7 +45,7 @@ struct Inner {
 }
 
 enum Runtime {
-    Microsandbox(Sandbox),
+    Microsandbox(Box<Sandbox>),
     #[cfg(test)]
     Host,
 }
@@ -157,7 +158,7 @@ impl SandboxTurn {
             .map_err(|error| Error::Sandbox(format!("start microVM: {error}")))?;
         Ok(Self {
             inner: Arc::new(Inner {
-                runtime: Runtime::Microsandbox(sandbox),
+                runtime: Runtime::Microsandbox(Box::new(sandbox)),
                 cwd: guest_cwd,
                 active_exec: Mutex::new(None),
                 shutdown_lock: Mutex::new(()),
@@ -450,7 +451,7 @@ impl SandboxTurn {
             }
             #[cfg(test)]
             Runtime::Host => {
-                crate::tools::bash::run_host_for_test(
+                crate::sandbox_host::run_shell(
                     &self.inner.cwd,
                     command,
                     timeout,
@@ -559,47 +560,6 @@ fn send_bash_output(
     }
 }
 
-fn network_policy(rules: &[String]) -> std::result::Result<NetworkPolicy, String> {
-    let parsed = rules
-        .iter()
-        .map(|rule| parse_network_allow_rule(rule))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let mut builder = NetworkPolicy::builder().default_deny();
-
-    // Exact rules precede wildcard apex-deny rules so an explicitly listed
-    // apex can still be allowed alongside a wildcard for its subdomains.
-    for rule in parsed.iter().filter(|rule| !rule.wildcard) {
-        builder = builder.egress(|egress| {
-            egress.tcp();
-            if let Some(port) = rule.port {
-                egress.port(port);
-            }
-            if rule.is_ip {
-                egress.allow().ip(rule.host.clone())
-            } else {
-                egress.allow().domain(rule.host.clone())
-            }
-        });
-    }
-    for rule in parsed.iter().filter(|rule| rule.wildcard) {
-        builder = builder.egress(|egress| {
-            egress.tcp();
-            if let Some(port) = rule.port {
-                egress.port(port);
-            }
-            egress.deny().domain(rule.host.clone())
-        });
-        builder = builder.egress(|egress| {
-            egress.tcp();
-            if let Some(port) = rule.port {
-                egress.port(port);
-            }
-            egress.allow().domain_suffix(rule.host.clone())
-        });
-    }
-    builder.build().map_err(|error| error.to_string())
-}
-
 fn utf8_path(path: &Path, label: &str) -> Result<String> {
     path.to_str().map(ToOwned::to_owned).ok_or_else(|| {
         Error::Sandbox(format!(
@@ -618,23 +578,6 @@ fn guest_path(path: &Path) -> std::result::Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use microsandbox::NetworkAction;
-
-    #[test]
-    fn network_policy_is_deny_by_default() {
-        let policy = network_policy(&["example.com:443".into()]).unwrap();
-        assert_eq!(policy.default_egress, NetworkAction::Deny);
-        assert_eq!(policy.default_ingress, NetworkAction::Deny);
-        assert_eq!(policy.rules.len(), 1);
-    }
-
-    #[test]
-    fn wildcard_policy_denies_apex_before_allowing_suffix() {
-        let policy = network_policy(&["*.example.com:443".into()]).unwrap();
-        assert_eq!(policy.rules.len(), 2);
-        assert_eq!(policy.rules[0].action, NetworkAction::Deny);
-        assert_eq!(policy.rules[1].action, NetworkAction::Allow);
-    }
 
     #[test]
     fn relative_paths_resolve_from_invocation_directory() {

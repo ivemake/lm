@@ -1,13 +1,20 @@
 pub mod agent;
 pub mod app;
+pub mod cancellation;
 pub mod cli;
 pub mod config;
 pub mod context;
 pub mod error;
 pub mod event;
+pub mod history;
 pub mod oauth;
 pub mod progress;
 pub mod sandbox;
+#[cfg(test)]
+mod sandbox_host;
+mod sandbox_network;
 pub mod session;
 pub mod tools;
 pub mod ui;
+mod ui_driver;
+mod ui_layout;

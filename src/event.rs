@@ -30,9 +30,13 @@ impl EditSnapshot {
     /// before the edit tool mutates the file.
     pub fn from_source(args: &str, source: &str) -> Option<Self> {
         let value: Value = serde_json::from_str(args).ok()?;
-        let old_text = value.get("old_text")?.as_str()?.to_owned();
-        let new_text = value.get("new_text")?.as_str()?.to_owned();
-        let mut matches = source.match_indices(&old_text);
+        let old_text = value.get("old_text")?.as_str()?;
+        let new_text = value.get("new_text")?.as_str()?;
+        Self::from_edit(source, old_text, new_text)
+    }
+
+    pub fn from_edit(source: &str, old_text: &str, new_text: &str) -> Option<Self> {
+        let mut matches = source.match_indices(old_text);
         let (index, _) = matches.next()?;
         if matches.next().is_some() {
             return None;
@@ -64,12 +68,28 @@ impl EditSnapshot {
             start_line,
             before,
             after,
-            old_text,
-            new_text,
+            old_text: old_text.to_owned(),
+            new_text: new_text.to_owned(),
             omitted_before: before_start > 0,
             omitted_after: after_end < lines.len(),
         })
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BashStatus {
+    Exited(i32),
+    Signaled,
+    TimedOut { seconds: u64 },
+}
+
+#[derive(Clone, Debug)]
+pub struct BashReport {
+    pub status: BashStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +116,8 @@ pub enum ProgressEvent {
         result: String,
         outcome: Outcome,
     },
+    EditPreview(EditSnapshot),
+    BashFinished(BashReport),
     /// A bounded output chunk from the sole active bash tool. Agent tool
     /// concurrency is fixed at one, so ToolCall/ToolResult bracket these
     /// chunks without another invocation identifier.

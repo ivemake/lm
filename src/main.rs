@@ -1,7 +1,7 @@
 use std::process::ExitCode;
 
 use clap::Parser;
-use lm::{app, cli::Cli, config::ConfigPaths, ui};
+use lm::{app, cancellation::Cancellation, cli::Cli, config::ConfigPaths, ui};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -22,7 +22,14 @@ async fn main() -> ExitCode {
     };
 
     let (progress, events) = tokio::sync::mpsc::unbounded_channel();
-    match ui::drive(app::execute(cli, &cwd, &paths, progress), events).await {
+    let cancellation = Cancellation::new();
+    match ui::drive(
+        app::execute(cli, &cwd, &paths, progress, cancellation.clone()),
+        events,
+        cancellation,
+    )
+    .await
+    {
         Ok(()) => ExitCode::SUCCESS,
         Err(lm::error::Error::Interrupted) => {
             eprintln!("lm: interrupted");
