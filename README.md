@@ -132,6 +132,7 @@ For an agent invocation:
 
 - `stdout`: assistant response text, streamed incrementally and newline-terminated.
 - `stderr`: tool progress, status messages, warnings, and errors.
+- On an interactive terminal, a running `bash` call is shown immediately as a dark gray card with white text. Its bounded stdout and stderr are added to the card as the command runs; the card turns green or red when the command succeeds or fails. Redirected stderr retains concise completion summaries instead of terminal animation.
 - Exit `0`: success.
 - Exit `1`: configuration, provider, tool-loop, or persistence failure.
 - Exit `2`: invalid CLI syntax.

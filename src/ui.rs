@@ -16,11 +16,21 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::{
     error::{Error, Result},
-    event::{EditSnapshot, Outcome, ProgressEvent},
+    event::{BashStream, EditSnapshot, Outcome, ProgressEvent},
 };
 
 type UiEvent = ProgressEvent;
 
+const RUNNING_BACKGROUND: Color = Color::Rgb {
+    r: 48,
+    g: 48,
+    b: 48,
+};
+const RUNNING_FOREGROUND: Color = Color::Rgb {
+    r: 255,
+    g: 255,
+    b: 255,
+};
 const SUCCESS_BACKGROUND: Color = Color::Rgb {
     r: 40,
     g: 50,
@@ -115,6 +125,15 @@ fn render_error(error: io::Error) -> Error {
     Error::Message(format!("render UI: {error}"))
 }
 
+#[derive(Debug)]
+struct ActiveBash {
+    internal_call_id: String,
+    args: String,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    rendered_rows: usize,
+}
+
 /// Stateful renderer. It deliberately uses ordinary stdout/stderr and never
 /// enters an alternate screen or terminal raw mode.
 pub struct Ui<O: Write, E: Write> {
@@ -129,6 +148,7 @@ pub struct Ui<O: Write, E: Write> {
     turn_had_text: bool,
     stdout_ends_with_newline: bool,
     pending_edits: HashMap<String, EditSnapshot>,
+    active_bash: Option<ActiveBash>,
     finished: bool,
 }
 
@@ -146,6 +166,7 @@ impl<O: Write, E: Write> Ui<O, E> {
             turn_had_text: false,
             stdout_ends_with_newline: true,
             pending_edits: HashMap::new(),
+            active_bash: None,
             finished: false,
         }
     }
@@ -153,6 +174,7 @@ impl<O: Write, E: Write> Ui<O, E> {
     pub fn handle(&mut self, event: UiEvent) -> io::Result<()> {
         match event {
             UiEvent::CompletionCall => {
+                self.abandon_active_bash()?;
                 self.finish_streamed_turn()?;
                 self.turn_had_text = false;
                 self.stdout_ends_with_newline = true;
@@ -160,6 +182,7 @@ impl<O: Write, E: Write> Ui<O, E> {
             }
             UiEvent::TextDelta(delta) => {
                 if !delta.is_empty() {
+                    self.abandon_active_bash()?;
                     self.stop_spinner()?;
                     self.stdout.write_all(delta.as_bytes())?;
                     self.stdout.flush()?;
@@ -171,15 +194,20 @@ impl<O: Write, E: Write> Ui<O, E> {
             UiEvent::ToolCall {
                 name,
                 internal_call_id,
+                args,
                 edit_snapshot,
-                ..
             } => {
                 if name == "edit"
                     && let Some(snapshot) = edit_snapshot
                 {
-                    self.pending_edits.insert(internal_call_id, snapshot);
+                    self.pending_edits
+                        .insert(internal_call_id.clone(), snapshot);
                 }
-                self.start_spinner()?;
+                if name == "bash" && self.stderr_is_tty {
+                    self.start_bash(internal_call_id, args)?;
+                } else {
+                    self.start_spinner()?;
+                }
             }
             UiEvent::ToolResult {
                 name,
@@ -190,10 +218,27 @@ impl<O: Write, E: Write> Ui<O, E> {
             } => {
                 self.stop_spinner()?;
                 let snapshot = self.pending_edits.remove(&internal_call_id);
-                self.render_tool(&name, &args, &result, &outcome, snapshot.as_ref())?;
+                if name == "bash"
+                    && self.stderr_is_tty
+                    && self
+                        .active_bash
+                        .as_ref()
+                        .is_some_and(|active| active.internal_call_id == internal_call_id)
+                {
+                    self.finish_bash(&result, &outcome)?;
+                } else {
+                    self.abandon_active_bash()?;
+                    self.render_tool(&name, &args, &result, &outcome, snapshot.as_ref())?;
+                }
                 self.start_spinner()?;
             }
+            UiEvent::BashOutput { stream, bytes } => {
+                if self.stderr_is_tty {
+                    self.append_bash_output(stream, &bytes)?;
+                }
+            }
             UiEvent::InvalidToolCall { name, args } => {
+                self.abandon_active_bash()?;
                 self.stop_spinner()?;
                 let raw_args = args.unwrap_or_else(|| "<arguments unavailable>".to_owned());
                 self.render_tool(
@@ -209,6 +254,7 @@ impl<O: Write, E: Write> Ui<O, E> {
                 self.start_spinner()?;
             }
             UiEvent::AuthDeviceCode { url, code } => {
+                self.abandon_active_bash()?;
                 self.stop_spinner()?;
                 self.begin_visible_event()?;
                 writeln!(self.stderr, "Open {url} and enter code: {code}")?;
@@ -219,6 +265,7 @@ impl<O: Write, E: Write> Ui<O, E> {
                 self.stderr.flush()?;
             }
             UiEvent::Warning(message) => {
+                self.abandon_active_bash()?;
                 self.stop_spinner()?;
                 self.begin_visible_event()?;
                 writeln!(self.stderr, "warning: {}", sanitize(&message))?;
@@ -240,6 +287,7 @@ impl<O: Write, E: Write> Ui<O, E> {
     /// text that was already streamed. The returned output is a fallback for
     /// providers that emitted no text deltas for the final turn.
     pub fn finish(&mut self, output: Option<&str>) -> io::Result<()> {
+        self.abandon_active_bash()?;
         self.stop_spinner()?;
         self.finish_streamed_turn()?;
         if !self.turn_had_text
@@ -308,6 +356,157 @@ impl<O: Write, E: Write> Ui<O, E> {
         Ok(())
     }
 
+    fn start_bash(&mut self, internal_call_id: String, args: String) -> io::Result<()> {
+        self.abandon_active_bash()?;
+        self.stop_spinner()?;
+        self.finish_streamed_turn()?;
+        self.begin_visible_event()?;
+        let card = running_bash_card(&args, &[], &[], self.width);
+        self.write_card(&card, RUNNING_BACKGROUND, RUNNING_FOREGROUND)?;
+        self.active_bash = Some(ActiveBash {
+            internal_call_id,
+            args,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            rendered_rows: card.len(),
+        });
+        Ok(())
+    }
+
+    fn append_bash_output(&mut self, stream: BashStream, bytes: &[u8]) -> io::Result<()> {
+        let Some(mut active) = self.active_bash.take() else {
+            return Ok(());
+        };
+        match stream {
+            BashStream::Stdout => active.stdout.extend_from_slice(bytes),
+            BashStream::Stderr => active.stderr.extend_from_slice(bytes),
+        }
+        let card = running_bash_card(&active.args, &active.stdout, &active.stderr, self.width);
+        self.replace_card(
+            active.rendered_rows,
+            &card,
+            RUNNING_BACKGROUND,
+            RUNNING_FOREGROUND,
+        )?;
+        active.rendered_rows = card.len();
+        self.active_bash = Some(active);
+        Ok(())
+    }
+
+    fn finish_bash(&mut self, result: &str, outcome: &Outcome) -> io::Result<()> {
+        let Some(active) = self.active_bash.take() else {
+            return Ok(());
+        };
+        let displayed_result = if result.contains("[discarded after timeout]")
+            && (!active.stdout.is_empty() || !active.stderr.is_empty())
+        {
+            captured_bash_result("status: timed out", &active)
+        } else {
+            result.to_owned()
+        };
+        let card = tool_card(
+            "bash",
+            &active.args,
+            &displayed_result,
+            outcome,
+            None,
+            self.width,
+        );
+        let background = if outcome.succeeded() {
+            SUCCESS_BACKGROUND
+        } else {
+            FAILURE_BACKGROUND
+        };
+        self.replace_card(active.rendered_rows, &card, background, CARD_FOREGROUND)
+    }
+
+    fn abandon_active_bash(&mut self) -> io::Result<()> {
+        let Some(active) = self.active_bash.take() else {
+            return Ok(());
+        };
+        let result = captured_bash_result("status: interrupted", &active);
+        let outcome = Outcome::Failure {
+            kind: "interrupted".to_owned(),
+            message: "Command ended without a result".to_owned(),
+        };
+        let card = tool_card("bash", &active.args, &result, &outcome, None, self.width);
+        self.replace_card(
+            active.rendered_rows,
+            &card,
+            FAILURE_BACKGROUND,
+            CARD_FOREGROUND,
+        )
+    }
+
+    fn replace_card(
+        &mut self,
+        old_rows: usize,
+        card: &[Line],
+        background: Color,
+        foreground: Color,
+    ) -> io::Result<()> {
+        if old_rows > 0 {
+            write!(self.stderr, "\x1b[{old_rows}A")?;
+        }
+        let rows = old_rows.max(card.len());
+        for index in 0..rows {
+            self.stderr.write_all(b"\r\x1b[2K")?;
+            if let Some(line) = card.get(index) {
+                self.write_card_line(line, background, foreground)?;
+            }
+            self.stderr.write_all(b"\n")?;
+        }
+        if old_rows > card.len() {
+            write!(self.stderr, "\x1b[{}A", old_rows - card.len())?;
+        }
+        self.stderr.flush()
+    }
+
+    fn write_card(
+        &mut self,
+        card: &[Line],
+        background: Color,
+        foreground: Color,
+    ) -> io::Result<()> {
+        for line in card {
+            self.write_card_line(line, background, foreground)?;
+            self.stderr.write_all(b"\n")?;
+        }
+        self.stderr.flush()
+    }
+
+    fn write_card_line(
+        &mut self,
+        line: &Line,
+        background: Color,
+        foreground: Color,
+    ) -> io::Result<()> {
+        queue!(
+            self.stderr,
+            SetAttribute(Attribute::Reset),
+            SetBackgroundColor(background),
+            SetForegroundColor(foreground)
+        )?;
+        self.stderr.write_all(b"  ")?;
+        let mut used = 0;
+        for span in line {
+            apply_style(&mut self.stderr, span.style, foreground)?;
+            self.stderr.write_all(span.text.as_bytes())?;
+            used += display_width(&span.text);
+        }
+        queue!(
+            self.stderr,
+            SetForegroundColor(foreground),
+            SetAttribute(Attribute::NormalIntensity)
+        )?;
+        let inner = self.width.saturating_sub(4);
+        for _ in used..inner {
+            self.stderr.write_all(b" ")?;
+        }
+        self.stderr.write_all(b"  ")?;
+        queue!(self.stderr, ResetColor, SetAttribute(Attribute::Reset))
+    }
+
     fn render_tool(
         &mut self,
         name: &str,
@@ -332,34 +531,7 @@ impl<O: Write, E: Write> Ui<O, E> {
         } else {
             FAILURE_BACKGROUND
         };
-        for line in card {
-            queue!(
-                self.stderr,
-                SetAttribute(Attribute::Reset),
-                SetBackgroundColor(background),
-                SetForegroundColor(CARD_FOREGROUND)
-            )?;
-            self.stderr.write_all(b"  ")?;
-            let mut used = 0;
-            for span in line {
-                apply_style(&mut self.stderr, span.style)?;
-                self.stderr.write_all(span.text.as_bytes())?;
-                used += display_width(&span.text);
-            }
-            queue!(
-                self.stderr,
-                SetForegroundColor(CARD_FOREGROUND),
-                SetAttribute(Attribute::NormalIntensity)
-            )?;
-            let inner = self.width.saturating_sub(4);
-            for _ in used..inner {
-                self.stderr.write_all(b" ")?;
-            }
-            self.stderr.write_all(b"  ")?;
-            queue!(self.stderr, ResetColor, SetAttribute(Attribute::Reset))?;
-            self.stderr.write_all(b"\n")?;
-        }
-        self.stderr.flush()
+        self.write_card(&card, background, CARD_FOREGROUND)
     }
 }
 
@@ -400,14 +572,14 @@ fn line(text: impl Into<String>) -> Line {
     vec![span(text, SpanStyle::Normal)]
 }
 
-fn apply_style(writer: &mut impl Write, style: SpanStyle) -> io::Result<()> {
+fn apply_style(writer: &mut impl Write, style: SpanStyle, foreground: Color) -> io::Result<()> {
     queue!(writer, SetAttribute(Attribute::NormalIntensity))?;
     match style {
-        SpanStyle::Normal => queue!(writer, SetForegroundColor(CARD_FOREGROUND))?,
+        SpanStyle::Normal => queue!(writer, SetForegroundColor(foreground))?,
         SpanStyle::Bold => {
             queue!(
                 writer,
-                SetForegroundColor(CARD_FOREGROUND),
+                SetForegroundColor(foreground),
                 SetAttribute(Attribute::Bold)
             )?;
         }
@@ -415,7 +587,7 @@ fn apply_style(writer: &mut impl Write, style: SpanStyle) -> io::Result<()> {
         SpanStyle::Dim => {
             queue!(
                 writer,
-                SetForegroundColor(CARD_FOREGROUND),
+                SetForegroundColor(foreground),
                 SetAttribute(Attribute::Dim)
             )?;
         }
@@ -423,6 +595,60 @@ fn apply_style(writer: &mut impl Write, style: SpanStyle) -> io::Result<()> {
         SpanStyle::Added => queue!(writer, SetForegroundColor(ADDED_FOREGROUND))?,
     }
     Ok(())
+}
+
+fn running_bash_card(args: &str, stdout: &[u8], stderr: &[u8], width: usize) -> Vec<Line> {
+    let value = serde_json::from_str::<Value>(args).ok();
+    let command = value
+        .as_ref()
+        .and_then(|value| value.get("command"))
+        .and_then(Value::as_str)
+        .unwrap_or("<command unavailable>");
+    let timeout = value
+        .as_ref()
+        .and_then(|value| value.get("timeout_seconds"))
+        .and_then(Value::as_u64)
+        .unwrap_or(120);
+    let inner_width = width.max(12).saturating_sub(4).max(1);
+    let mut card = vec![Vec::new()];
+    card.extend(wrap_line(
+        vec![
+            span("$ ", SpanStyle::Normal),
+            span(command, SpanStyle::Bold),
+            span(format!(" (running; timeout {timeout}s)"), SpanStyle::Dim),
+        ],
+        inner_width,
+    ));
+
+    let output = [
+        String::from_utf8_lossy(stdout),
+        String::from_utf8_lossy(stderr),
+    ]
+    .into_iter()
+    .filter(|part| !part.is_empty())
+    .map(|part| part.into_owned())
+    .collect::<Vec<_>>()
+    .join("\n");
+    let body = trim_body(
+        text_lines(&output)
+            .into_iter()
+            .flat_map(|line| wrap_line(line, inner_width))
+            .collect::<Vec<_>>(),
+    );
+    if !body.is_empty() {
+        card.push(Vec::new());
+        card.extend(body);
+    }
+    card.push(Vec::new());
+    card
+}
+
+fn captured_bash_result(status: &str, active: &ActiveBash) -> String {
+    format!(
+        "{status}\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&active.stdout),
+        String::from_utf8_lossy(&active.stderr)
+    )
 }
 
 fn tool_card(
@@ -1080,6 +1306,79 @@ mod tests {
     #[test]
     fn sanitization_removes_terminal_control_sequences() {
         assert_eq!(sanitize("ok\x1b[31mred\x1b[0m\tend"), "okred    end");
+    }
+
+    #[test]
+    fn bash_output_updates_a_dark_gray_card_with_white_text_in_place() {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        {
+            let mut ui = Ui::new(&mut stdout, &mut stderr, true, 80);
+            ui.handle(UiEvent::ToolCall {
+                name: "bash".into(),
+                internal_call_id: "1".into(),
+                args: r#"{"command":"printf hello","timeout_seconds":5}"#.into(),
+                edit_snapshot: None,
+            })
+            .unwrap();
+            ui.handle(UiEvent::BashOutput {
+                stream: BashStream::Stdout,
+                bytes: b"hello".to_vec(),
+            })
+            .unwrap();
+            ui.handle(UiEvent::ToolResult {
+                name: "bash".into(),
+                internal_call_id: "1".into(),
+                args: r#"{"command":"printf hello","timeout_seconds":5}"#.into(),
+                result: "status: 0\nstdout:\nhello\nstderr:\n".into(),
+                outcome: Outcome::Success,
+            })
+            .unwrap();
+            ui.finish(None).unwrap();
+        }
+
+        assert!(stdout.is_empty());
+        let rendered = String::from_utf8(stderr).unwrap();
+        assert!(rendered.contains("\x1b[48;2;48;48;48m"));
+        assert!(rendered.contains("\x1b[38;2;255;255;255m"));
+        assert!(rendered.contains("running; timeout 5s"));
+        assert!(rendered.contains("hello"));
+        assert!(rendered.contains("\x1b[3A"));
+        assert!(rendered.contains("\x1b[48;2;40;50;40m"));
+        assert!(!rendered.contains("Working...") || rendered.ends_with("\r\x1b[2K"));
+    }
+
+    #[test]
+    fn non_tty_ignores_intermediate_bash_output() {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut ui = Ui::new(&mut stdout, &mut stderr, false, 80);
+        ui.handle(UiEvent::ToolCall {
+            name: "bash".into(),
+            internal_call_id: "1".into(),
+            args: r#"{"command":"printf hello"}"#.into(),
+            edit_snapshot: None,
+        })
+        .unwrap();
+        ui.handle(UiEvent::BashOutput {
+            stream: BashStream::Stdout,
+            bytes: b"hello".to_vec(),
+        })
+        .unwrap();
+        ui.handle(UiEvent::ToolResult {
+            name: "bash".into(),
+            internal_call_id: "1".into(),
+            args: r#"{"command":"printf hello"}"#.into(),
+            result: "status: 0\nstdout:\nhello\nstderr:\n".into(),
+            outcome: Outcome::Success,
+        })
+        .unwrap();
+        ui.finish(None).unwrap();
+        drop(ui);
+        assert_eq!(
+            String::from_utf8(stderr).unwrap(),
+            "bash $ printf hello: success\n"
+        );
     }
 
     #[test]

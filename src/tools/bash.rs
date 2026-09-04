@@ -1,8 +1,14 @@
 use std::time::Duration;
 
 use serde::Deserialize;
+use tokio::sync::mpsc::UnboundedSender;
 
-use crate::sandbox::{CommandError, CommandOutput, SandboxTurn};
+#[cfg(test)]
+use crate::event::BashStream;
+use crate::{
+    event::ProgressEvent,
+    sandbox::{CommandError, CommandOutput, SandboxTurn},
+};
 
 const MAX_OUTPUT_BYTES: usize = 50 * 1024;
 const DEFAULT_TIMEOUT_SECONDS: u64 = 120;
@@ -19,7 +25,11 @@ fn default_timeout() -> u64 {
     DEFAULT_TIMEOUT_SECONDS
 }
 
-pub async fn run(sandbox: &SandboxTurn, args: BashArgs) -> std::result::Result<String, String> {
+pub async fn run(
+    sandbox: &SandboxTurn,
+    args: BashArgs,
+    progress: Option<&UnboundedSender<ProgressEvent>>,
+) -> std::result::Result<String, String> {
     if args.command.trim().is_empty() {
         return Err("command cannot be empty".into());
     }
@@ -34,6 +44,7 @@ pub async fn run(sandbox: &SandboxTurn, args: BashArgs) -> std::result::Result<S
             &args.command,
             Duration::from_secs(args.timeout_seconds),
             MAX_OUTPUT_BYTES,
+            progress,
         )
         .await;
     match output {
@@ -77,11 +88,17 @@ pub(crate) async fn run_host_for_test(
     command_text: &str,
     timeout: Duration,
     max_output_bytes: usize,
+    progress: Option<&UnboundedSender<ProgressEvent>>,
 ) -> std::result::Result<CommandOutput, CommandError> {
     use std::process::Stdio;
     use tokio::io::{AsyncRead, AsyncReadExt};
 
-    async fn drain<R>(mut reader: R, limit: usize) -> std::io::Result<(Vec<u8>, bool)>
+    async fn drain<R>(
+        mut reader: R,
+        limit: usize,
+        stream: BashStream,
+        progress: Option<&UnboundedSender<ProgressEvent>>,
+    ) -> std::io::Result<(Vec<u8>, bool)>
     where
         R: AsyncRead + Unpin,
     {
@@ -96,6 +113,14 @@ pub(crate) async fn run_host_for_test(
             let remaining = limit.saturating_sub(bytes.len());
             let keep = remaining.min(count);
             bytes.extend_from_slice(&buffer[..keep]);
+            if keep > 0
+                && let Some(progress) = progress
+            {
+                let _ = progress.send(ProgressEvent::BashOutput {
+                    stream,
+                    bytes: buffer[..keep].to_vec(),
+                });
+            }
             truncated |= keep < count;
         }
         Ok((bytes, truncated))
@@ -135,8 +160,8 @@ pub(crate) async fn run_host_for_test(
     let completed = tokio::time::timeout(timeout, async {
         let (status, stdout, stderr) = tokio::join!(
             child.wait(),
-            drain(stdout, max_output_bytes),
-            drain(stderr, max_output_bytes)
+            drain(stdout, max_output_bytes, BashStream::Stdout, progress),
+            drain(stderr, max_output_bytes, BashStream::Stderr, progress)
         );
         (status, stdout, stderr)
     })
@@ -207,11 +232,45 @@ mod tests {
                 command: "sleep 30 & echo started".into(),
                 timeout_seconds: 1,
             },
+            None,
         )
         .await
         .unwrap_err();
         assert!(output.contains("timed out after 1s"));
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn streams_output_before_the_command_finishes() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let sandbox = SandboxTurn::for_test(temp.path());
+        let (progress, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            run(
+                &sandbox,
+                BashArgs {
+                    command: "printf first; sleep 1; printf second".into(),
+                    timeout_seconds: 5,
+                },
+                Some(&progress),
+            )
+            .await
+        });
+
+        let event = tokio::time::timeout(Duration::from_millis(500), events.recv())
+            .await
+            .expect("first output should arrive before the sleep ends")
+            .expect("progress channel should remain open");
+        assert!(matches!(
+            event,
+            ProgressEvent::BashOutput {
+                stream: BashStream::Stdout,
+                bytes
+            } if bytes == b"first"
+        ));
+        assert!(!task.is_finished());
+        let result = task.await.unwrap().unwrap();
+        assert!(result.contains("firstsecond"));
     }
 
     #[tokio::test]
@@ -224,6 +283,7 @@ mod tests {
                 command: "echo out; echo err >&2; exit 7".into(),
                 timeout_seconds: 5,
             },
+            None,
         )
         .await
         .unwrap_err();

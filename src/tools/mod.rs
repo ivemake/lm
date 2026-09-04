@@ -5,12 +5,13 @@ use std::fmt;
 
 use rig::tool::{Tool, ToolDyn};
 use serde_json::json;
+use tokio::sync::mpsc::UnboundedSender;
 
 use self::{
     bash::{BashArgs, run as run_bash},
     files::{EditArgs, ReadArgs, WriteArgs},
 };
-use crate::sandbox::SandboxTurn;
+use crate::{event::ProgressEvent, sandbox::SandboxTurn};
 
 #[derive(Debug)]
 pub struct ToolError(String);
@@ -124,6 +125,7 @@ impl Tool for EditTool {
 #[derive(Clone)]
 struct BashTool {
     sandbox: SandboxTurn,
+    progress: UnboundedSender<ProgressEvent>,
 }
 
 impl Tool for BashTool {
@@ -149,11 +151,16 @@ impl Tool for BashTool {
     }
 
     async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
-        run_bash(&self.sandbox, args).await.map_err(ToolError)
+        run_bash(&self.sandbox, args, Some(&self.progress))
+            .await
+            .map_err(ToolError)
     }
 }
 
-pub fn default_tools(sandbox: SandboxTurn) -> Vec<Box<dyn ToolDyn>> {
+pub fn default_tools(
+    sandbox: SandboxTurn,
+    progress: UnboundedSender<ProgressEvent>,
+) -> Vec<Box<dyn ToolDyn>> {
     vec![
         Box::new(ReadTool {
             sandbox: sandbox.clone(),
@@ -164,6 +171,6 @@ pub fn default_tools(sandbox: SandboxTurn) -> Vec<Box<dyn ToolDyn>> {
         Box::new(EditTool {
             sandbox: sandbox.clone(),
         }),
-        Box::new(BashTool { sandbox }),
+        Box::new(BashTool { sandbox, progress }),
     ]
 }

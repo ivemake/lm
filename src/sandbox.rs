@@ -8,12 +8,13 @@ use std::{
 };
 
 use microsandbox::{ExecControl, ExecEvent, NetworkPolicy, Sandbox};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, mpsc::UnboundedSender};
 use uuid::Uuid;
 
 use crate::{
     config::{EffectiveSandboxConfig, parse_network_allow_rule},
     error::{Error, Result},
+    event::{BashStream, ProgressEvent},
 };
 
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -421,6 +422,7 @@ impl SandboxTurn {
         command: &str,
         timeout: Duration,
         max_output_bytes: usize,
+        progress: Option<&UnboundedSender<ProgressEvent>>,
     ) -> std::result::Result<CommandOutput, CommandError> {
         match &self.inner.runtime {
             Runtime::Microsandbox(sandbox) => {
@@ -431,9 +433,11 @@ impl SandboxTurn {
                     .map_err(|error| CommandError::Message(format!("start shell: {error}")))?;
                 let control = handle.control();
                 *self.inner.active_exec.lock().await = Some(control.clone());
-                let result =
-                    tokio::time::timeout(timeout, collect_bounded(&mut handle, max_output_bytes))
-                        .await;
+                let result = tokio::time::timeout(
+                    timeout,
+                    collect_bounded(&mut handle, max_output_bytes, progress),
+                )
+                .await;
                 *self.inner.active_exec.lock().await = None;
                 match result {
                     Ok(result) => result,
@@ -451,6 +455,7 @@ impl SandboxTurn {
                     command,
                     timeout,
                     max_output_bytes,
+                    progress,
                 )
                 .await
             }
@@ -488,6 +493,7 @@ impl SandboxTurn {
 async fn collect_bounded(
     handle: &mut microsandbox::ExecHandle,
     max_output_bytes: usize,
+    progress: Option<&UnboundedSender<ProgressEvent>>,
 ) -> std::result::Result<CommandOutput, CommandError> {
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
@@ -497,10 +503,14 @@ async fn collect_bounded(
         match event {
             ExecEvent::Started { .. } => {}
             ExecEvent::Stdout(bytes) => {
-                append_bounded(&mut stdout, &bytes, max_output_bytes, &mut stdout_truncated);
+                let kept =
+                    append_bounded(&mut stdout, &bytes, max_output_bytes, &mut stdout_truncated);
+                send_bash_output(progress, BashStream::Stdout, &bytes[..kept]);
             }
             ExecEvent::Stderr(bytes) => {
-                append_bounded(&mut stderr, &bytes, max_output_bytes, &mut stderr_truncated);
+                let kept =
+                    append_bounded(&mut stderr, &bytes, max_output_bytes, &mut stderr_truncated);
+                send_bash_output(progress, BashStream::Stderr, &bytes[..kept]);
             }
             ExecEvent::Exited { code } => {
                 return Ok(CommandOutput {
@@ -526,11 +536,27 @@ async fn collect_bounded(
     ))
 }
 
-fn append_bounded(target: &mut Vec<u8>, bytes: &[u8], limit: usize, truncated: &mut bool) {
+fn append_bounded(target: &mut Vec<u8>, bytes: &[u8], limit: usize, truncated: &mut bool) -> usize {
     let remaining = limit.saturating_sub(target.len());
     let keep = remaining.min(bytes.len());
     target.extend_from_slice(&bytes[..keep]);
     *truncated |= keep < bytes.len();
+    keep
+}
+
+fn send_bash_output(
+    progress: Option<&UnboundedSender<ProgressEvent>>,
+    stream: BashStream,
+    bytes: &[u8],
+) {
+    if !bytes.is_empty()
+        && let Some(progress) = progress
+    {
+        let _ = progress.send(ProgressEvent::BashOutput {
+            stream,
+            bytes: bytes.to_vec(),
+        });
+    }
 }
 
 fn network_policy(rules: &[String]) -> std::result::Result<NetworkPolicy, String> {
@@ -645,6 +671,7 @@ mod tests {
                 "test \"$(pwd)\" = /workspace/nested && test ! -e ../.lm/secret && printf isolated > ../result.txt",
                 Duration::from_secs(30),
                 1024,
+                None,
             )
             .await
             .unwrap();

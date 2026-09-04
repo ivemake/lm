@@ -130,7 +130,7 @@ where
     let mut builder = AgentBuilder::new(model)
         .name("lm")
         .preamble(PREAMBLE)
-        .tools(tools::default_tools(sandbox.clone()))
+        .tools(tools::default_tools(sandbox.clone(), progress.clone()))
         .default_max_turns(MAX_TURNS)
         .add_hook(Progress::new(progress, sandbox));
     if let Some(effort) = effort {

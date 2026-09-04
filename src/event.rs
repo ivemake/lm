@@ -72,6 +72,12 @@ impl EditSnapshot {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BashStream {
+    Stdout,
+    Stderr,
+}
+
 #[derive(Clone, Debug)]
 pub enum ProgressEvent {
     CompletionCall,
@@ -89,6 +95,13 @@ pub enum ProgressEvent {
         args: String,
         result: String,
         outcome: Outcome,
+    },
+    /// A bounded output chunk from the sole active bash tool. Agent tool
+    /// concurrency is fixed at one, so ToolCall/ToolResult bracket these
+    /// chunks without another invocation identifier.
+    BashOutput {
+        stream: BashStream,
+        bytes: Vec<u8>,
     },
     InvalidToolCall {
         name: String,
