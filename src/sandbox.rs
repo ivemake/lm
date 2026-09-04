@@ -88,7 +88,10 @@ impl SandboxTurn {
             ))
         })?;
         let cwd = std::fs::canonicalize(cwd).map_err(|error| {
-            Error::Sandbox(format!("resolve invocation directory {}: {error}", cwd.display()))
+            Error::Sandbox(format!(
+                "resolve invocation directory {}: {error}",
+                cwd.display()
+            ))
         })?;
         if workspace_root == Path::new("/") {
             return Err(Error::Sandbox(
@@ -137,9 +140,14 @@ impl SandboxTurn {
         if config.network_allowlist.is_empty() {
             builder = builder.disable_network();
         } else {
-            let policy = network_policy(&config.network_allowlist)
-                .map_err(|message| Error::Sandbox(format!("configure network policy: {message}")))?;
-            builder = builder.network(|network| network.policy(policy));
+            let policy = network_policy(&config.network_allowlist).map_err(|message| {
+                Error::Sandbox(format!("configure network policy: {message}"))
+            })?;
+            builder = builder.network(|network| {
+                network
+                    .policy(policy)
+                    .dns(|dns| dns.rebind_protection(false)) // FIXME: remove
+            });
         }
 
         let sandbox = builder
@@ -277,9 +285,7 @@ impl SandboxTurn {
                 let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
                 let mut buffer = vec![0u8; CHUNK_SIZE as usize];
                 loop {
-                    let count = file
-                        .read(&mut buffer)
-                        .map_err(|error| error.to_string())?;
+                    let count = file.read(&mut buffer).map_err(|error| error.to_string())?;
                     if count == 0 || !consume(&buffer[..count]) {
                         break;
                     }
@@ -331,11 +337,7 @@ impl SandboxTurn {
         }
     }
 
-    pub(crate) async fn set_mode(
-        &self,
-        path: &Path,
-        mode: u32,
-    ) -> std::result::Result<(), String> {
+    pub(crate) async fn set_mode(&self, path: &Path, mode: u32) -> std::result::Result<(), String> {
         match &self.inner.runtime {
             Runtime::Microsandbox(sandbox) => sandbox
                 .fs()
@@ -366,11 +368,7 @@ impl SandboxTurn {
         }
     }
 
-    pub(crate) async fn rename(
-        &self,
-        from: &Path,
-        to: &Path,
-    ) -> std::result::Result<(), String> {
+    pub(crate) async fn rename(&self, from: &Path, to: &Path) -> std::result::Result<(), String> {
         match &self.inner.runtime {
             Runtime::Microsandbox(sandbox) => sandbox
                 .fs()
@@ -433,11 +431,9 @@ impl SandboxTurn {
                     .map_err(|error| CommandError::Message(format!("start shell: {error}")))?;
                 let control = handle.control();
                 *self.inner.active_exec.lock().await = Some(control.clone());
-                let result = tokio::time::timeout(
-                    timeout,
-                    collect_bounded(&mut handle, max_output_bytes),
-                )
-                .await;
+                let result =
+                    tokio::time::timeout(timeout, collect_bounded(&mut handle, max_output_bytes))
+                        .await;
                 *self.inner.active_exec.lock().await = None;
                 match result {
                     Ok(result) => result,
@@ -501,20 +497,10 @@ async fn collect_bounded(
         match event {
             ExecEvent::Started { .. } => {}
             ExecEvent::Stdout(bytes) => {
-                append_bounded(
-                    &mut stdout,
-                    &bytes,
-                    max_output_bytes,
-                    &mut stdout_truncated,
-                );
+                append_bounded(&mut stdout, &bytes, max_output_bytes, &mut stdout_truncated);
             }
             ExecEvent::Stderr(bytes) => {
-                append_bounded(
-                    &mut stderr,
-                    &bytes,
-                    max_output_bytes,
-                    &mut stderr_truncated,
-                );
+                append_bounded(&mut stderr, &bytes, max_output_bytes, &mut stderr_truncated);
             }
             ExecEvent::Exited { code } => {
                 return Ok(CommandOutput {

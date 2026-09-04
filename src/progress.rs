@@ -37,9 +37,7 @@ impl<M: CompletionModel> AgentHook<M> for Progress {
             StepEvent::TextDelta { delta, .. } => {
                 self.send(ProgressEvent::TextDelta(delta.to_owned()))
             }
-            StepEvent::ModelTurnFinished { .. } => {
-                self.send(ProgressEvent::ModelTurnFinished)
-            }
+            StepEvent::ModelTurnFinished { .. } => self.send(ProgressEvent::ModelTurnFinished),
             StepEvent::ToolCall {
                 tool_name,
                 internal_call_id,

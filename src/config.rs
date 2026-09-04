@@ -289,9 +289,7 @@ pub fn get(
         "sandbox.image" => Ok(config.sandbox.image),
         "sandbox.memory_mib" => Ok(config.sandbox.memory_mib.to_string()),
         "sandbox.vcpus" => Ok(config.sandbox.vcpus.to_string()),
-        "sandbox.network_allowlist" => Ok(format_string_array(
-            &config.sandbox.network_allowlist,
-        )),
+        "sandbox.network_allowlist" => Ok(format_string_array(&config.sandbox.network_allowlist)),
         _ => Err(unknown_key(key)),
     }
 }
@@ -326,9 +324,9 @@ pub fn set(config: &mut Config, key: &str, raw_value: &str) -> Result<()> {
             config.sandbox.image = Some(value.to_owned());
         }
         "sandbox.memory_mib" => {
-            let memory = value.parse::<u32>().map_err(|_| {
-                Error::Message("sandbox.memory_mib must be an integer".into())
-            })?;
+            let memory = value
+                .parse::<u32>()
+                .map_err(|_| Error::Message("sandbox.memory_mib must be an integer".into()))?;
             if !(MIN_SANDBOX_MEMORY_MIB..=MAX_SANDBOX_MEMORY_MIB).contains(&memory) {
                 return Err(Error::Message(format!(
                     "sandbox.memory_mib must be between {MIN_SANDBOX_MEMORY_MIB} and {MAX_SANDBOX_MEMORY_MIB}"

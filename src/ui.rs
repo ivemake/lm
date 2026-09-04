@@ -246,7 +246,8 @@ impl<O: Write, E: Write> Ui<O, E> {
             && let Some(text) = output
             && !text.is_empty()
         {
-            self.stdout.write_all(text.trim_end_matches('\n').as_bytes())?;
+            self.stdout
+                .write_all(text.trim_end_matches('\n').as_bytes())?;
             self.stdout.write_all(b"\n")?;
             self.stdout.flush()?;
         }

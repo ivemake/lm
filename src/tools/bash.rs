@@ -19,10 +19,7 @@ fn default_timeout() -> u64 {
     DEFAULT_TIMEOUT_SECONDS
 }
 
-pub async fn run(
-    sandbox: &SandboxTurn,
-    args: BashArgs,
-) -> std::result::Result<String, String> {
+pub async fn run(sandbox: &SandboxTurn, args: BashArgs) -> std::result::Result<String, String> {
     if args.command.trim().is_empty() {
         return Err("command cannot be empty".into());
     }
@@ -149,10 +146,10 @@ pub(crate) async fn run_host_for_test(
             guard.0 = None;
             let status = status
                 .map_err(|error| CommandError::Message(format!("wait for shell: {error}")))?;
-            let (stdout, stdout_truncated) = stdout
-                .map_err(|error| CommandError::Message(format!("read stdout: {error}")))?;
-            let (stderr, stderr_truncated) = stderr
-                .map_err(|error| CommandError::Message(format!("read stderr: {error}")))?;
+            let (stdout, stdout_truncated) =
+                stdout.map_err(|error| CommandError::Message(format!("read stdout: {error}")))?;
+            let (stderr, stderr_truncated) =
+                stderr.map_err(|error| CommandError::Message(format!("read stderr: {error}")))?;
             #[cfg(unix)]
             let code = {
                 use std::os::unix::process::ExitStatusExt;

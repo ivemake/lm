@@ -19,7 +19,7 @@ use crate::{
     tools,
 };
 
-const MAX_TURNS: usize = 32;
+const MAX_TURNS: usize = 512;
 const PREAMBLE: &str = r#"You are a coding agent. Work autonomously until the user's request is resolved or you are blocked. Inspect relevant files before making changes, follow repository-local instructions and conventions, and make precise edits. Do not overwrite or revert unrelated user changes. Verify your work when practical. Keep your final answer concise and state what you completed or what prevented completion."#;
 
 #[derive(Debug)]
@@ -61,14 +61,7 @@ pub async fn run(
                 let client = openai::Client::from_env()
                     .map_err(|error| Error::Agent(format!("configure OpenAI: {error}")))?;
                 let model = client.completion_model(model_name);
-                run_with_model(
-                    model,
-                    sandbox.clone(),
-                    history,
-                    prompt,
-                    progress.clone(),
-                )
-                .await
+                run_with_model(model, sandbox.clone(), history, prompt, progress.clone()).await
             }
             Provider::Codex => {
                 let access = crate::oauth::access().await?;
@@ -82,14 +75,7 @@ pub async fn run(
                     .build()
                     .map_err(|error| Error::Agent(format!("configure Codex: {error}")))?;
                 let model = client.completion_model(model_name);
-                run_with_model(
-                    model,
-                    sandbox.clone(),
-                    history,
-                    prompt,
-                    progress.clone(),
-                )
-                .await
+                run_with_model(model, sandbox.clone(), history, prompt, progress.clone()).await
             }
         }
     };
@@ -143,9 +129,7 @@ where
             Some(Ok(_)) => {}
             Some(Err(error)) => return Err(Error::Agent(error.to_string())),
             None => {
-                return Err(Error::Agent(
-                    "stream ended without a final response".into(),
-                ));
+                return Err(Error::Agent("stream ended without a final response".into()));
             }
         }
     };

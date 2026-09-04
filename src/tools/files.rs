@@ -38,10 +38,7 @@ pub struct EditArgs {
     pub new_text: String,
 }
 
-pub async fn read(
-    sandbox: &SandboxTurn,
-    args: ReadArgs,
-) -> std::result::Result<String, String> {
+pub async fn read(sandbox: &SandboxTurn, args: ReadArgs) -> std::result::Result<String, String> {
     if args.offset == 0 {
         return Err("offset must be at least 1".into());
     }
@@ -162,10 +159,7 @@ impl ReadCollector {
     }
 }
 
-pub async fn write(
-    sandbox: &SandboxTurn,
-    args: WriteArgs,
-) -> std::result::Result<String, String> {
+pub async fn write(sandbox: &SandboxTurn, args: WriteArgs) -> std::result::Result<String, String> {
     let path = sandbox.resolve(&args.path)?;
     atomic_write(sandbox, &path, args.content.as_bytes()).await?;
     Ok(format!(
@@ -175,10 +169,7 @@ pub async fn write(
     ))
 }
 
-pub async fn edit(
-    sandbox: &SandboxTurn,
-    args: EditArgs,
-) -> std::result::Result<String, String> {
+pub async fn edit(sandbox: &SandboxTurn, args: EditArgs) -> std::result::Result<String, String> {
     if args.old_text.is_empty() {
         return Err("old_text cannot be empty".into());
     }
