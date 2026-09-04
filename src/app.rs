@@ -4,7 +4,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::{
     agent,
-    cli::{AuthOperation, Cli, Command, ConfigOperation},
+    cli::{AuthOperation, Cli, Command, ConfigOperation, ReasoningEffort},
     config::{self, ConfigPaths},
     context::{self, Context},
     error::{Error, Result},
@@ -19,9 +19,9 @@ pub async fn execute(
     progress: UnboundedSender<ProgressEvent>,
 ) -> Result<String> {
     if let Some(command) = cli.command {
-        if cli.new || cli.btw || cli.prompt.is_some() {
+        if cli.new || cli.btw || cli.effort.is_some() || cli.prompt.is_some() {
             return Err(Error::Message(
-                "--new, --btw, and PROMPT cannot be used with a subcommand".into(),
+                "--new, --btw, --effort, and PROMPT cannot be used with a subcommand".into(),
             ));
         }
         return execute_command(command, cwd, paths, &progress).await;
@@ -30,8 +30,10 @@ pub async fn execute(
     let context = context::discover(cwd)?;
     match cli.prompt {
         None => {
-            if cli.new || cli.btw {
-                return Err(Error::Message("--new and --btw require a prompt".into()));
+            if cli.new || cli.btw || cli.effort.is_some() {
+                return Err(Error::Message(
+                    "--new, --btw, and --effort require a prompt".into(),
+                ));
             }
             status(context.as_ref(), paths)
         }
@@ -43,6 +45,7 @@ pub async fn execute(
                 &prompt,
                 cli.new,
                 cli.btw,
+                cli.effort,
                 &progress,
             )
             .await
@@ -135,6 +138,7 @@ async fn run_prompt(
     prompt: &str,
     new: bool,
     btw: bool,
+    effort: Option<ReasoningEffort>,
     progress: &UnboundedSender<ProgressEvent>,
 ) -> Result<String> {
     if (new || btw) && context.is_none() {
@@ -154,6 +158,7 @@ async fn run_prompt(
             workspace_root,
             cwd,
             &sandbox,
+            effort,
             Vec::new(),
             prompt,
             progress.clone(),
@@ -174,6 +179,7 @@ async fn run_prompt(
             workspace_root,
             cwd,
             &sandbox,
+            effort,
             history,
             prompt,
             progress.clone(),
@@ -197,6 +203,7 @@ async fn run_prompt(
         workspace_root,
         cwd,
         &sandbox,
+        effort,
         history,
         prompt,
         progress.clone(),

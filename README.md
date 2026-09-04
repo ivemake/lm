@@ -92,11 +92,17 @@ lm --new "Draft an implementation plan"
 # Use current history without appending this turn.
 lm --btw "What do you mean by that?"
 
+# Set reasoning effort for one invocation.
+lm --effort high "Solve this carefully"
+lm -e low "Make this small edit"
+
 # Print status; this never contacts a provider.
 lm
 ```
 
 `--btw` suppresses transcript persistence only. Its agent still has `write`, `edit`, and `bash`, so it can modify the working tree.
+
+`--effort` (`-e`) accepts `none`, `minimal`, `low`, `medium`, `high`, or `xhigh`. It applies only to that invocation and is sent to every model request in its tool loop. If omitted, the provider's default is preserved. Support for a particular effort level depends on the selected model; unsupported combinations are reported as provider errors.
 
 Nested contexts are allowed. `lm` discovers the nearest `.lm` directory while walking from the invocation directory toward the filesystem root.
 

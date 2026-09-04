@@ -11,6 +11,7 @@ use rig::{
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::{
+    cli::ReasoningEffort,
     config::{EffectiveSandboxConfig, Provider},
     error::{Error, Result},
     event::ProgressEvent,
@@ -34,6 +35,7 @@ pub async fn run(
     workspace_root: &Path,
     cwd: &Path,
     sandbox_config: &EffectiveSandboxConfig,
+    effort: Option<ReasoningEffort>,
     history: Vec<serde_json::Value>,
     prompt: &str,
     progress: UnboundedSender<ProgressEvent>,
@@ -61,7 +63,15 @@ pub async fn run(
                 let client = openai::Client::from_env()
                     .map_err(|error| Error::Agent(format!("configure OpenAI: {error}")))?;
                 let model = client.completion_model(model_name);
-                run_with_model(model, sandbox.clone(), history, prompt, progress.clone()).await
+                run_with_model(
+                    model,
+                    sandbox.clone(),
+                    effort,
+                    history,
+                    prompt,
+                    progress.clone(),
+                )
+                .await
             }
             Provider::Codex => {
                 let access = crate::oauth::access().await?;
@@ -75,7 +85,15 @@ pub async fn run(
                     .build()
                     .map_err(|error| Error::Agent(format!("configure Codex: {error}")))?;
                 let model = client.completion_model(model_name);
-                run_with_model(model, sandbox.clone(), history, prompt, progress.clone()).await
+                run_with_model(
+                    model,
+                    sandbox.clone(),
+                    effort,
+                    history,
+                    prompt,
+                    progress.clone(),
+                )
+                .await
             }
         }
     };
@@ -101,6 +119,7 @@ pub async fn run(
 async fn run_with_model<M>(
     model: M,
     sandbox: SandboxTurn,
+    effort: Option<ReasoningEffort>,
     history: Vec<Message>,
     prompt: &str,
     progress: UnboundedSender<ProgressEvent>,
@@ -108,13 +127,18 @@ async fn run_with_model<M>(
 where
     M: CompletionModel + 'static,
 {
-    let agent = AgentBuilder::new(model)
+    let mut builder = AgentBuilder::new(model)
         .name("lm")
         .preamble(PREAMBLE)
         .tools(tools::default_tools(sandbox.clone()))
         .default_max_turns(MAX_TURNS)
-        .add_hook(Progress::new(progress, sandbox))
-        .build();
+        .add_hook(Progress::new(progress, sandbox));
+    if let Some(effort) = effort {
+        builder = builder.additional_params(serde_json::json!({
+            "reasoning": { "effort": effort.as_str() }
+        }));
+    }
+    let agent = builder.build();
     let mut stream = agent
         .runner(prompt)
         .history(history)
@@ -180,10 +204,12 @@ mod tests {
             ],
         ]);
 
+        let request_log = model.clone();
         let (progress, mut events) = tokio::sync::mpsc::unbounded_channel();
         let outcome = run_with_model(
             model,
             SandboxTurn::for_test(temp.path()),
+            Some(ReasoningEffort::High),
             Vec::new(),
             "Read the note",
             progress,
@@ -191,10 +217,44 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(outcome.output, "I read the note.");
+        let requests = request_log.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(|request| {
+            request.additional_params
+                == Some(serde_json::json!({
+                    "reasoning": { "effort": "high" }
+                }))
+        }));
         assert!(!outcome.messages.is_empty());
         assert!(
             std::iter::from_fn(|| events.try_recv().ok())
                 .any(|event| matches!(event, ProgressEvent::ToolResult { .. }))
         );
+    }
+
+    #[tokio::test]
+    async fn omits_reasoning_params_when_effort_is_not_set() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let model = MockCompletionModel::from_stream_turns([vec![
+            MockStreamEvent::text("Done."),
+            MockStreamEvent::final_response_with_total_tokens(0),
+        ]]);
+        let request_log = model.clone();
+        let (progress, _events) = tokio::sync::mpsc::unbounded_channel();
+
+        run_with_model(
+            model,
+            SandboxTurn::for_test(temp.path()),
+            None,
+            Vec::new(),
+            "Do it",
+            progress,
+        )
+        .await
+        .unwrap();
+
+        let requests = request_log.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].additional_params, None);
     }
 }
