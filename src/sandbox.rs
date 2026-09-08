@@ -44,6 +44,7 @@ struct Inner {
     active_exec: Mutex<Option<ExecControl>>,
     shutdown_lock: Mutex<()>,
     stopped: AtomicBool,
+    readonly: bool,
 }
 
 enum Runtime {
@@ -81,6 +82,7 @@ impl SandboxTurn {
         config: &EffectiveSandboxConfig,
         workspace_root: &Path,
         cwd: &Path,
+        readonly: bool,
     ) -> Result<Self> {
         if microsandbox::default_backend_info().kind != microsandbox::BackendKind::Local {
             return Err(Error::Sandbox(
@@ -133,9 +135,10 @@ impl SandboxTurn {
             .security(microsandbox::sandbox::SecurityProfile::Restricted)
             .workdir(guest_cwd_utf8)
             .volume(guest_root_utf8, |mount| {
-                mount
+                let mount = mount
                     .bind(&workspace_root)
-                    .stat_virtualization(microsandbox::sandbox::StatVirtualization::Off)
+                    .stat_virtualization(microsandbox::sandbox::StatVirtualization::Off);
+                if readonly { mount.readonly() } else { mount }
             })
             .ephemeral(true);
         if lm_dir.is_dir() {
@@ -167,12 +170,19 @@ impl SandboxTurn {
                 active_exec: Mutex::new(None),
                 shutdown_lock: Mutex::new(()),
                 stopped: AtomicBool::new(false),
+                readonly,
             }),
         })
     }
 
     #[cfg(test)]
     pub(crate) fn for_test(cwd: &Path) -> Self {
+        Self::for_test_with_readonly(cwd, false)
+    }
+
+    /// Sets prompt metadata only; the host test runtime does not enforce mounts.
+    #[cfg(test)]
+    pub(crate) fn for_test_with_readonly(cwd: &Path, readonly: bool) -> Self {
         Self {
             inner: Arc::new(Inner {
                 runtime: Runtime::Host,
@@ -180,8 +190,13 @@ impl SandboxTurn {
                 active_exec: Mutex::new(None),
                 shutdown_lock: Mutex::new(()),
                 stopped: AtomicBool::new(false),
+                readonly,
             }),
         }
+    }
+
+    pub(crate) fn readonly(&self) -> bool {
+        self.inner.readonly
     }
 
     pub(crate) fn resolve(&self, raw: &str) -> std::result::Result<PathBuf, String> {
@@ -703,6 +718,156 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires the microsandbox runtime and hardware virtualization"]
+    async fn real_microvm_readonly_workspace_rejects_mutation() {
+        use crate::tools::files::{self, EditArgs, ReadArgs, WriteArgs};
+
+        // Exercise both context-style mounts and standalone invocation roots.
+        for context in [false, true] {
+            let temp = tempfile::tempdir_in("/tmp").unwrap();
+            std::fs::write(temp.path().join("note.txt"), "original").unwrap();
+            std::fs::create_dir(temp.path().join("nested")).unwrap();
+            std::os::unix::fs::symlink("note.txt", temp.path().join("link")).unwrap();
+            if context {
+                std::fs::create_dir(temp.path().join(".lm")).unwrap();
+                std::fs::write(temp.path().join(".lm/secret"), "host state").unwrap();
+            }
+            let config = EffectiveSandboxConfig {
+                image: "alpine".into(),
+                memory_mib: 512,
+                vcpus: 1,
+                network_allowlist: Vec::new(),
+            };
+            let cwd = if context {
+                temp.path().join("nested")
+            } else {
+                temp.path().to_path_buf()
+            };
+            let sandbox = SandboxTurn::start(&config, temp.path(), &cwd, true)
+                .await
+                .unwrap();
+            let expected_cwd = if context {
+                "/workspace/nested"
+            } else {
+                "/workspace"
+            };
+            let output = sandbox.run_shell(
+                &format!("test \"$(pwd)\" = {expected_cwd} && test ! -e /workspace/.lm/secret && test \"$(cat /workspace/note.txt)\" = original"),
+                Duration::from_secs(30), 1024, None,
+            ).await.unwrap();
+            assert_eq!(output.code, 0);
+
+            for command in [
+                "printf changed > /workspace/note.txt",
+                "touch /workspace/new.txt",
+                "mkdir /workspace/new-dir",
+                "mv /workspace/note.txt /workspace/renamed.txt",
+                "rm /workspace/note.txt",
+                "printf changed > /workspace/link",
+                "ln -s /workspace/note.txt /tmp/workspace-link && printf changed > /tmp/workspace-link",
+            ] {
+                let output = sandbox
+                    .run_shell(command, Duration::from_secs(30), 1024, None)
+                    .await
+                    .unwrap();
+                assert_ne!(output.code, 0, "unexpected success: {command}");
+            }
+            let relative = if context { "../note.txt" } else { "note.txt" };
+            for path in [
+                relative,
+                "/workspace/new.txt",
+                "/workspace/link",
+                "/tmp/workspace-link",
+            ] {
+                assert!(
+                    files::write(
+                        &sandbox,
+                        WriteArgs {
+                            path: path.into(),
+                            content: "changed".into()
+                        }
+                    )
+                    .await
+                    .is_err()
+                );
+            }
+            for path in [relative, "/workspace/link", "/tmp/workspace-link"] {
+                assert!(
+                    files::edit(
+                        &sandbox,
+                        EditArgs {
+                            path: path.into(),
+                            old_text: "original".into(),
+                            new_text: "changed".into()
+                        }
+                    )
+                    .await
+                    .is_err()
+                );
+            }
+            assert_eq!(
+                files::read(
+                    &sandbox,
+                    ReadArgs {
+                        path: relative.into(),
+                        offset: 1,
+                        limit: 1
+                    }
+                )
+                .await
+                .unwrap(),
+                "original"
+            );
+
+            files::write(
+                &sandbox,
+                WriteArgs {
+                    path: "/tmp/scratch".into(),
+                    content: "original".into(),
+                },
+            )
+            .await
+            .unwrap();
+            files::edit(
+                &sandbox,
+                EditArgs {
+                    path: "/tmp/scratch".into(),
+                    old_text: "original".into(),
+                    new_text: "edited".into(),
+                },
+            )
+            .await
+            .unwrap();
+            let output = sandbox
+                .run_shell(
+                    "test \"$(cat /tmp/scratch)\" = edited && printf shell > /tmp/shell-scratch",
+                    Duration::from_secs(30),
+                    1024,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(output.code, 0);
+            sandbox.shutdown().await.unwrap();
+
+            assert_eq!(
+                std::fs::read_to_string(temp.path().join("note.txt")).unwrap(),
+                "original"
+            );
+            assert!(temp.path().join("link").is_symlink());
+            assert!(!temp.path().join("new.txt").exists());
+            assert!(!temp.path().join("new-dir").exists());
+            assert!(!temp.path().join("renamed.txt").exists());
+            if context {
+                assert_eq!(
+                    std::fs::read_to_string(temp.path().join(".lm/secret")).unwrap(),
+                    "host state"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the microsandbox runtime and hardware virtualization"]
     async fn real_microvm_persists_workspace_and_hides_lm_state() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         std::fs::create_dir(temp.path().join(".lm")).unwrap();
@@ -715,7 +880,7 @@ mod tests {
         };
         let invocation_dir = temp.path().join("nested");
         std::fs::create_dir(&invocation_dir).unwrap();
-        let sandbox = SandboxTurn::start(&config, temp.path(), &invocation_dir)
+        let sandbox = SandboxTurn::start(&config, temp.path(), &invocation_dir, false)
             .await
             .unwrap();
         let output = sandbox

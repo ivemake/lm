@@ -249,3 +249,40 @@ fn new_without_prompt_is_a_usage_error() {
     let status = lm(temp.path(), temp.path()).arg("--new").status().unwrap();
     assert_eq!(status.code(), Some(2));
 }
+
+#[test]
+fn readonly_flags_reach_prompt_execution() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    for flag in ["--readonly", "-ro"] {
+        let output = lm(temp.path(), temp.path())
+            .args([flag, "Review this code"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8(output.stderr)
+                .unwrap()
+                .contains("no model configured")
+        );
+
+        let output = lm(temp.path(), temp.path()).arg(flag).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8(output.stderr).unwrap().contains("PROMPT"));
+    }
+}
+
+#[test]
+fn readonly_alias_after_separator_is_a_prompt() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let output = lm(temp.path(), temp.path())
+        .args(["--", "-ro"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("no model configured")
+    );
+}

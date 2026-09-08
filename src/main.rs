@@ -5,7 +5,7 @@ use lm::{app, cancellation::Cancellation, cli::Cli, config::ConfigPaths, ui};
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(lm::cli::normalize_args(std::env::args_os()));
     let cwd = match std::env::current_dir() {
         Ok(cwd) => cwd,
         Err(error) => {

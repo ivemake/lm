@@ -22,9 +22,10 @@ pub async fn execute(
     cancellation: Cancellation,
 ) -> Result<String> {
     if let Some(command) = cli.command {
-        if cli.new || cli.btw || cli.effort.is_some() || cli.prompt.is_some() {
+        if cli.new || cli.btw || cli.effort.is_some() || cli.readonly || cli.prompt.is_some() {
             return Err(Error::Message(
-                "--new, --btw, --effort, and PROMPT cannot be used with a subcommand".into(),
+                "--new, --btw, --effort, --readonly, and PROMPT cannot be used with a subcommand"
+                    .into(),
             ));
         }
         return execute_command(command, cwd, paths, &progress, &cancellation).await;
@@ -33,9 +34,9 @@ pub async fn execute(
     let context = context::discover(cwd)?;
     match cli.prompt {
         None => {
-            if cli.new || cli.btw || cli.effort.is_some() {
+            if cli.new || cli.btw || cli.effort.is_some() || cli.readonly {
                 return Err(Error::Message(
-                    "--new, --btw, and --effort require a prompt".into(),
+                    "--new, --btw, --effort, and --readonly require a prompt".into(),
                 ));
             }
             status(context.as_ref(), paths, &cancellation).await
@@ -49,6 +50,7 @@ pub async fn execute(
                 new: cli.new,
                 btw: cli.btw,
                 effort: cli.effort,
+                readonly: cli.readonly,
                 progress: &progress,
                 cancellation,
             })
@@ -164,6 +166,7 @@ struct PromptRequest<'a> {
     new: bool,
     btw: bool,
     effort: Option<ReasoningEffort>,
+    readonly: bool,
     progress: &'a UnboundedSender<ProgressEvent>,
     cancellation: Cancellation,
 }
@@ -177,6 +180,7 @@ async fn run_prompt(request: PromptRequest<'_>) -> Result<String> {
         new,
         btw,
         effort,
+        readonly,
         progress,
         cancellation,
     } = request;
@@ -196,6 +200,7 @@ async fn run_prompt(request: PromptRequest<'_>) -> Result<String> {
         cwd,
         sandbox: &effective.sandbox,
         effort,
+        readonly,
         history: prepared.history,
         prompt,
         progress: progress.clone(),

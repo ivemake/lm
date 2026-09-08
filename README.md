@@ -96,6 +96,10 @@ lm --btw "What do you mean by that?"
 lm --effort high "Solve this carefully"
 lm -e low "Make this small edit"
 
+# Review or plan without allowing guest tools to modify the workspace.
+lm --readonly "Review this code without changing it"
+lm -ro "Draft an implementation plan"
+
 # Print status; this never contacts a provider.
 lm
 ```
@@ -150,6 +154,8 @@ One Alpine microVM is created per prompt and shared by all tool calls in that pr
 - `bash`: run Alpine `/bin/sh -lc` with bounded output and a timeout.
 
 Inside a context, its root is mounted read-write at `/workspace` in the guest, with the `.lm` control directory hidden behind an ephemeral mount. Outside a context, the invocation directory is mounted at `/workspace`. Relative paths and shell commands still run from the corresponding directory beneath `/workspace` where `lm` was invoked. Workspace changes persist on the host and are immediately visible across tools. All tools may access the guest filesystem, including through symlinks; isolation from unmounted host files is enforced by the sandbox. Absolute paths outside the mounted workspace refer to the guest filesystem, are isolated from the host, and disappear when the VM stops.
+
+Pass `--readonly` (alias `-ro`) with a prompt to mount `/workspace` read-only for that invocation. The mount enforces the restriction for both shell commands and file tools, and the system prompt tells the agent to inspect rather than modify workspace files. Without the flag, the workspace remains read-write. Writable guest paths such as `/tmp` remain available for ephemeral scratch files; the hidden `.lm` mount remains separate from host control state. This is not a read-only session or a network restriction: host-side session history still persists normally unless `--btw` is used, and network policy is unchanged. The flag can be combined with `--new`, `--btw`, and `--effort`, but not with subcommands or status-only invocations.
 
 Host environment variables, home directories, provider credentials, and global lm configuration are not forwarded or mounted. Provider API and OAuth traffic remains in the host process. Alpine uses BusyBox by default, so host-installed commands are not automatically available in `bash`. Custom images must provide `/bin/sh` and `sync`.
 

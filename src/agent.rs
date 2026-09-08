@@ -24,6 +24,16 @@ use crate::{
 const MAX_TURNS: usize = 512;
 const PREAMBLE: &str = r#"You are a coding agent. Work autonomously until the user's request is resolved or you are blocked. Inspect relevant files before making changes, follow repository-local instructions and conventions, and make precise edits. Do not overwrite or revert unrelated user changes. Verify your work when practical. Keep your final answer concise and state what you completed or what prevented completion."#;
 
+const READONLY_NOTICE: &str = "The workspace mounted at `/workspace` is read-only for this invocation. You may inspect it, but cannot create, modify, rename, or delete files on that mount. Do not attempt to bypass this restriction. Use writable locations such as `/tmp` for scratch files; those files disappear when the sandbox stops. If the task requires workspace changes, explain the limitation and provide a proposed patch or plan instead.";
+
+fn preamble(readonly: bool) -> String {
+    if readonly {
+        format!("{PREAMBLE}\n\n{READONLY_NOTICE}")
+    } else {
+        PREAMBLE.to_owned()
+    }
+}
+
 pub struct AgentRequest<'a> {
     pub provider: Provider,
     pub model: &'a str,
@@ -31,6 +41,7 @@ pub struct AgentRequest<'a> {
     pub cwd: &'a Path,
     pub sandbox: &'a EffectiveSandboxConfig,
     pub effort: Option<ReasoningEffort>,
+    pub readonly: bool,
     pub history: StoredHistory,
     pub prompt: &'a str,
     pub progress: UnboundedSender<ProgressEvent>,
@@ -48,7 +59,7 @@ pub struct AgentOutcome {
 pub async fn run(request: AgentRequest<'_>) -> Result<AgentOutcome> {
     let history = request.history.decode()?;
     let sandbox = tokio::select! {
-        result = SandboxTurn::start(request.sandbox, request.workspace_root, request.cwd) => result?,
+        result = SandboxTurn::start(request.sandbox, request.workspace_root, request.cwd, request.readonly) => result?,
         _ = request.cancellation.cancelled() => return Err(Error::Interrupted),
         signal = tokio::signal::ctrl_c() => return interrupt_result(signal),
     };
@@ -152,7 +163,7 @@ where
 {
     let mut builder = AgentBuilder::new(model)
         .name("lm")
-        .preamble(PREAMBLE)
+        .preamble(&preamble(sandbox.readonly()))
         .tools(tools::default_tools(sandbox.clone(), progress.clone()))
         .default_max_turns(MAX_TURNS)
         .add_hook(Progress::new(progress));
@@ -219,7 +230,7 @@ mod tests {
         let (progress, mut events) = tokio::sync::mpsc::unbounded_channel();
         let outcome = run_with_model(
             model,
-            SandboxTurn::for_test(temp.path()),
+            SandboxTurn::for_test_with_readonly(temp.path(), true),
             Some(ReasoningEffort::High),
             Vec::new(),
             "Read the note",
@@ -235,6 +246,10 @@ mod tests {
                 .all(|request| request.additional_params
                     == Some(serde_json::json!({"reasoning": {"effort": "high"}})))
         );
+        assert!(request_log.requests().len() >= 2);
+        assert!(request_log.requests().iter().all(|request| {
+            request.chat_history.iter().next() == Some(&Message::system(preamble(true)))
+        }));
         assert!(!outcome.messages.values().is_empty());
         assert!(
             std::iter::from_fn(|| events.try_recv().ok())
@@ -262,5 +277,9 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(request_log.requests()[0].additional_params, None);
+        assert_eq!(
+            request_log.requests()[0].chat_history.iter().next(),
+            Some(&Message::system(PREAMBLE))
+        );
     }
 }
