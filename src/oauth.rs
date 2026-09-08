@@ -43,7 +43,7 @@ pub fn codex_home() -> Result<PathBuf> {
 pub async fn access() -> Result<CodexAccess> {
     let home = codex_home()?;
     let path = home.join("auth.json");
-    let _lock = AuthLock::acquire(&home.join("auth.json.lm.lock"))?;
+    let _lock = AuthLock::acquire(&home.join("auth.json.lm.lock")).await?;
     let bytes = std::fs::read(&path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             Error::Message(
@@ -173,7 +173,7 @@ pub async fn login(progress: &UnboundedSender<ProgressEvent>) -> Result<()> {
 
     let home = codex_home()?;
     let path = home.join("auth.json");
-    let _lock = AuthLock::acquire(&home.join("auth.json.lm.lock"))?;
+    let _lock = AuthLock::acquire(&home.join("auth.json.lm.lock")).await?;
     let mut document = std::fs::read(&path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
@@ -382,7 +382,7 @@ struct TokenResponse {
 struct AuthLock(File);
 
 impl AuthLock {
-    fn acquire(path: &Path) -> Result<Self> {
+    async fn acquire(path: &Path) -> Result<Self> {
         use std::os::fd::AsRawFd;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|error| Error::io("create", parent, error))?;
@@ -398,12 +398,16 @@ impl AuthLock {
             .open(path)
             .map_err(|error| Error::io("open", path, error))?;
         loop {
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
                 return Ok(Self(file));
             }
             let error = std::io::Error::last_os_error();
-            if error.kind() != std::io::ErrorKind::Interrupted {
-                return Err(Error::io("lock", path, error));
+            match error.kind() {
+                std::io::ErrorKind::Interrupted => continue,
+                std::io::ErrorKind::WouldBlock => {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                _ => return Err(Error::io("lock", path, error)),
             }
         }
     }

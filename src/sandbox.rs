@@ -1,5 +1,7 @@
 use std::{
-    path::{Path, PathBuf},
+    collections::VecDeque,
+    ffi::OsString,
+    path::{Component, Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -68,6 +70,8 @@ pub(crate) enum CommandError {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FileMetadata {
     pub is_file: bool,
+    pub is_symlink: bool,
+    pub is_dir: bool,
     pub mode: u32,
     pub size: u64,
 }
@@ -192,6 +196,79 @@ impl SandboxTurn {
         })
     }
 
+    pub(crate) async fn read_link(&self, path: &Path) -> std::result::Result<PathBuf, String> {
+        match &self.inner.runtime {
+            Runtime::Microsandbox(sandbox) => sandbox
+                .fs()
+                .read_link(&guest_path(path)?)
+                .await
+                .map(PathBuf::from)
+                .map_err(|error| error.to_string()),
+            #[cfg(test)]
+            Runtime::Host => std::fs::read_link(path).map_err(|error| error.to_string()),
+        }
+    }
+
+    /// Resolve a guest write destination so atomic replacement preserves symlinks.
+    /// Filesystem isolation is enforced by the sandbox, not by path restrictions.
+    pub(crate) async fn resolve_write_destination(
+        &self,
+        path: &Path,
+    ) -> std::result::Result<PathBuf, String> {
+        const MAX_SYMLINKS: usize = 40;
+        let mut pending = owned_components(path);
+        let mut resolved = PathBuf::new();
+        let mut symlink_count = 0;
+
+        while let Some(component) = pending.pop_front() {
+            match component {
+                OwnedComponent::Root => {
+                    resolved.clear();
+                    resolved.push(Path::new("/"));
+                }
+                OwnedComponent::Parent => {
+                    resolved.pop();
+                }
+                OwnedComponent::Normal(part) => {
+                    let candidate = resolved.join(part);
+                    match self.stat(&candidate, false).await {
+                        Ok(metadata) if metadata.is_symlink => {
+                            symlink_count += 1;
+                            if symlink_count > MAX_SYMLINKS {
+                                return Err(format!(
+                                    "symbolic link {} has too many levels",
+                                    path.display()
+                                ));
+                            }
+                            let target = self.read_link(&candidate).await.map_err(|error| {
+                                format!("read symbolic link {}: {error}", candidate.display())
+                            })?;
+                            prepend_components(&mut pending, &target);
+                        }
+                        Ok(metadata) => {
+                            if !pending.is_empty() && !metadata.is_dir {
+                                return Err(format!(
+                                    "resolve {}: not a directory",
+                                    candidate.display()
+                                ));
+                            }
+                            resolved = candidate;
+                        }
+                        Err(_) if pending.is_empty() => {
+                            resolved = candidate;
+                            return Ok(resolved);
+                        }
+                        Err(error) => {
+                            return Err(format!("resolve {}: {error}", candidate.display()));
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(resolved)
+    }
+
     pub(crate) async fn stat(
         &self,
         path: &Path,
@@ -207,6 +284,8 @@ impl SandboxTurn {
                     .map_err(|error| error.to_string())?;
                 Ok(FileMetadata {
                     is_file: metadata.kind == microsandbox::sandbox::FsEntryKind::File,
+                    is_symlink: metadata.kind == microsandbox::sandbox::FsEntryKind::Symlink,
+                    is_dir: metadata.kind == microsandbox::sandbox::FsEntryKind::Directory,
                     mode: metadata.mode,
                     size: metadata.size,
                 })
@@ -228,6 +307,8 @@ impl SandboxTurn {
                 let mode = 0o644;
                 Ok(FileMetadata {
                     is_file: metadata.file_type().is_file(),
+                    is_symlink: metadata.file_type().is_symlink(),
+                    is_dir: metadata.file_type().is_dir(),
                     mode,
                     size: metadata.len(),
                 })
@@ -560,6 +641,34 @@ fn send_bash_output(
     }
 }
 
+#[derive(Debug)]
+enum OwnedComponent {
+    Root,
+    Parent,
+    Normal(OsString),
+}
+
+fn owned_components(path: &Path) -> VecDeque<OwnedComponent> {
+    path.components()
+        .filter_map(|component| match component {
+            Component::Prefix(prefix) => {
+                Some(OwnedComponent::Normal(prefix.as_os_str().to_owned()))
+            }
+            Component::RootDir => Some(OwnedComponent::Root),
+            Component::CurDir => None,
+            Component::ParentDir => Some(OwnedComponent::Parent),
+            Component::Normal(part) => Some(OwnedComponent::Normal(part.to_owned())),
+        })
+        .collect()
+}
+
+fn prepend_components(pending: &mut VecDeque<OwnedComponent>, path: &Path) {
+    let mut components = owned_components(path);
+    while let Some(component) = components.pop_back() {
+        pending.push_front(component);
+    }
+}
+
 fn utf8_path(path: &Path, label: &str) -> Result<String> {
     path.to_str().map(ToOwned::to_owned).ok_or_else(|| {
         Error::Sandbox(format!(
@@ -612,6 +721,62 @@ mod tests {
         let output = sandbox
             .run_shell(
                 "test \"$(pwd)\" = /workspace/nested && test ! -e ../.lm/secret && printf isolated > ../result.txt",
+                Duration::from_secs(30),
+                1024,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(output.code, 0);
+
+        // File tools share the guest filesystem with the shell, including
+        // symlinks from the workspace to ephemeral guest paths.
+        use crate::tools::files::{self, EditArgs, ReadArgs, WriteArgs};
+        let output = sandbox
+            .run_shell(
+                "ln -s /tmp/lm-guest-file /workspace/guest-link",
+                Duration::from_secs(30),
+                1024,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(output.code, 0);
+        files::write(
+            &sandbox,
+            WriteArgs {
+                path: "../guest-link".into(),
+                content: "original".into(),
+            },
+        )
+        .await
+        .unwrap();
+        files::edit(
+            &sandbox,
+            EditArgs {
+                path: "../guest-link".into(),
+                old_text: "original".into(),
+                new_text: "edited".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            files::read(
+                &sandbox,
+                ReadArgs {
+                    path: "/tmp/lm-guest-file".into(),
+                    offset: 1,
+                    limit: 1,
+                }
+            )
+            .await
+            .unwrap(),
+            "edited"
+        );
+        let output = sandbox
+            .run_shell(
+                "test -L /workspace/guest-link && test \"$(cat /workspace/guest-link)\" = edited",
                 Duration::from_secs(30),
                 1024,
                 None,

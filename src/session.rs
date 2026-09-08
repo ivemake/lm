@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
+    cancellation::Cancellation,
     config::Provider,
     context::Context,
     error::{Error, Result},
@@ -54,13 +55,17 @@ pub struct SessionLog {
     pub turns: Vec<Turn>,
 }
 
-pub struct SessionGuard {
-    pub session: Session,
+struct SessionGuard {
+    session: Session,
     _lock: FileLock,
 }
 
+pub struct SessionReadGuard(SessionGuard);
+
+pub struct SessionWriteGuard(SessionGuard);
+
 impl SessionGuard {
-    pub fn load(&self) -> Result<SessionLog> {
+    fn load(&self) -> Result<SessionLog> {
         let log = load_log(&self.session.log_path)?;
         if log.id != self.session.id {
             return Err(Error::InvalidSession {
@@ -73,11 +78,23 @@ impl SessionGuard {
         }
         Ok(log)
     }
+}
+
+impl SessionReadGuard {
+    pub fn load(&self) -> Result<SessionLog> {
+        self.0.load()
+    }
+}
+
+impl SessionWriteGuard {
+    pub fn load(&self) -> Result<SessionLog> {
+        self.0.load()
+    }
 
     pub fn append(&self, turn: Turn) -> Result<()> {
         let mut log = self.load()?;
         log.turns.push(turn);
-        save_log(&self.session.log_path, &log)
+        save_log(&self.0.session.log_path, &log)
     }
 }
 
@@ -129,18 +146,18 @@ fn session_from_target(context: &Context, target: &Path) -> Result<Session> {
     })
 }
 
-pub fn current_or_create(context: &Context) -> Result<Session> {
+pub async fn current_or_create(context: &Context, cancellation: &Cancellation) -> Result<Session> {
     validate_store(context)?;
-    let _context_lock = FileLock::exclusive(&context.lm_dir.join(".lock"))?;
+    let _context_lock = FileLock::exclusive(&context.lm_dir.join(".lock"), cancellation).await?;
     match current(context)? {
         Some(session) => Ok(session),
         None => create_locked(context),
     }
 }
 
-pub fn create_current(context: &Context) -> Result<Session> {
+pub async fn create_current(context: &Context, cancellation: &Cancellation) -> Result<Session> {
     validate_store(context)?;
-    let _context_lock = FileLock::exclusive(&context.lm_dir.join(".lock"))?;
+    let _context_lock = FileLock::exclusive(&context.lm_dir.join(".lock"), cancellation).await?;
     create_locked(context)
 }
 
@@ -213,18 +230,18 @@ fn set_current(context: &Context, session: &Session) -> Result<()> {
 }
 
 impl Session {
-    pub fn lock_exclusive(&self) -> Result<SessionGuard> {
-        Ok(SessionGuard {
+    pub async fn lock_exclusive(&self, cancellation: &Cancellation) -> Result<SessionWriteGuard> {
+        Ok(SessionWriteGuard(SessionGuard {
             session: self.clone(),
-            _lock: FileLock::exclusive(&self.dir.join(".lock"))?,
-        })
+            _lock: FileLock::exclusive(&self.dir.join(".lock"), cancellation).await?,
+        }))
     }
 
-    pub fn lock_shared(&self) -> Result<SessionGuard> {
-        Ok(SessionGuard {
+    pub async fn lock_shared(&self, cancellation: &Cancellation) -> Result<SessionReadGuard> {
+        Ok(SessionReadGuard(SessionGuard {
             session: self.clone(),
-            _lock: FileLock::shared(&self.dir.join(".lock"))?,
-        })
+            _lock: FileLock::shared(&self.dir.join(".lock"), cancellation).await?,
+        }))
     }
 }
 
@@ -345,15 +362,19 @@ struct FileLock {
 }
 
 impl FileLock {
-    fn exclusive(path: &Path) -> Result<Self> {
-        Self::acquire(path, libc::LOCK_EX)
+    async fn exclusive(path: &Path, cancellation: &Cancellation) -> Result<Self> {
+        Self::acquire(path, libc::LOCK_EX, cancellation).await
     }
 
-    fn shared(path: &Path) -> Result<Self> {
-        Self::acquire(path, libc::LOCK_SH)
+    async fn shared(path: &Path, cancellation: &Cancellation) -> Result<Self> {
+        Self::acquire(path, libc::LOCK_SH, cancellation).await
     }
 
-    fn acquire(path: &Path, operation: libc::c_int) -> Result<Self> {
+    async fn acquire(
+        path: &Path,
+        operation: libc::c_int,
+        cancellation: &Cancellation,
+    ) -> Result<Self> {
         use std::os::fd::AsRawFd;
         let mut options = OpenOptions::new();
         options.create(true).truncate(false).read(true).write(true);
@@ -366,13 +387,20 @@ impl FileLock {
             .open(path)
             .map_err(|error| Error::io("open", path, error))?;
         loop {
-            let result = unsafe { libc::flock(file.as_raw_fd(), operation) };
+            let result = unsafe { libc::flock(file.as_raw_fd(), operation | libc::LOCK_NB) };
             if result == 0 {
                 return Ok(Self { file });
             }
             let error = std::io::Error::last_os_error();
-            if error.kind() != std::io::ErrorKind::Interrupted {
-                return Err(Error::io("lock", path, error));
+            match error.kind() {
+                std::io::ErrorKind::Interrupted => continue,
+                std::io::ErrorKind::WouldBlock => {
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {},
+                        _ = cancellation.cancelled() => return Err(Error::Interrupted),
+                    }
+                }
+                _ => return Err(Error::io("lock", path, error)),
             }
         }
     }
@@ -392,21 +420,26 @@ mod tests {
     use super::*;
     use crate::context;
 
-    #[test]
-    fn creates_long_current_session_id() {
+    #[tokio::test]
+    async fn creates_long_current_session_id() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         let context = context::initialize(temp.path()).unwrap();
-        let session = create_current(&context).unwrap();
+        let session = create_current(&context, &Cancellation::new())
+            .await
+            .unwrap();
         assert_eq!(session.id.len(), 36);
         assert_eq!(current(&context).unwrap().unwrap().id, session.id);
         assert!(session.log_path.is_file());
     }
 
-    #[test]
-    fn appends_and_roundtrips_a_complete_turn() {
+    #[tokio::test]
+    async fn appends_and_roundtrips_a_complete_turn() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         let context = context::initialize(temp.path()).unwrap();
-        let guard = create_current(&context).unwrap().lock_exclusive().unwrap();
+        let session = create_current(&context, &Cancellation::new())
+            .await
+            .unwrap();
+        let guard = session.lock_exclusive(&Cancellation::new()).await.unwrap();
         guard
             .append(Turn {
                 started_at: now(),
@@ -424,10 +457,32 @@ mod tests {
         assert_eq!(loaded.turns[0].response, "world");
         assert_eq!(loaded.turns[0].messages.values()[0]["role"], "user");
 
-        let encoded = std::fs::read_to_string(&guard.session.log_path).unwrap();
+        let encoded = std::fs::read_to_string(&session.log_path).unwrap();
         let turn: serde_json::Value =
             serde_json::from_str(encoded.lines().nth(1).unwrap()).unwrap();
         assert_eq!(turn["provider"], "openai");
         assert_eq!(turn["model"], "test-model");
+    }
+
+    #[tokio::test]
+    async fn contended_lock_can_be_cancelled() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let context = context::initialize(temp.path()).unwrap();
+        let cancellation = Cancellation::new();
+        let session = create_current(&context, &cancellation).await.unwrap();
+        let _held = session.lock_exclusive(&cancellation).await.unwrap();
+        let waiting_cancellation = Cancellation::new();
+        let trigger = waiting_cancellation.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            trigger.cancel();
+        });
+
+        let error = session
+            .lock_shared(&waiting_cancellation)
+            .await
+            .err()
+            .expect("cancelled lock should fail");
+        assert!(matches!(error, Error::Interrupted));
     }
 }

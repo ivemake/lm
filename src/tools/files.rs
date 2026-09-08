@@ -161,7 +161,7 @@ impl ReadCollector {
 
 pub async fn write(sandbox: &SandboxTurn, args: WriteArgs) -> std::result::Result<String, String> {
     let path = sandbox.resolve(&args.path)?;
-    atomic_write(sandbox, &path, args.content.as_bytes()).await?;
+    atomic_write(sandbox, &path, None, args.content.as_bytes()).await?;
     Ok(format!(
         "wrote {} bytes to {}",
         args.content.len(),
@@ -183,8 +183,9 @@ pub async fn edit_with_snapshot(
         return Err("old_text cannot be empty".into());
     }
     let path = sandbox.resolve(&args.path)?;
+    let destination = sandbox.resolve_write_destination(&path).await?;
     let metadata = sandbox
-        .stat(&path, true)
+        .stat(&destination, false)
         .await
         .map_err(|error| format!("inspect {}: {error}", path.display()))?;
     if !metadata.is_file {
@@ -198,7 +199,7 @@ pub async fn edit_with_snapshot(
         ));
     }
     let bytes = sandbox
-        .read_bytes_limited(&path, MAX_EDIT_BYTES as usize)
+        .read_bytes_limited(&destination, MAX_EDIT_BYTES as usize)
         .await
         .map_err(|error| format!("read {}: {error}", path.display()))?;
     let text = String::from_utf8(bytes)
@@ -217,7 +218,7 @@ pub async fn edit_with_snapshot(
             updated.push_str(&text[..*index]);
             updated.push_str(&args.new_text);
             updated.push_str(&text[*index + args.old_text.len()..]);
-            atomic_write(sandbox, &path, updated.as_bytes()).await?;
+            atomic_write(sandbox, &path, Some(&destination), updated.as_bytes()).await?;
             Ok((format!("updated {}", args.path), snapshot))
         }
         _ => Err(format!(
@@ -229,15 +230,23 @@ pub async fn edit_with_snapshot(
 
 async fn atomic_write(
     sandbox: &SandboxTurn,
-    path: &Path,
+    requested_path: &Path,
+    expected_destination: Option<&Path>,
     contents: &[u8],
 ) -> std::result::Result<(), String> {
-    let parent = path
+    let destination = sandbox.resolve_write_destination(requested_path).await?;
+    if expected_destination.is_some_and(|expected| expected != destination) {
+        return Err(format!(
+            "destination {} changed while it was being edited",
+            requested_path.display()
+        ));
+    }
+    let parent = destination
         .parent()
-        .ok_or_else(|| format!("invalid path {}", path.display()))?;
+        .ok_or_else(|| format!("invalid path {}", destination.display()))?;
     let temporary = parent.join(format!(".lm-write-{}.tmp", uuid::Uuid::new_v4()));
     let existing_mode = sandbox
-        .stat(path, false)
+        .stat(&destination, false)
         .await
         .ok()
         .filter(|metadata| metadata.is_file)
@@ -258,10 +267,17 @@ async fn atomic_write(
             .sync_filesystem()
             .await
             .map_err(|error| format!("flush {}: {error}", temporary.display()))?;
+        let revalidated = sandbox.resolve_write_destination(requested_path).await?;
+        if revalidated != destination {
+            return Err(format!(
+                "destination {} changed while it was being written",
+                requested_path.display()
+            ));
+        }
         sandbox
-            .rename(&temporary, path)
+            .rename(&temporary, &destination)
             .await
-            .map_err(|error| format!("replace {}: {error}", path.display()))?;
+            .map_err(|error| format!("replace {}: {error}", destination.display()))?;
         let _ = sandbox.sync_filesystem().await;
         Ok(())
     }
@@ -354,5 +370,335 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(result, "b\n[truncated; continue with offset 3]");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_follows_symlink_to_workspace_destination() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        std::fs::write(temp.path().join("target"), "original").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            temp.path().join("target"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("target", temp.path().join("link")).unwrap();
+        let sandbox = SandboxTurn::for_test(temp.path());
+        write(
+            &sandbox,
+            WriteArgs {
+                path: "link".into(),
+                content: "replacement".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("target")).unwrap(),
+            "replacement"
+        );
+        assert_eq!(
+            std::fs::metadata(temp.path().join("target"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert!(
+            std::fs::symlink_metadata(temp.path().join("link"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn edit_follows_symlink_to_workspace_destination() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        std::fs::write(temp.path().join("target"), "original").unwrap();
+        std::os::unix::fs::symlink("target", temp.path().join("link")).unwrap();
+        let sandbox = SandboxTurn::for_test(temp.path());
+        edit(
+            &sandbox,
+            EditArgs {
+                path: "link".into(),
+                old_text: "original".into(),
+                new_text: "changed".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("target")).unwrap(),
+            "changed"
+        );
+        assert!(
+            std::fs::symlink_metadata(temp.path().join("link"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn follows_symlink_to_guest_destination_outside_workspace() {
+        let workspace = tempfile::tempdir_in("/tmp").unwrap();
+        let outside = tempfile::tempdir_in("/tmp").unwrap();
+        let target = outside.path().join("target");
+        std::fs::write(&target, "outside").unwrap();
+        std::os::unix::fs::symlink(&target, workspace.path().join("link")).unwrap();
+        let sandbox = SandboxTurn::for_test(workspace.path());
+
+        write(
+            &sandbox,
+            WriteArgs {
+                path: "link".into(),
+                content: "replacement".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        edit(
+            &sandbox,
+            EditArgs {
+                path: "link".into(),
+                old_text: "replacement".into(),
+                new_text: "edited".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "edited");
+        assert!(
+            std::fs::symlink_metadata(workspace.path().join("link"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            read(
+                &sandbox,
+                ReadArgs {
+                    path: "link".into(),
+                    offset: 1,
+                    limit: 1,
+                }
+            )
+            .await
+            .unwrap(),
+            "edited"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn follows_chained_and_parent_symlinks_inside_workspace() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        std::fs::create_dir(temp.path().join("data")).unwrap();
+        std::fs::write(temp.path().join("data/file"), "old").unwrap();
+        std::os::unix::fs::symlink("data", temp.path().join("linked-dir")).unwrap();
+        std::os::unix::fs::symlink("linked-dir/file", temp.path().join("first")).unwrap();
+        std::os::unix::fs::symlink("first", temp.path().join("second")).unwrap();
+        let sandbox = SandboxTurn::for_test(temp.path());
+
+        write(
+            &sandbox,
+            WriteArgs {
+                path: "second".into(),
+                content: "new".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("data/file")).unwrap(),
+            "new"
+        );
+        assert!(
+            std::fs::symlink_metadata(temp.path().join("second"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_follows_dangling_symlink_with_workspace_parent() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        std::fs::create_dir(temp.path().join("data")).unwrap();
+        std::os::unix::fs::symlink("data/new", temp.path().join("link")).unwrap();
+        let sandbox = SandboxTurn::for_test(temp.path());
+
+        write(
+            &sandbox,
+            WriteArgs {
+                path: "link".into(),
+                content: "created".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("data/new")).unwrap(),
+            "created"
+        );
+        assert!(
+            std::fs::symlink_metadata(temp.path().join("link"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nested_invocation_can_follow_symlink_within_workspace() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let nested = temp.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(temp.path().join("target"), "old").unwrap();
+        std::os::unix::fs::symlink("../target", nested.join("link")).unwrap();
+        let sandbox = SandboxTurn::for_test(&nested);
+
+        write(
+            &sandbox,
+            WriteArgs {
+                path: "link".into(),
+                content: "new".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("target")).unwrap(),
+            "new"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn direct_guest_destination_outside_workspace_remains_allowed() {
+        let workspace = tempfile::tempdir_in("/tmp").unwrap();
+        let outside = tempfile::tempdir_in("/tmp").unwrap();
+        let destination = outside.path().join("direct");
+        let sandbox = SandboxTurn::for_test(workspace.path());
+
+        write(
+            &sandbox,
+            WriteArgs {
+                path: destination.to_string_lossy().into_owned(),
+                content: "allowed in isolated guest".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(destination).unwrap(),
+            "allowed in isolated guest"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn follows_parent_traversal_after_an_intermediate_symlink() {
+        let workspace = tempfile::tempdir_in("/tmp").unwrap();
+        let outside = tempfile::tempdir_in("/tmp").unwrap();
+        std::fs::create_dir(workspace.path().join("data")).unwrap();
+        std::os::unix::fs::symlink("data", workspace.path().join("link")).unwrap();
+        let target = outside.path().join("target");
+        std::fs::write(&target, "outside").unwrap();
+        let outside_name = outside.path().file_name().unwrap().to_string_lossy();
+        let target_through_link = format!("link/../../{outside_name}/target");
+        let missing_through_link = format!("link/../../{outside_name}/missing");
+        let sandbox = SandboxTurn::for_test(workspace.path());
+
+        write(
+            &sandbox,
+            WriteArgs {
+                path: target_through_link.clone(),
+                content: "replacement".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        write(
+            &sandbox,
+            WriteArgs {
+                path: missing_through_link,
+                content: "created".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        edit(
+            &sandbox,
+            EditArgs {
+                path: target_through_link,
+                old_text: "replacement".into(),
+                new_text: "edited".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "edited");
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("missing")).unwrap(),
+            "created"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn allows_parent_traversal_after_symlink_when_destination_stays_in_workspace() {
+        let workspace = tempfile::tempdir_in("/tmp").unwrap();
+        std::fs::create_dir(workspace.path().join("data")).unwrap();
+        std::os::unix::fs::symlink("data", workspace.path().join("link")).unwrap();
+        let sandbox = SandboxTurn::for_test(workspace.path());
+
+        write(
+            &sandbox,
+            WriteArgs {
+                path: "link/../target".into(),
+                content: "inside".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("target")).unwrap(),
+            "inside"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn follows_symlinked_parent_outside_workspace() {
+        let workspace = tempfile::tempdir_in("/tmp").unwrap();
+        let outside = tempfile::tempdir_in("/tmp").unwrap();
+        std::os::unix::fs::symlink(outside.path(), workspace.path().join("linked-dir")).unwrap();
+        let sandbox = SandboxTurn::for_test(workspace.path());
+
+        write(
+            &sandbox,
+            WriteArgs {
+                path: "linked-dir/new".into(),
+                content: "created".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("new")).unwrap(),
+            "created"
+        );
     }
 }

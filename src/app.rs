@@ -11,7 +11,7 @@ use crate::{
     error::{Error, Result},
     event::ProgressEvent,
     history::StoredHistory,
-    session::{self, SessionGuard, Turn},
+    session::{self, SessionWriteGuard, Turn},
 };
 
 pub async fn execute(
@@ -38,7 +38,7 @@ pub async fn execute(
                     "--new, --btw, and --effort require a prompt".into(),
                 ));
             }
-            status(context.as_ref(), paths)
+            status(context.as_ref(), paths, &cancellation).await
         }
         Some(prompt) => {
             run_prompt(PromptRequest {
@@ -107,7 +107,11 @@ async fn execute_command(
     }
 }
 
-fn status(context: Option<&Context>, paths: &ConfigPaths) -> Result<String> {
+async fn status(
+    context: Option<&Context>,
+    paths: &ConfigPaths,
+    cancellation: &Cancellation,
+) -> Result<String> {
     let effective = config::effective(paths, context)?;
     let model = effective
         .model
@@ -118,7 +122,7 @@ fn status(context: Option<&Context>, paths: &ConfigPaths) -> Result<String> {
         Some(context) => match session::current(context)? {
             None => Ok(format!("Session: none\nModel: {model}\n")),
             Some(current) => {
-                let guard = current.lock_shared()?;
+                let guard = current.lock_shared(cancellation).await?;
                 let log = guard.load()?;
                 let mut output = format!(
                     "Session: {}\nModel: {model}\nStarted: {}\n",
@@ -148,7 +152,7 @@ enum SessionMode {
 
 struct PreparedSession {
     mode: SessionMode,
-    guard: Option<SessionGuard>,
+    guard: Option<SessionWriteGuard>,
     history: StoredHistory,
 }
 
@@ -182,7 +186,7 @@ async fn run_prompt(request: PromptRequest<'_>) -> Result<String> {
     let effective = config::effective(paths, context)?;
     let selection = effective.model.ok_or(Error::ModelNotConfigured)?;
     let workspace_root = context.map_or(cwd, |context| context.root.as_path());
-    let prepared = prepare_session(context, new, btw)?;
+    let prepared = prepare_session(context, new, btw, &cancellation).await?;
     let started_at = session::now();
 
     let outcome = agent::run(AgentRequest {
@@ -216,7 +220,12 @@ async fn run_prompt(request: PromptRequest<'_>) -> Result<String> {
     Ok(outcome.output)
 }
 
-fn prepare_session(context: Option<&Context>, new: bool, btw: bool) -> Result<PreparedSession> {
+async fn prepare_session(
+    context: Option<&Context>,
+    new: bool,
+    btw: bool,
+    cancellation: &Cancellation,
+) -> Result<PreparedSession> {
     let Some(context) = context else {
         return Ok(PreparedSession {
             mode: SessionMode::Ephemeral,
@@ -224,22 +233,29 @@ fn prepare_session(context: Option<&Context>, new: bool, btw: bool) -> Result<Pr
             history: StoredHistory::default(),
         });
     };
-    let (mode, guard) = if btw {
+    if btw {
         let current = session::current(context)?.ok_or(Error::NoCurrentSession)?;
-        (SessionMode::ReadOnlyHistory, current.lock_shared()?)
+        let guard = current.lock_shared(cancellation).await?;
+        let stored = history(&guard.load()?.turns);
+        drop(guard);
+        return Ok(PreparedSession {
+            mode: SessionMode::ReadOnlyHistory,
+            guard: None,
+            history: stored,
+        });
+    }
+
+    let current = if new {
+        session::create_current(context, cancellation).await?
     } else {
-        let current = if new {
-            session::create_current(context)?
-        } else {
-            session::current_or_create(context)?
-        };
-        (SessionMode::Persist, current.lock_exclusive()?)
+        session::current_or_create(context, cancellation).await?
     };
-    let history = history(&guard.load()?.turns);
+    let guard = current.lock_exclusive(cancellation).await?;
+    let stored = history(&guard.load()?.turns);
     Ok(PreparedSession {
-        mode,
+        mode: SessionMode::Persist,
         guard: Some(guard),
-        history,
+        history: stored,
     })
 }
 

@@ -64,7 +64,7 @@ where
     E: Write,
 {
     tokio::pin!(future);
-    let await_cleanup_on_render_error = cancellation.has_other_handles();
+    let await_cleanup_on_cancel = cancellation.has_other_handles();
     let mut events_open = true;
     let mut ticker = tokio::time::interval(Duration::from_millis(80));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -77,12 +77,23 @@ where
                 None => { events_open = false; Ok(()) },
             },
             result = &mut future => break result,
+            signal = tokio::signal::ctrl_c() => {
+                let interrupted = match signal {
+                    Ok(()) => Error::Interrupted,
+                    Err(error) => Error::Message(format!("listen for interrupt: {error}")),
+                };
+                cancellation.cancel();
+                if await_cleanup_on_cancel {
+                    let _ = (&mut future).await;
+                }
+                break Err(interrupted);
+            },
             _ = ticker.tick() => ui.tick(),
         };
         if let Err(error) = render {
             let render = render_error(error);
             cancellation.cancel();
-            if await_cleanup_on_render_error {
+            if await_cleanup_on_cancel {
                 let _ = (&mut future).await;
             }
             return Err(render);

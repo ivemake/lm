@@ -140,7 +140,7 @@ impl Tool for BashTool {
     type Output = String;
 
     fn description(&self) -> String {
-        "Execute a command with Alpine /bin/sh -lc in the sandbox invocation directory. Output is bounded and the guest process is killed on timeout.".into()
+        "Execute a command with /bin/sh -lc in the sandbox invocation directory. Output is bounded and the guest process is killed on timeout.".into()
     }
 
     fn parameters(&self) -> serde_json::Value {

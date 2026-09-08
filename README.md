@@ -6,7 +6,7 @@ It is written in Rust and uses [Rig](https://github.com/0xPlaygrounds/rig) for m
 
 ## Build
 
-Rust 1.88 or newer is required.
+Rust 1.94 or newer is required.
 
 ```sh
 cargo build --release
@@ -145,11 +145,11 @@ If an agent, persistence, or output error occurs after streaming starts, stdout 
 One Alpine microVM is created per prompt and shared by all tool calls in that prompt:
 
 - `read`: bounded UTF-8 text reads with one-based line offsets.
-- `write`: atomically create or completely overwrite a file.
-- `edit`: atomically replace text that occurs exactly once (files up to 32 MiB).
+- `write`: atomically create or completely overwrite a file. Symlinks are followed and preserved within the guest filesystem.
+- `edit`: atomically replace text that occurs exactly once (files up to 32 MiB). Symlinks are followed and preserved as with `write`.
 - `bash`: run Alpine `/bin/sh -lc` with bounded output and a timeout.
 
-Inside a context, its root is mounted read-write at `/workspace` in the guest, with the `.lm` control directory hidden behind an ephemeral mount. Outside a context, the invocation directory is mounted at `/workspace`. Relative paths and shell commands still run from the corresponding directory beneath `/workspace` where `lm` was invoked. Workspace changes persist on the host and are immediately visible across tools. Absolute paths outside the mounted workspace refer to the guest filesystem, are isolated from the host, and disappear when the VM stops.
+Inside a context, its root is mounted read-write at `/workspace` in the guest, with the `.lm` control directory hidden behind an ephemeral mount. Outside a context, the invocation directory is mounted at `/workspace`. Relative paths and shell commands still run from the corresponding directory beneath `/workspace` where `lm` was invoked. Workspace changes persist on the host and are immediately visible across tools. All tools may access the guest filesystem, including through symlinks; isolation from unmounted host files is enforced by the sandbox. Absolute paths outside the mounted workspace refer to the guest filesystem, are isolated from the host, and disappear when the VM stops.
 
 Host environment variables, home directories, provider credentials, and global lm configuration are not forwarded or mounted. Provider API and OAuth traffic remains in the host process. Alpine uses BusyBox by default, so host-installed commands are not automatically available in `bash`. Custom images must provide `/bin/sh` and `sync`.
 
