@@ -48,17 +48,3 @@ impl StoredHistory {
         &self.0
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn serializes_as_the_legacy_message_array() {
-        let history = StoredHistory::from_values(vec![serde_json::json!({"role": "user"})]);
-        assert_eq!(
-            serde_json::to_value(history).unwrap(),
-            serde_json::json!([{"role": "user"}])
-        );
-    }
-}

@@ -2,6 +2,84 @@ use std::ffi::OsString;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+/// A TCP port published on host loopback for one invocation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PortMapping {
+    pub host: u16,
+    pub guest: u16,
+}
+
+impl std::str::FromStr for PortMapping {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let (host, guest) = value.split_once(':').unwrap_or((value, value));
+        let parse = |part: &str| {
+            if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            part.parse::<u16>().ok().filter(|port| *port != 0)
+        };
+        match (parse(host), parse(guest)) {
+            (Some(host), Some(guest)) => Ok(Self { host, guest }),
+            _ => Err("expected HOST:GUEST or PORT, with ports in 1..=65535".into()),
+        }
+    }
+}
+
+/// A guest-loopback listener targeting a fixed host-loopback service.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RemotePortMapping {
+    pub guest: u16,
+    pub host: u16,
+}
+
+impl std::str::FromStr for RemotePortMapping {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let mapping = value
+            .parse::<PortMapping>()
+            .map_err(|_| "expected GUEST:HOST or PORT, with ports in 1..=65535".to_owned())?;
+        Ok(Self {
+            guest: mapping.host,
+            host: mapping.guest,
+        })
+    }
+}
+
+pub(crate) fn validate_remote_ports(ports: &[RemotePortMapping]) -> Result<(), String> {
+    let mut guests = std::collections::HashSet::new();
+    for port in ports {
+        if port.host == 0 || port.guest == 0 {
+            return Err("ports must be in 1..=65535".into());
+        }
+        if !guests.insert(port.guest) {
+            return Err(format!(
+                "guest port {} is forwarded more than once",
+                port.guest
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_ports(ports: &[PortMapping]) -> Result<(), String> {
+    let mut hosts = std::collections::HashSet::new();
+    for port in ports {
+        if port.host == 0 || port.guest == 0 {
+            return Err("ports must be in 1..=65535".into());
+        }
+        if !hosts.insert(port.host) {
+            return Err(format!(
+                "host port {} is published more than once",
+                port.host
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub enum ReasoningEffort {
     None,
@@ -49,6 +127,25 @@ pub struct Cli {
     #[arg(long, requires = "prompt")]
     pub readonly: bool,
 
+    /// Publish a TCP port on 127.0.0.1 for this invocation (repeatable).
+    /// A single number uses the same host and guest port.
+    #[arg(
+        short = 'L',
+        long = "local-forward",
+        value_name = "HOST:GUEST|PORT",
+        requires = "prompt"
+    )]
+    pub ports: Vec<PortMapping>,
+
+    /// Forward guest loopback TCP to host loopback (repeatable; requires guest socat).
+    #[arg(
+        short = 'R',
+        long = "remote-forward",
+        value_name = "GUEST:HOST|PORT",
+        requires = "prompt"
+    )]
+    pub remote_ports: Vec<RemotePortMapping>,
+
     #[command(subcommand)]
     pub command: Option<Command>,
 
@@ -67,18 +164,24 @@ pub fn normalize_args(args: impl IntoIterator<Item = OsString>) -> Vec<OsString>
         normalized.push(program);
     }
     let mut literal = false;
-    let mut effort_value = false;
+    let mut option_value = false;
     let mut prompt_mode = false;
     for arg in args {
-        if literal || effort_value {
-            effort_value = false;
+        if literal || option_value {
+            option_value = false;
             normalized.push(arg);
             continue;
         }
         if arg == "--" || (!prompt_mode && (arg == "init" || arg == "config" || arg == "auth")) {
             literal = true;
-        } else if arg == "--effort" || arg == "-e" {
-            effort_value = true;
+        } else if arg == "--effort"
+            || arg == "-e"
+            || arg == "-L"
+            || arg == "--local-forward"
+            || arg == "-R"
+            || arg == "--remote-forward"
+        {
+            option_value = true;
         } else if arg == "-ro" {
             prompt_mode = true;
             normalized.push(OsString::from("--readonly"));
@@ -146,6 +249,145 @@ mod tests {
     }
 
     #[test]
+    fn port_spellings_shorthand_and_combinations() {
+        for flag in ["--local-forward", "-L"] {
+            for mode in ["--new", "--btw"] {
+                let cli = parse(&[
+                    "lm",
+                    mode,
+                    flag,
+                    "8080:3000",
+                    "-L",
+                    "9000",
+                    "-ro",
+                    "-e",
+                    "high",
+                    "prompt",
+                ])
+                .unwrap();
+                assert_eq!(
+                    cli.ports,
+                    vec![
+                        super::PortMapping {
+                            host: 8080,
+                            guest: 3000
+                        },
+                        super::PortMapping {
+                            host: 9000,
+                            guest: 9000
+                        }
+                    ]
+                );
+                assert!(cli.readonly);
+            }
+            assert!(parse(&["lm", flag, "3000"]).is_err());
+            assert!(parse(&["lm", "init", flag, "3000"]).is_err());
+        }
+        assert!(parse(&["lm", "prompt", "--local-forward=1234"]).is_ok());
+        assert!(parse(&["lm", "-L1234", "prompt"]).is_ok());
+        assert!(parse(&["lm", "--", "-L"]).unwrap().ports.is_empty());
+    }
+
+    #[test]
+    fn remote_forward_syntax_and_listener_validation() {
+        for flag in ["-R", "--remote-forward"] {
+            let cli = parse(&[
+                "lm",
+                "-L",
+                "8080:3000",
+                flag,
+                "8080:5432",
+                "-R9000",
+                "-ro",
+                "prompt",
+            ])
+            .unwrap();
+            assert_eq!(
+                cli.remote_ports,
+                vec![
+                    super::RemotePortMapping {
+                        guest: 8080,
+                        host: 5432
+                    },
+                    super::RemotePortMapping {
+                        guest: 9000,
+                        host: 9000
+                    },
+                ]
+            );
+            super::validate_ports(&cli.ports).unwrap();
+            super::validate_remote_ports(&cli.remote_ports).unwrap();
+            assert!(cli.readonly);
+            assert!(parse(&["lm", flag, "1234"]).is_err());
+            assert!(parse(&["lm", "init", flag, "1234"]).is_err());
+            for value in [
+                "", "0", "65536", "-1", "+1", "1:0", "1:", ":1", "1:2:3", "a", " 1",
+            ] {
+                assert!(parse(&["lm", flag, value, "prompt"]).is_err());
+            }
+        }
+        let cli = parse(&["lm", "-R1:2", "-R1:3", "prompt"]).unwrap();
+        assert!(
+            super::validate_remote_ports(&cli.remote_ports)
+                .unwrap_err()
+                .contains("guest port 1")
+        );
+        let cli = parse(&["lm", "-R1:2", "-R3:2", "prompt"]).unwrap();
+        super::validate_remote_ports(&cli.remote_ports).unwrap();
+        let cli = parse(&["lm", "-L1:2", "--local-forward=1:3", "prompt"]).unwrap();
+        assert!(super::validate_ports(&cli.ports).is_err());
+        assert!(parse(&["lm", "--", "-R"]).unwrap().remote_ports.is_empty());
+        // Values must not be rewritten as the -ro alias.
+        assert!(parse(&["lm", "-R", "-ro", "prompt"]).is_err());
+    }
+
+    #[test]
+    fn invalid_ports_and_duplicate_hosts_are_rejected() {
+        for value in [
+            "", "0", "65536", "-1", "+1", "abc", "1:", ":1", "1:2:3", "1:0", "1:65536", " 1",
+        ] {
+            assert!(
+                parse(&["lm", "--local-forward", value, "prompt"]).is_err(),
+                "{value}"
+            );
+        }
+        assert_eq!(
+            "1:65535".parse::<super::PortMapping>().unwrap().guest,
+            65535
+        );
+        for value in ["3000", "3000:9000"] {
+            let cli = parse(&["lm", "-L", "3000", "-L", value, "prompt"]).unwrap();
+            assert!(
+                super::validate_ports(&cli.ports)
+                    .unwrap_err()
+                    .contains("3000")
+            );
+        }
+        for flag in ["-L", "--local-forward"] {
+            let args: Vec<_> = ["lm", flag, "-ro", "prompt"]
+                .into_iter()
+                .map(std::ffi::OsString::from)
+                .collect();
+            assert_eq!(normalize_args(args.clone()), args);
+        }
+    }
+
+    #[test]
+    fn port_help_describes_syntax() {
+        use clap::CommandFactory;
+        let help = Cli::command().render_long_help().to_string();
+        for text in [
+            "--local-forward",
+            "-L",
+            "HOST:GUEST|PORT",
+            "127.0.0.1",
+            "repeatable",
+        ] {
+            assert!(help.contains(text));
+        }
+    }
+
+    #[test]
     fn readonly_spellings_and_combinations() {
         assert!(!parse(&["lm", "prompt"]).unwrap().readonly);
         for flag in ["--readonly", "-ro"] {
@@ -197,7 +439,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_all_reasoning_effort_values() {
+    fn parses_all_reasoning_option_values() {
         for (value, expected) in [
             ("none", ReasoningEffort::None),
             ("minimal", ReasoningEffort::Minimal),

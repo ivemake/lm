@@ -286,3 +286,57 @@ fn readonly_alias_after_separator_is_a_prompt() {
             .contains("no model configured")
     );
 }
+
+#[test]
+fn duplicate_published_host_ports_fail_before_model_or_sandbox_start() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let output = lm(temp.path(), temp.path())
+        .args(["-L", "8080:3000", "--local-forward", "8080:9000", "hello"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("host port 8080 is published more than once")
+    );
+}
+
+#[test]
+fn duplicate_remote_listeners_fail_before_model_or_sandbox_start() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let output = lm(temp.path(), temp.path())
+        .args([
+            "-R",
+            "15432:5432",
+            "--remote-forward",
+            "15432:5433",
+            "hello",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("guest port 15432 is forwarded more than once")
+    );
+}
+
+#[test]
+fn both_forwarding_directions_reach_prompt_execution() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let output = lm(temp.path(), temp.path())
+        .args(["-L", "8080:3000", "-R", "8080:5432", "hello"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("no model configured")
+    );
+}

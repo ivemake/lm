@@ -5,7 +5,10 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::{
     agent::{self, AgentRequest},
     cancellation::Cancellation,
-    cli::{AuthOperation, Cli, Command, ConfigOperation, ReasoningEffort},
+    cli::{
+        AuthOperation, Cli, Command, ConfigOperation, PortMapping, ReasoningEffort,
+        RemotePortMapping, validate_ports, validate_remote_ports,
+    },
     config::{self, ConfigPaths},
     context::{self, Context},
     error::{Error, Result},
@@ -22,21 +25,36 @@ pub async fn execute(
     cancellation: Cancellation,
 ) -> Result<String> {
     if let Some(command) = cli.command {
-        if cli.new || cli.btw || cli.effort.is_some() || cli.readonly || cli.prompt.is_some() {
+        if cli.new
+            || cli.btw
+            || cli.effort.is_some()
+            || cli.readonly
+            || !cli.ports.is_empty()
+            || !cli.remote_ports.is_empty()
+            || cli.prompt.is_some()
+        {
             return Err(Error::Message(
-                "--new, --btw, --effort, --readonly, and PROMPT cannot be used with a subcommand"
+                "--new, --btw, --effort, --readonly, -L, -R, and PROMPT cannot be used with a subcommand"
                     .into(),
             ));
         }
         return execute_command(command, cwd, paths, &progress, &cancellation).await;
     }
 
+    validate_ports(&cli.ports).map_err(Error::Message)?;
+    validate_remote_ports(&cli.remote_ports).map_err(Error::Message)?;
     let context = context::discover(cwd)?;
     match cli.prompt {
         None => {
-            if cli.new || cli.btw || cli.effort.is_some() || cli.readonly {
+            if cli.new
+                || cli.btw
+                || cli.effort.is_some()
+                || cli.readonly
+                || !cli.ports.is_empty()
+                || !cli.remote_ports.is_empty()
+            {
                 return Err(Error::Message(
-                    "--new, --btw, --effort, and --readonly require a prompt".into(),
+                    "--new, --btw, --effort, --readonly, -L, and -R require a prompt".into(),
                 ));
             }
             status(context.as_ref(), paths, &cancellation).await
@@ -51,6 +69,8 @@ pub async fn execute(
                 btw: cli.btw,
                 effort: cli.effort,
                 readonly: cli.readonly,
+                ports: &cli.ports,
+                remote_ports: &cli.remote_ports,
                 progress: &progress,
                 cancellation,
             })
@@ -167,6 +187,8 @@ struct PromptRequest<'a> {
     btw: bool,
     effort: Option<ReasoningEffort>,
     readonly: bool,
+    ports: &'a [PortMapping],
+    remote_ports: &'a [RemotePortMapping],
     progress: &'a UnboundedSender<ProgressEvent>,
     cancellation: Cancellation,
 }
@@ -181,6 +203,8 @@ async fn run_prompt(request: PromptRequest<'_>) -> Result<String> {
         btw,
         effort,
         readonly,
+        ports,
+        remote_ports,
         progress,
         cancellation,
     } = request;
@@ -201,6 +225,8 @@ async fn run_prompt(request: PromptRequest<'_>) -> Result<String> {
         sandbox: &effective.sandbox,
         effort,
         readonly,
+        ports,
+        remote_ports,
         history: prepared.history,
         prompt,
         progress: progress.clone(),

@@ -11,7 +11,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::{
     cancellation::Cancellation,
-    cli::ReasoningEffort,
+    cli::{PortMapping, ReasoningEffort, RemotePortMapping},
     config::{EffectiveSandboxConfig, Provider},
     error::{Error, Result},
     event::ProgressEvent,
@@ -42,6 +42,8 @@ pub struct AgentRequest<'a> {
     pub sandbox: &'a EffectiveSandboxConfig,
     pub effort: Option<ReasoningEffort>,
     pub readonly: bool,
+    pub ports: &'a [PortMapping],
+    pub remote_ports: &'a [RemotePortMapping],
     pub history: StoredHistory,
     pub prompt: &'a str,
     pub progress: UnboundedSender<ProgressEvent>,
@@ -59,7 +61,7 @@ pub struct AgentOutcome {
 pub async fn run(request: AgentRequest<'_>) -> Result<AgentOutcome> {
     let history = request.history.decode()?;
     let sandbox = tokio::select! {
-        result = SandboxTurn::start(request.sandbox, request.workspace_root, request.cwd, request.readonly) => result?,
+        result = SandboxTurn::start_with_forwards(request.sandbox, request.workspace_root, request.cwd, request.readonly, request.ports, request.remote_ports) => result?,
         _ = request.cancellation.cancelled() => return Err(Error::Interrupted),
         signal = tokio::signal::ctrl_c() => return interrupt_result(signal),
     };

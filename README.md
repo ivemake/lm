@@ -53,7 +53,7 @@ lm config set sandbox.vcpus 2
 lm config set sandbox.network_allowlist '["api.example.com:443"]'
 ```
 
-The allowlist accepts exact DNS names, IP addresses, and leftmost `*.` DNS wildcards, with an optional TCP port. An omitted port permits that destination on any TCP port. `*.example.com` permits subdomains but not the apex `example.com`. An empty list disables the VM's network interface. DNS and direct-IP traffic are enforced by microsandbox's deny-by-default network policy; private, link-local, host, and metadata destinations remain denied unless their IP is explicitly listed.
+The allowlist accepts exact DNS names, IP addresses, and leftmost `*.` DNS wildcards, with an optional TCP port. An omitted port permits that destination on any TCP port. `*.example.com` permits subdomains but not the apex `example.com`. An empty list disables the VM's network interface unless `-L` is used; with published ports, outbound access remains denied. DNS and direct-IP traffic are enforced by microsandbox's deny-by-default network policy; private, link-local, host, and metadata destinations remain denied unless their IP is explicitly listed.
 
 ### OpenAI API key
 
@@ -105,6 +105,61 @@ lm
 ```
 
 `--btw` suppresses transcript persistence only. Its agent still has `write`, `edit`, and `bash`, so it can modify the working tree.
+
+`-L` / `--local-forward` publishes a guest TCP service on host loopback.
+`-R` / `--remote-forward` exposes a host-loopback TCP service on guest loopback.
+**Local means host; remote means guest.**
+
+```sh
+lm -L 3000 "Run the development server"
+lm -L 8080:3000 "Run the app on guest port 3000"
+lm -R 15432:5432 "Access the host database through guest localhost:15432"
+lm -L 8080:3000 -R 15432:5432 "Run the app using the host database"
+```
+
+The first port is always the listener and the second the destination:
+`-L HOST:GUEST`, `-R GUEST:HOST`. A single number uses identical ports.
+Both options are repeatable and can be combined. Listener ports must be unique
+on each side, including across short and long option forms; the same number on opposite sides is
+valid. All ports must be in `1..=65535`, and a prompt is required. Direction is
+never inferred from whether a port is occupied.
+
+Listeners bind only to `127.0.0.1`. For `-L`, guest servers should listen on
+`0.0.0.0`, not only guest loopback. For `-R`, the destination is actual host
+`127.0.0.1`, so an existing host service can remain bound to loopback.
+Forwarding is TCP-only, is not saved in configuration or history, and ends when
+the invocation's sandbox stops.
+
+**Reverse forwarding requires `socat` with VSOCK support in the guest image**
+(and `/bin/sh` and `grep`). Stock Alpine does not include socat. Build and select
+an OCI image containing it, for example:
+
+```dockerfile
+FROM alpine:latest
+RUN apk add --no-cache socat
+```
+
+`lm` does not install guest packages or expand network access automatically.
+Missing helpers and guest listener bind failures fail sandbox startup with a
+mapping-specific error. Reverse forwards use dedicated vsock routes to private
+host relays, each restricted to one host-loopback destination; they work with
+an empty outbound allowlist and do not require enabling the VM's IP network.
+Each mapping allows up to 256 active relay connections. Publishing with `-L`
+permits only loopback ingress to the requested guest ports, without expanding
+the outbound allowlist.
+
+Host listening ports are checked for availability before startup. Microsandbox
+starts its published-port listeners asynchronously, so another process claiming
+a host port after that check can still prevent `-L` forwarding. A destination
+service need not be running at startup; connections fail until it is available.
+
+To run the opt-in forwarding integration test on a virtualization-capable host,
+set `LM_FORWARD_TEST_IMAGE` to an OCI image containing `socat` and BusyBox:
+
+```sh
+LM_FORWARD_TEST_IMAGE=your-forwarding-image:tag \
+  cargo test real_microvm_forwards_both_directions -- --ignored
+```
 
 `--effort` (`-e`) accepts `none`, `minimal`, `low`, `medium`, `high`, or `xhigh`. It applies only to that invocation and is sent to every model request in its tool loop. If omitted, the provider's default is preserved. Support for a particular effort level depends on the selected model; unsupported combinations are reported as provider errors.
 

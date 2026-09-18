@@ -14,6 +14,7 @@ use tokio::sync::{Mutex, mpsc::UnboundedSender};
 use uuid::Uuid;
 
 use crate::{
+    cli::{PortMapping, RemotePortMapping, validate_ports, validate_remote_ports},
     config::EffectiveSandboxConfig,
     error::{Error, Result},
     event::{BashStream, ProgressEvent},
@@ -45,6 +46,23 @@ struct Inner {
     shutdown_lock: Mutex<()>,
     stopped: AtomicBool,
     readonly: bool,
+    forwards: Mutex<Option<crate::sandbox_forward::ReverseForwards>>,
+}
+
+// Startup can be cancelled while reverse listeners are awaiting readiness.
+// The SDK does not stop a VM merely because its Sandbox handle is dropped.
+struct StartupSandbox(Option<Sandbox>);
+
+impl Drop for StartupSandbox {
+    fn drop(&mut self) {
+        if let Some(sandbox) = self.0.take() {
+            tokio::spawn(async move {
+                if let Err(error) = sandbox.stop_with_timeout(CLEANUP_TIMEOUT).await {
+                    eprintln!("warning: stop cancelled sandbox startup: {error}");
+                }
+            });
+        }
+    }
 }
 
 enum Runtime {
@@ -83,7 +101,22 @@ impl SandboxTurn {
         workspace_root: &Path,
         cwd: &Path,
         readonly: bool,
+        ports: &[PortMapping],
     ) -> Result<Self> {
+        Self::start_with_forwards(config, workspace_root, cwd, readonly, ports, &[]).await
+    }
+
+    pub async fn start_with_forwards(
+        config: &EffectiveSandboxConfig,
+        workspace_root: &Path,
+        cwd: &Path,
+        readonly: bool,
+        ports: &[PortMapping],
+        remote_ports: &[RemotePortMapping],
+    ) -> Result<Self> {
+        validate_remote_ports(remote_ports).map_err(Error::Sandbox)?;
+        validate_ports(ports).map_err(Error::Sandbox)?;
+        check_host_ports(ports)?;
         if microsandbox::default_backend_info().kind != microsandbox::BackendKind::Local {
             return Err(Error::Sandbox(
                 "lm requires microsandbox's local microVM backend for workspace isolation".into(),
@@ -146,10 +179,10 @@ impl SandboxTurn {
             builder = builder.volume(guest_lm_dir, |mount| mount.tmpfs());
         }
 
-        if config.network_allowlist.is_empty() {
+        if config.network_allowlist.is_empty() && ports.is_empty() {
             builder = builder.disable_network();
         } else {
-            let policy = network_policy(&config.network_allowlist).map_err(|message| {
+            let policy = network_policy(&config.network_allowlist, ports).map_err(|message| {
                 Error::Sandbox(format!("configure network policy: {message}"))
             })?;
             builder = builder.network(|network| {
@@ -159,12 +192,44 @@ impl SandboxTurn {
             });
         }
 
-        let sandbox = builder
-            .create()
-            .await
-            .map_err(|error| Error::Sandbox(format!("start microVM: {error}")))?;
+        for port in ports {
+            builder = builder.port(port.host, port.guest);
+        }
+
+        let mut forwards = if remote_ports.is_empty() {
+            None
+        } else {
+            Some(
+                crate::sandbox_forward::ReverseForwards::prepare(remote_ports)
+                    .map_err(Error::Sandbox)?,
+            )
+        };
+        if let Some(forwards) = &forwards {
+            for (path, port) in &forwards.routes {
+                builder = builder.vsock(path, *port);
+            }
+        }
+        let sandbox = builder.create().await.map_err(|error| {
+            Error::Sandbox(format!(
+                "start microVM (published ports {ports:?}): {error}"
+            ))
+        })?;
+        let mut startup = StartupSandbox(Some(sandbox));
+        let sandbox = startup.0.as_ref().expect("startup owns sandbox");
+        if let Some(forwards) = &mut forwards {
+            if let Err(error) = forwards.start_guest(sandbox, remote_ports).await {
+                forwards.shutdown().await;
+                if let Err(cleanup) = sandbox.stop_with_timeout(CLEANUP_TIMEOUT).await {
+                    eprintln!("warning: stop sandbox after forwarding failure: {cleanup}");
+                }
+                startup.0.take();
+                return Err(Error::Sandbox(error));
+            }
+        }
+        let sandbox = startup.0.take().expect("startup owns sandbox");
         Ok(Self {
             inner: Arc::new(Inner {
+                forwards: Mutex::new(forwards),
                 runtime: Runtime::Microsandbox(Box::new(sandbox)),
                 cwd: guest_cwd,
                 active_exec: Mutex::new(None),
@@ -186,6 +251,7 @@ impl SandboxTurn {
         Self {
             inner: Arc::new(Inner {
                 runtime: Runtime::Host,
+                forwards: Mutex::new(None),
                 cwd: cwd.to_path_buf(),
                 active_exec: Mutex::new(None),
                 shutdown_lock: Mutex::new(()),
@@ -572,6 +638,9 @@ impl SandboxTurn {
             return Ok(());
         }
         self.cancel_active().await;
+        if let Some(mut forwards) = self.inner.forwards.lock().await.take() {
+            forwards.shutdown().await;
+        }
         let result = match &self.inner.runtime {
             Runtime::Microsandbox(sandbox) => sandbox
                 .stop_with_timeout(CLEANUP_TIMEOUT)
@@ -585,6 +654,24 @@ impl SandboxTurn {
         }
         result
     }
+}
+
+/// The SDK starts listeners asynchronously and only logs bind failures. Catch
+/// occupied/unbindable host ports before provisioning. The SDK cannot accept
+/// these sockets, so a bind race after this preflight remains possible.
+fn check_host_ports(ports: &[PortMapping]) -> Result<()> {
+    let mut listeners = Vec::with_capacity(ports.len());
+    for port in ports {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port.host))
+            .map_err(|error| {
+                Error::Sandbox(format!(
+                    "publish TCP port {}:{} on 127.0.0.1: {error}",
+                    port.host, port.guest
+                ))
+            })?;
+        listeners.push(listener);
+    }
+    Ok(())
 }
 
 async fn collect_bounded(
@@ -716,6 +803,201 @@ mod tests {
         );
     }
 
+    #[test]
+    fn occupied_host_port_fails_with_mapping_context() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().port();
+        let error = check_host_ports(&[PortMapping { host, guest: 3000 }]).unwrap_err();
+        assert!(error.to_string().contains(&format!("{host}:3000")));
+        drop(listener);
+        check_host_ports(&[PortMapping { host, guest: 3000 }]).unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the microsandbox runtime and hardware virtualization"]
+    async fn real_microvm_publishes_tcp_with_no_egress_and_releases_port() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        std::fs::write(temp.path().join("index.html"), "published-port-ok").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().port();
+        drop(listener);
+        let config = EffectiveSandboxConfig {
+            image: "alpine".into(),
+            memory_mib: 512,
+            vcpus: 1,
+            network_allowlist: Vec::new(),
+        };
+        let sandbox = SandboxTurn::start(
+            &config,
+            temp.path(),
+            temp.path(),
+            false,
+            &[PortMapping { host, guest: 3000 }],
+        )
+        .await
+        .unwrap();
+        // Always stop the sandbox before asserting the exercise result.
+        let result: std::result::Result<(), String> = async {
+            let output = sandbox
+                .run_shell(
+                    "busybox httpd -p 0.0.0.0:3000 -h /workspace",
+                    Duration::from_secs(10),
+                    1024,
+                    None,
+                )
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+            if output.code != 0 {
+                return Err(format!(
+                    "httpd failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                ));
+            }
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap();
+            let mut last_error = String::new();
+            for _ in 0..20 {
+                match client.get(format!("http://127.0.0.1:{host}/")).send().await {
+                    Ok(response) => {
+                        let body = response.text().await.map_err(|error| error.to_string())?;
+                        if body == "published-port-ok" {
+                            return Ok(());
+                        }
+                        last_error = format!("unexpected response: {body}");
+                    }
+                    Err(error) => last_error = error.to_string(),
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(last_error)
+        }
+        .await;
+        let shutdown = sandbox.shutdown().await;
+        shutdown.unwrap();
+        result.unwrap();
+        let released = std::net::TcpListener::bind(("127.0.0.1", host));
+        assert!(
+            released.is_ok(),
+            "forwarded port was not released: {released:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires hardware virtualization and LM_FORWARD_TEST_IMAGE with socat and busybox"]
+    async fn real_microvm_forwards_both_directions() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        std::fs::write(temp.path().join("index.html"), "guest-response").unwrap();
+        let config = EffectiveSandboxConfig {
+            image: std::env::var("LM_FORWARD_TEST_IMAGE")
+                .expect("set an OCI image containing socat and busybox"),
+            memory_mib: 512,
+            vcpus: 1,
+            network_allowlist: Vec::new(),
+        };
+        // Keep the destination bound: reverse forwarding must not preflight
+        // or attempt to bind this host service port.
+        let service = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let remote = RemotePortMapping {
+            guest: 15432,
+            host: service.local_addr().unwrap().port(),
+        };
+        let available = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let local = PortMapping {
+            host: available.local_addr().unwrap().port(),
+            guest: 3000,
+        };
+        drop(available);
+        // Exercise reverse-only (IP NIC disabled) as well as both directions.
+        for ports in [vec![], vec![local]] {
+            let sandbox = SandboxTurn::start_with_forwards(
+                &config,
+                temp.path(),
+                temp.path(),
+                true,
+                &ports,
+                &[remote],
+            )
+            .await
+            .unwrap();
+            let exercise = async {
+                let exchange = async {
+                    let (mut socket, _) = service.accept().await.unwrap();
+                    let mut request = [0; 7];
+                    socket.read_exact(&mut request).await.unwrap();
+                    assert_eq!(&request, b"request");
+                    socket.write_all(b"host-response").await.unwrap();
+                    socket.shutdown().await.unwrap();
+                };
+                let guest = sandbox.run_shell(
+                    "printf request | socat - TCP4:127.0.0.1:15432",
+                    Duration::from_secs(10),
+                    4096,
+                    None,
+                );
+                let (_, output) = tokio::join!(exchange, guest);
+                let output = output.unwrap();
+                assert_eq!(
+                    output.code,
+                    0,
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert_eq!(output.stdout, b"host-response");
+                if !ports.is_empty() {
+                    let output = sandbox
+                        .run_shell(
+                            "busybox httpd -p 0.0.0.0:3000 -h /workspace",
+                            Duration::from_secs(10),
+                            4096,
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(output.code, 0);
+                    let client = reqwest::Client::builder()
+                        .no_proxy()
+                        .timeout(Duration::from_secs(2))
+                        .build()
+                        .unwrap();
+                    let mut body = String::new();
+                    for _ in 0..20 {
+                        if let Ok(response) = client
+                            .get(format!("http://127.0.0.1:{}/", local.host))
+                            .send()
+                            .await
+                        {
+                            body = response.text().await.unwrap();
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    assert_eq!(body, "guest-response");
+                }
+                // A second listener on the occupied guest port must not report
+                // readiness or connect to the service as a startup probe.
+                if let Runtime::Microsandbox(vm) = &sandbox.inner.runtime {
+                    let mut duplicate =
+                        crate::sandbox_forward::ReverseForwards::prepare(&[remote]).unwrap();
+                    let error = duplicate.start_guest(vm, &[remote]).await.unwrap_err();
+                    assert!(error.contains("15432"));
+                }
+            };
+            // Spawn the exercise so panics still pass through VM cleanup.
+            let result = std::panic::AssertUnwindSafe(tokio::time::timeout(
+                Duration::from_secs(30),
+                exercise,
+            ));
+            let result = futures::FutureExt::catch_unwind(result).await;
+            sandbox.shutdown().await.unwrap();
+            result.unwrap().unwrap();
+        }
+        std::net::TcpListener::bind(("127.0.0.1", local.host)).unwrap();
+    }
+
     #[tokio::test]
     #[ignore = "requires the microsandbox runtime and hardware virtualization"]
     async fn real_microvm_readonly_workspace_rejects_mutation() {
@@ -742,7 +1024,7 @@ mod tests {
             } else {
                 temp.path().to_path_buf()
             };
-            let sandbox = SandboxTurn::start(&config, temp.path(), &cwd, true)
+            let sandbox = SandboxTurn::start(&config, temp.path(), &cwd, true, &[])
                 .await
                 .unwrap();
             let expected_cwd = if context {
@@ -880,7 +1162,7 @@ mod tests {
         };
         let invocation_dir = temp.path().join("nested");
         std::fs::create_dir(&invocation_dir).unwrap();
-        let sandbox = SandboxTurn::start(&config, temp.path(), &invocation_dir, false)
+        let sandbox = SandboxTurn::start(&config, temp.path(), &invocation_dir, false, &[])
             .await
             .unwrap();
         let output = sandbox

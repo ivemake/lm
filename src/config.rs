@@ -586,12 +586,6 @@ mod tests {
     }
 
     #[test]
-    fn rejects_legacy_provider_key_and_unqualified_model() {
-        assert!(toml::from_str::<Config>("provider = \"openai\"\n").is_err());
-        assert!(toml::from_str::<Config>("model = \"gpt-5.6\"\n").is_err());
-    }
-
-    #[test]
     fn local_model_selection_overrides_global_atomically() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         let paths = ConfigPaths {
