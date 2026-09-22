@@ -164,6 +164,26 @@ same metadata-only output as bare `lm`.
 The `-f` / `--full` option belongs only to `history`. To send the single-word
 prompt `history` instead of invoking the command, use `lm -- history`.
 
+To display just one complete saved turn, use:
+
+```sh
+lm show       # Latest completed turn in the current session
+lm show 3     # Turn 3, using the ID from lm history
+```
+
+`show` prints the original turn ID with `User:` and `Assistant:` headings,
+without session or model metadata. It uses the same full-body formatting and
+terminal sanitization as `history --full`, and excludes tool calls, tool results,
+and intermediate assistant prose. IDs are 1-based within the current session;
+`--new` restarts numbering. The nearest enclosing context determines the current
+session. Reading a turn does not change the log or current-session pointer and
+requires no model configuration, credentials, provider calls, or sandbox.
+
+Zero, negative, nonnumeric, overflowing, or extra turn arguments are usage errors
+(exit status 2). Missing context, missing current session, empty history, and
+nonexistent turn IDs produce an error (exit status 1). Errors go to stderr with
+empty stdout. To send the literal prompt `show`, use `lm -- show`.
+
 `--btw` suppresses transcript persistence only. Workspace access is read-only by default; combine it with `-w` / `--write` to allow working-tree changes without appending the turn.
 
 `-L` / `--local-forward` publishes a guest TCP service on host loopback.

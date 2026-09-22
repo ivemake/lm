@@ -98,6 +98,7 @@ async fn execute_command(
             let context = context::discover(cwd)?;
             status(context.as_ref(), paths, cancellation, full).await
         }
+        Command::Show { turn } => show(cwd, turn, cancellation).await,
         Command::Config(args) => {
             let context = if args.global {
                 None
@@ -131,6 +132,32 @@ async fn execute_command(
             ))),
         },
     }
+}
+
+async fn show(
+    cwd: &Path,
+    turn: Option<std::num::NonZeroUsize>,
+    cancellation: &Cancellation,
+) -> Result<String> {
+    let context = context::discover(cwd)?.ok_or(Error::NoContext)?;
+    let current = session::current(&context)?.ok_or(Error::NoCurrentSession)?;
+    let guard = current.lock_shared(cancellation).await?;
+    let log = guard.load()?;
+    if log.turns.is_empty() {
+        return Err(Error::Message(
+            "current session has no completed turns".into(),
+        ));
+    }
+    let id = turn.map_or(log.turns.len(), std::num::NonZeroUsize::get);
+    let selected = log.turns.get(id - 1).ok_or_else(|| {
+        Error::Message(format!(
+            "turn {id} not found in current session (available turns: 1..={})",
+            log.turns.len()
+        ))
+    })?;
+    let mut output = String::new();
+    append_full_turn(&mut output, id, selected);
+    Ok(output)
 }
 
 async fn status(
@@ -196,15 +223,19 @@ fn format_full_session_history(turns: &[Turn]) -> String {
         if index > 0 {
             output.push('\n');
         }
-        let id = (index + 1).to_string();
-        // Provider messages include tools and intermediate prose. Only the
-        // saved prompt and final response belong in the displayed transcript.
-        output.push_str(&format!("{id}  User:\n"));
-        append_full_history_body(&mut output, &turn.prompt);
-        output.push_str(&format!("\n{}Assistant:\n", " ".repeat(id.len() + 2)));
-        append_full_history_body(&mut output, &turn.response);
+        append_full_turn(&mut output, index + 1, turn);
     }
     output
+}
+
+fn append_full_turn(output: &mut String, id: usize, turn: &Turn) {
+    let id = id.to_string();
+    // Provider messages include tools and intermediate prose. Only the
+    // saved prompt and final response belong in the displayed transcript.
+    output.push_str(&format!("{id}  User:\n"));
+    append_full_history_body(output, &turn.prompt);
+    output.push_str(&format!("\n{}Assistant:\n", " ".repeat(id.len() + 2)));
+    append_full_history_body(output, &turn.response);
 }
 
 fn append_full_history_body(output: &mut String, value: &str) {

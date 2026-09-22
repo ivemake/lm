@@ -527,3 +527,121 @@ fn history_handles_absent_and_empty_sessions_like_status() {
         }
     }
 }
+
+#[test]
+fn show_selects_full_turn_without_events_or_mutations() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let nested = temp.path().join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let prompt = format!("Review:\n\n```rust\n    {}\n```\n", "界".repeat(150));
+    let response = format!("Final answer:\n\n  {}", "z".repeat(200));
+    let mut turns = vec![("other prompt", "other response"); 9];
+    turns[0] = ("", "\x1b[31mred\x1b[0m\x07\r\n\ttext");
+    turns.push((&prompt, &response));
+    let (path, log) = seed_status_session(temp.path(), &turns);
+    let messages = serde_json::json!([
+        {"role": "assistant", "content": [
+            {"type": "text", "text": "INTERMEDIATE_PROSE"},
+            {"type": "tool_call", "id": "call-1", "function": {
+                "name": "bash", "arguments": {"command": "TOOL_CALL_COMMAND"}
+            }}
+        ]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "id": "call-1", "content": [
+                {"type": "text", "text": "TOOL_RESULT_TEXT"}
+            ]}
+        ]}
+    ]);
+    let original = log.replace("\"messages\":[]", &format!("\"messages\":{messages}"));
+    std::fs::write(&path, &original).unwrap();
+    // Showing saved text must not require even valid model configuration.
+    std::fs::write(temp.path().join(".lm/config.toml"), "invalid toml [").unwrap();
+    let current = temp.path().join(".lm/current");
+    let target = std::fs::read_link(&current).unwrap();
+    for (args, expected) in [
+        (
+            vec!["show"],
+            format!("10  User:\n{prompt}\n    Assistant:\n{response}\n"),
+        ),
+        (
+            vec!["show", "10"],
+            format!("10  User:\n{prompt}\n    Assistant:\n{response}\n"),
+        ),
+        (
+            vec!["show", "1"],
+            "1  User:\n(empty)\n\n   Assistant:\nred\n    text\n".into(),
+        ),
+    ] {
+        let output = lm(&nested, temp.path()).args(args).output().unwrap();
+        assert!(output.status.success(), "{:?}", output);
+        assert!(output.stderr.is_empty());
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(std::fs::read_link(&current).unwrap(), target);
+    }
+    let output = lm(&nested, temp.path())
+        .args(["show", "11"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("turn 11 not found")
+    );
+}
+
+#[test]
+fn show_reports_absent_and_empty_sessions_without_creating_them() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    for (state, message) in [
+        (0, "no lm context found"),
+        (1, "no current session"),
+        (2, "current session has no completed turns"),
+    ] {
+        let stored = match state {
+            1 => {
+                assert!(
+                    lm(temp.path(), temp.path())
+                        .arg("init")
+                        .output()
+                        .unwrap()
+                        .status
+                        .success()
+                );
+                None
+            }
+            2 => Some(seed_status_session(temp.path(), &[])),
+            _ => None,
+        };
+        for args in [vec!["show"], vec!["show", "1"]] {
+            let output = lm(temp.path(), temp.path()).args(args).output().unwrap();
+            assert_eq!(output.status.code(), Some(1));
+            assert!(output.stdout.is_empty());
+            assert!(String::from_utf8(output.stderr).unwrap().contains(message));
+        }
+        if let Some((path, original)) = stored {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+        } else {
+            assert!(!temp.path().join(".lm/current").exists());
+            if state == 0 {
+                assert!(!temp.path().join(".lm").exists());
+            }
+        }
+    }
+}
+
+#[test]
+fn show_invalid_ids_are_usage_errors() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    for id in ["0", "-1", "abc", "999999999999999999999999999999"] {
+        let output = lm(temp.path(), temp.path())
+            .args(["show", id])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(!output.stderr.is_empty());
+    }
+}

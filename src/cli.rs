@@ -162,6 +162,12 @@ pub enum Command {
         #[arg(short, long)]
         full: bool,
     },
+    /// Print a complete saved user prompt and final assistant response.
+    Show {
+        /// One-based turn ID from history (defaults to the latest completed turn).
+        #[arg(value_name = "TURN")]
+        turn: Option<std::num::NonZeroUsize>,
+    },
     /// Read or update configuration.
     Config(ConfigArgs),
     /// Manage provider authentication.
@@ -209,6 +215,40 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
         Cli::try_parse_from(args)
+    }
+
+    #[test]
+    fn show_command_accepts_optional_positive_turn() {
+        for (args, expected) in [
+            (vec!["lm", "show"], None),
+            (vec!["lm", "show", "1"], Some(1)),
+            (vec!["lm", "show", "10"], Some(10)),
+        ] {
+            assert!(matches!(
+                parse(&args).unwrap().command,
+                Some(super::Command::Show { turn }) if turn.map(std::num::NonZeroUsize::get) == expected
+            ));
+        }
+        for args in [
+            vec!["lm", "show", "0"],
+            vec!["lm", "show", "-1"],
+            vec!["lm", "show", "abc"],
+            vec!["lm", "show", "999999999999999999999999999999"],
+            vec!["lm", "show", "1", "2"],
+            vec!["lm", "show", "--new"],
+            vec!["lm", "show", "--btw"],
+            vec!["lm", "show", "-w"],
+            vec!["lm", "show", "-e", "high"],
+            vec!["lm", "show", "-L", "8080"],
+            vec!["lm", "show", "-R", "8080"],
+            vec!["lm", "show", "--full"],
+            vec!["lm", "--new", "prompt", "show"],
+        ] {
+            assert!(parse(&args).is_err(), "{args:?}");
+        }
+        let cli = parse(&["lm", "--", "show"]).unwrap();
+        assert_eq!(cli.prompt.as_deref(), Some("show"));
+        assert!(cli.command.is_none());
     }
 
     #[test]
