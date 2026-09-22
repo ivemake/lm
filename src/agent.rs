@@ -163,6 +163,7 @@ async fn run_with_model<M>(
 where
     M: CompletionModel + 'static,
 {
+    let model = crate::retry::RetryingModel::new(model, progress.clone());
     let mut builder = AgentBuilder::new(model)
         .name("lm")
         .preamble(&preamble(sandbox.readonly()))
@@ -203,11 +204,21 @@ mod tests {
     use super::*;
     use rig::test_utils::{MockCompletionModel, MockStreamEvent};
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn executes_a_tool_and_returns_new_history() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         std::fs::write(temp.path().join("note.txt"), "hello from the tool").unwrap();
         let model = MockCompletionModel::from_stream_turns([
+            vec![MockStreamEvent::error("initial request failed")],
+            vec![
+                MockStreamEvent::text("discard this incomplete response"),
+                MockStreamEvent::tool_call(
+                    "failed-call",
+                    "read",
+                    serde_json::json!({"path": "note.txt"}),
+                ),
+                MockStreamEvent::error("stream disconnected"),
+            ],
             vec![
                 MockStreamEvent::text("I'll read the note first.\n"),
                 MockStreamEvent::tool_call_name_delta("call-1", "item-1", "read"),
@@ -223,6 +234,7 @@ mod tests {
                 ),
                 MockStreamEvent::final_response_with_total_tokens(0),
             ],
+            vec![MockStreamEvent::error("mid-run request failed")],
             vec![
                 MockStreamEvent::text("I read the note."),
                 MockStreamEvent::final_response_with_total_tokens(0),
@@ -248,14 +260,42 @@ mod tests {
                 .all(|request| request.additional_params
                     == Some(serde_json::json!({"reasoning": {"effort": "high"}})))
         );
-        assert!(request_log.requests().len() >= 2);
+        let requests = request_log.requests();
+        assert_eq!(requests.len(), 5);
+        let serialized: Vec<_> = requests
+            .iter()
+            .map(|request| serde_json::to_value(request).unwrap())
+            .collect();
+        assert_eq!(serialized[0], serialized[1]);
+        assert_eq!(serialized[1], serialized[2]);
+        assert_eq!(serialized[3], serialized[4]);
         assert!(request_log.requests().iter().all(|request| {
             request.chat_history.iter().next() == Some(&Message::system(preamble(true)))
         }));
         assert!(!outcome.messages.values().is_empty());
+        let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, ProgressEvent::ToolResult { .. }))
+                .count(),
+            1
+        );
+        assert!(!events.iter().any(
+            |event| matches!(event, ProgressEvent::TextDelta(text) if text.contains("discard"))
+        ));
+        let delays: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                ProgressEvent::LlmRequestRetry { delay, .. } => Some(delay.as_secs()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(delays, [1, 2, 1]);
         assert!(
-            std::iter::from_fn(|| events.try_recv().ok())
-                .any(|event| matches!(event, ProgressEvent::ToolResult { .. }))
+            !serde_json::to_string(outcome.messages.values())
+                .unwrap()
+                .contains("failed-call")
         );
     }
 

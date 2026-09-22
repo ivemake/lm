@@ -101,6 +101,11 @@ pub enum BashStream {
 #[derive(Clone, Debug)]
 pub enum ProgressEvent {
     CompletionCall,
+    LlmRequestRetry {
+        attempt: u64,
+        delay: std::time::Duration,
+        reason: String,
+    },
     TextDelta(String),
     ModelTurnFinished,
     ToolCall {

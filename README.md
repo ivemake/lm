@@ -183,13 +183,21 @@ Session IDs are random UUIDs. Logs contain a versioned header followed by comple
 
 The model selection is resolved from project-over-global configuration on every invocation and parsed internally into separate provider and model values; it is **not pinned to a session**. History is currently replayed without truncation or summarization.
 
-Session updates are locked and atomically replaced. Assistant text is streamed while the model runs, before required persistence completes. A newly selected session remains current if its initial provider call fails, but no failed turn is appended.
+Session updates are locked and atomically replaced. Assistant text is displayed after each successful model response, before required persistence completes. A newly selected session remains current if its invocation fails or is interrupted, but no failed turn is appended.
+
+### LLM request retries
+
+Both OpenAI and Codex retry failed LLM requests within the same agent run, including the initial request and requests after tool execution. Retries preserve the request history and existing sandbox; completed tools are not replayed. Request retries do not consume the agent's model-turn budget.
+
+There is no retry-count limit. Backoff starts at 1 second, doubles to a maximum delay of 60 seconds, and resets after each successful response. On interactive terminals, consecutive retries update a single stderr notice with the latest retry number, delay, and safe error category instead of adding new messages. Redirected output emits only the first notice per retry sequence, without terminal control codes. All LLM request errors are retried, including permanent API rejections; press Ctrl-C to stop a request or backoff wait and clean up the sandbox. Configuration, authentication setup, tool, and persistence failures are not covered by this policy.
+
+Responses are buffered until their provider stream completes successfully. Failed or incomplete attempts are discarded before their text, tool calls, or history reach the agent runner. Consequently, assistant text appears per completed model response rather than token by token. Tool execution progress remains live.
 
 ## Output contract
 
 For an agent invocation:
 
-- `stdout`: assistant response text, streamed incrementally and newline-terminated.
+- `stdout`: assistant response text, emitted after each successful model response and newline-terminated.
 - `stderr`: tool progress, status messages, warnings, and errors.
 - On an interactive terminal, a running `bash` call is shown immediately as a dark gray card with white text. Its bounded stdout and stderr are added to the card as the command runs; the card turns green or red when the command succeeds or fails. Redirected stderr retains concise completion summaries instead of terminal animation.
 - Exit `0`: success.

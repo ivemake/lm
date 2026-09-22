@@ -9,6 +9,7 @@ pub mod event;
 pub mod history;
 pub mod oauth;
 pub mod progress;
+mod retry;
 pub mod sandbox;
 mod sandbox_forward;
 #[cfg(test)]

@@ -63,6 +63,8 @@ pub struct Ui<O: Write, E: Write> {
     width: usize,
     spinner_visible: bool,
     spinner_frame: usize,
+    /// Rows occupied by the current retry notice; zero for redirected output.
+    retry_rows: Option<usize>,
     reuse_cleared_spinner_line: bool,
     has_visible_event: bool,
     turn_had_text: bool,
@@ -83,6 +85,7 @@ impl<O: Write, E: Write> Ui<O, E> {
             width: width.max(12),
             spinner_visible: false,
             spinner_frame: 0,
+            retry_rows: None,
             reuse_cleared_spinner_line: false,
             has_visible_event: false,
             turn_had_text: false,
@@ -96,6 +99,11 @@ impl<O: Write, E: Write> Ui<O, E> {
     }
 
     pub fn handle(&mut self, event: UiEvent) -> io::Result<()> {
+        // Once other output arrives, leave the last retry notice in the transcript.
+        // A later retry sequence must never overwrite intervening output.
+        if !matches!(&event, UiEvent::LlmRequestRetry { .. }) {
+            self.retry_rows = None;
+        }
         match event {
             UiEvent::CompletionCall => {
                 self.abandon_active_bash()?;
@@ -211,6 +219,17 @@ impl<O: Write, E: Write> Ui<O, E> {
                 writeln!(self.stderr, "Waiting for authorization...")?;
                 self.stderr.flush()?;
             }
+            UiEvent::LlmRequestRetry {
+                attempt,
+                delay,
+                reason,
+            } => {
+                self.render_retry(&format!(
+                    "LLM request failed: {}. Retrying in {}s (retry #{attempt})…",
+                    sanitize(&reason),
+                    delay.as_secs()
+                ))?;
+            }
             UiEvent::Warning(message) => {
                 self.abandon_active_bash()?;
                 self.stop_spinner()?;
@@ -247,6 +266,46 @@ impl<O: Write, E: Write> Ui<O, E> {
             self.stdout.flush()?;
         }
         self.finished = true;
+        Ok(())
+    }
+
+    fn render_retry(&mut self, message: &str) -> io::Result<()> {
+        self.finish_streamed_turn()?;
+        self.stop_spinner()?;
+        if !self.stderr_is_tty {
+            // Logs cannot replace earlier output. Emit one notice per sequence,
+            // without carriage returns or terminal escape codes.
+            if self.retry_rows.is_none() {
+                writeln!(self.stderr, "{message}")?;
+                self.stderr.flush()?;
+                self.retry_rows = Some(0);
+            }
+            return Ok(());
+        }
+
+        // Keep the cursor immediately below the notice, with no separate spinner
+        // row. Explicit wrapping leaves a spare column to avoid terminal autowrap.
+        let lines = wrap_line(line(message), self.width.saturating_sub(1).max(1));
+        let old_rows = self.retry_rows.unwrap_or(0);
+        if old_rows > 0 {
+            write!(self.stderr, "\x1b[{old_rows}A")?;
+        } else {
+            self.begin_visible_event()?;
+        }
+        for index in 0..old_rows.max(lines.len()) {
+            self.stderr.write_all(b"\r\x1b[2K")?;
+            if let Some(line) = lines.get(index) {
+                for span in line {
+                    self.stderr.write_all(span.text.as_bytes())?;
+                }
+            }
+            self.stderr.write_all(b"\r\n")?;
+        }
+        if old_rows > lines.len() {
+            write!(self.stderr, "\x1b[{}A", old_rows - lines.len())?;
+        }
+        self.stderr.flush()?;
+        self.retry_rows = Some(lines.len());
         Ok(())
     }
 
@@ -835,6 +894,117 @@ mod tests {
             String::from_utf8(stderr).unwrap(),
             "bash $ printf hello: success\n"
         );
+    }
+
+    #[test]
+    fn retry_notices_are_visible_without_contaminating_stdout() {
+        for tty in [false, true] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut ui = Ui::new(&mut stdout, &mut stderr, tty, 80);
+            ui.handle(UiEvent::CompletionCall).unwrap();
+            ui.handle(UiEvent::LlmRequestRetry {
+                attempt: 3,
+                delay: std::time::Duration::from_secs(4),
+                reason: "HTTP request failed".into(),
+            })
+            .unwrap();
+            ui.finish(None).unwrap();
+            drop(ui);
+            assert!(stdout.is_empty());
+            let stderr = String::from_utf8(stderr).unwrap();
+            assert!(
+                stderr.contains(
+                    "LLM request failed: HTTP request failed. Retrying in 4s (retry #3)…"
+                )
+            );
+            if !tty {
+                assert!(!stderr.contains('\u{1b}'));
+            }
+        }
+    }
+
+    #[test]
+    fn consecutive_retries_replace_the_notice_and_do_not_restart_the_spinner() {
+        let mut ui = Ui::new(Vec::new(), Vec::new(), true, 100);
+        ui.handle(UiEvent::CompletionCall).unwrap();
+        for attempt in 1..=3 {
+            let start = ui.stderr.len();
+            ui.handle(UiEvent::LlmRequestRetry {
+                attempt,
+                delay: std::time::Duration::from_secs(1 << (attempt - 1)),
+                reason: "HTTP request failed".into(),
+            })
+            .unwrap();
+            assert_eq!(ui.retry_rows, Some(1));
+            assert!(!ui.spinner_visible);
+            let update = String::from_utf8_lossy(&ui.stderr[start..]);
+            if attempt > 1 {
+                assert!(update.starts_with("\x1b[1A\r\x1b[2K"));
+            }
+            assert!(update.contains(&format!("retry #{attempt}")));
+            assert_eq!(update.matches("\r\n").count(), 1);
+            let before_tick = ui.stderr.len();
+            ui.tick().unwrap();
+            assert_eq!(ui.stderr.len(), before_tick);
+        }
+        ui.finish(Some("done")).unwrap();
+        assert_eq!(ui.stdout, b"done\n");
+    }
+
+    #[test]
+    fn retry_updates_clear_old_wrapped_rows_when_the_notice_shrinks() {
+        let mut ui = Ui::new(Vec::new(), Vec::new(), true, 12);
+        ui.render_retry("界界界界界界界界界界界界").unwrap();
+        assert_eq!(ui.retry_rows, Some(3));
+        let start = ui.stderr.len();
+        ui.render_retry("short").unwrap();
+        assert_eq!(ui.retry_rows, Some(1));
+        assert_eq!(
+            &ui.stderr[start..],
+            b"\x1b[3A\r\x1b[2Kshort\r\n\r\x1b[2K\r\n\r\x1b[2K\r\n\x1b[2A"
+        );
+        let start = ui.stderr.len();
+        ui.render_retry("123456789012345").unwrap();
+        assert_eq!(ui.retry_rows, Some(2));
+        assert_eq!(
+            &ui.stderr[start..],
+            b"\x1b[1A\r\x1b[2K12345678901\r\n\r\x1b[2K2345\r\n"
+        );
+    }
+
+    #[test]
+    fn intervening_output_starts_a_new_retry_notice() {
+        for event in [
+            UiEvent::TextDelta("answer".into()),
+            UiEvent::ModelTurnFinished,
+            UiEvent::Warning("interrupted".into()),
+            UiEvent::CompletionCall,
+        ] {
+            let mut ui = Ui::new(Vec::new(), Vec::new(), true, 100);
+            ui.render_retry("first retry sequence").unwrap();
+            ui.handle(event).unwrap();
+            assert_eq!(ui.retry_rows, None);
+            let start = ui.stderr.len();
+            ui.render_retry("new retry sequence").unwrap();
+            let update = String::from_utf8_lossy(&ui.stderr[start..]);
+            assert!(!update.contains("[1A"));
+            assert!(update.contains("new retry sequence"));
+        }
+    }
+
+    #[test]
+    fn redirected_output_emits_only_one_notice_per_retry_sequence() {
+        let mut ui = Ui::new(Vec::new(), Vec::new(), false, 80);
+        ui.render_retry("first retry").unwrap();
+        ui.render_retry("second retry").unwrap();
+        ui.tick().unwrap();
+        assert_eq!(ui.stderr, b"first retry\n");
+        ui.handle(UiEvent::ModelTurnFinished).unwrap();
+        ui.render_retry("new sequence").unwrap();
+        ui.finish(None).unwrap();
+        assert_eq!(ui.stderr, b"first retry\nnew sequence\n");
+        assert!(ui.stdout.is_empty());
     }
 
     #[test]
