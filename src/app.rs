@@ -150,10 +150,9 @@ async fn status(
                     "Session: {}\nModel: {model}\nStarted: {}\n",
                     log.id, log.created_at
                 );
-                if let Some(last) = log.turns.last() {
-                    output.push_str("Last message: ");
-                    output.push_str(&indent_continuation(last.response.trim_end()));
+                if !log.turns.is_empty() {
                     output.push('\n');
+                    output.push_str(&format_session_history(&log.turns));
                 }
                 Ok(output)
             }
@@ -161,8 +160,51 @@ async fn status(
     }
 }
 
-fn indent_continuation(value: &str) -> String {
-    value.replace('\n', "\n  ")
+const HISTORY_EXCERPT_WIDTH: usize = 100;
+
+fn format_session_history(turns: &[Turn]) -> String {
+    let mut output = String::new();
+    for (index, turn) in turns.iter().enumerate() {
+        if index > 0 {
+            output.push('\n');
+        }
+        // Logs only append completed turns, so their one-based positions are
+        // stable session-local IDs.
+        let id = (index + 1).to_string();
+        output.push_str(&format!(
+            "{id}  {}\n{}↳ {}\n",
+            history_excerpt(&turn.prompt),
+            " ".repeat(id.len() + 2),
+            history_excerpt(&turn.response),
+        ));
+    }
+    output
+}
+
+fn history_excerpt(value: &str) -> String {
+    use unicode_width::UnicodeWidthChar;
+
+    let clean = crate::ui_layout::sanitize(value);
+    let text = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() {
+        return "(empty)".into();
+    }
+    if crate::ui_layout::display_width(&text) <= HISTORY_EXCERPT_WIDTH {
+        return text;
+    }
+    let mut excerpt = String::new();
+    let mut width = 0;
+    for character in text.chars() {
+        let character_width = character.width().unwrap_or(0);
+        if width + character_width > HISTORY_EXCERPT_WIDTH - 3 {
+            break;
+        }
+        excerpt.push(character);
+        width += character_width;
+    }
+    excerpt.truncate(excerpt.trim_end().len());
+    excerpt.push_str("...");
+    excerpt
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -296,4 +338,92 @@ fn history(turns: &[Turn]) -> StoredHistory {
         history.extend(&turn.messages);
     }
     history
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn turn(prompt: &str, response: &str) -> Turn {
+        Turn {
+            started_at: String::new(),
+            completed_at: String::new(),
+            provider: config::Provider::Openai,
+            model: "test-model".into(),
+            prompt: prompt.into(),
+            response: response.into(),
+            messages: StoredHistory::default(),
+        }
+    }
+
+    #[test]
+    fn session_history_matches_example() {
+        let turns = [
+            turn(
+                "Draft a plan: implement XYZ",
+                "Plan: modify parser, dispatcher, tests...",
+            ),
+            turn("Implement the plan", "Implemented parser support and..."),
+            turn("Fix the failing test", "Fixed the fixture..."),
+        ];
+        assert_eq!(
+            format_session_history(&turns),
+            concat!(
+                "1  Draft a plan: implement XYZ\n",
+                "   ↳ Plan: modify parser, dispatcher, tests...\n\n",
+                "2  Implement the plan\n",
+                "   ↳ Implemented parser support and...\n\n",
+                "3  Fix the failing test\n",
+                "   ↳ Fixed the fixture...\n",
+            )
+        );
+    }
+
+    #[test]
+    fn session_history_handles_empty_single_and_multi_digit_ids() {
+        assert_eq!(format_session_history(&[]), "");
+        let turns = vec![turn("hello", "world"); 10];
+        assert_eq!(
+            format_session_history(&turns[..1]),
+            "1  hello\n   ↳ world\n"
+        );
+        assert!(
+            format_session_history(&turns)
+                .ends_with("9  hello\n   ↳ world\n\n10  hello\n    ↳ world\n")
+        );
+    }
+
+    #[test]
+    fn excerpts_normalize_whitespace_and_sanitize_terminal_controls() {
+        assert_eq!(
+            history_excerpt(" \n hello\tworld\r\n again  "),
+            "hello world again"
+        );
+        assert_eq!(
+            history_excerpt("\x1b[31mred\x1b[0m\x07 \x1b]0;title\x07text"),
+            "red text"
+        );
+        assert_eq!(history_excerpt("\n \t\x00"), "(empty)");
+        assert_eq!(history_excerpt(""), "(empty)");
+    }
+
+    #[test]
+    fn excerpts_truncate_only_when_over_display_width_limit() {
+        for length in [99, 100] {
+            assert_eq!(history_excerpt(&"a".repeat(length)), "a".repeat(length));
+        }
+        assert_eq!(
+            history_excerpt(&"a".repeat(101)),
+            format!("{}...", "a".repeat(97))
+        );
+        assert_eq!(history_excerpt(&"界".repeat(50)), "界".repeat(50));
+        assert_eq!(
+            history_excerpt(&"界".repeat(51)),
+            format!("{}...", "界".repeat(48))
+        );
+        assert_eq!(
+            history_excerpt(&"e\u{301}".repeat(101)),
+            format!("{}...", "e\u{301}".repeat(97))
+        );
+    }
 }

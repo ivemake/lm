@@ -340,3 +340,72 @@ fn both_forwarding_directions_reach_prompt_execution() {
             .contains("no model configured")
     );
 }
+
+fn seed_status_session(root: &Path, turns: &[(&str, &str)]) -> (std::path::PathBuf, String) {
+    let id = "00000000-0000-4000-8000-000000000001";
+    let dir = root.join(".lm/sessions").join(id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::os::unix::fs::symlink(format!("sessions/{id}"), root.join(".lm/current")).unwrap();
+    let mut log = serde_json::json!({
+        "type": "session", "version": 1, "id": id,
+        "created_at": "2026-01-01T00:00:00Z"
+    })
+    .to_string();
+    log.push('\n');
+    for (prompt, response) in turns {
+        log.push_str(
+            &serde_json::json!({
+                "type": "turn", "started_at": "2026-01-01T00:00:00Z",
+                "completed_at": "2026-01-01T00:00:01Z", "provider": "openai",
+                "model": "test-model", "prompt": prompt, "response": response,
+                "messages": []
+            })
+            .to_string(),
+        );
+        log.push('\n');
+    }
+    let path = dir.join("log.jsonl");
+    std::fs::write(&path, &log).unwrap();
+    (path, log)
+}
+
+#[test]
+fn status_shows_numbered_history_without_credentials_or_log_changes() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let long_response = "x".repeat(150);
+    let (path, original) = seed_status_session(
+        temp.path(),
+        &[
+            ("First\n prompt", "First\tresponse"),
+            ("Second prompt", &long_response),
+        ],
+    );
+    // Repeated reads keep the same IDs and do not rewrite the legacy log.
+    for _ in 0..2 {
+        let output = lm(temp.path(), temp.path()).output().unwrap();
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!(
+                "Session: 00000000-0000-4000-8000-000000000001\nModel: not configured\nStarted: 2026-01-01T00:00:00Z\n\n1  First prompt\n   ↳ First response\n\n2  Second prompt\n   ↳ {}...\n",
+                "x".repeat(97)
+            )
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+}
+
+#[test]
+fn status_of_empty_session_shows_only_metadata() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let (path, original) = seed_status_session(temp.path(), &[]);
+    let output = lm(temp.path(), temp.path()).output().unwrap();
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "Session: 00000000-0000-4000-8000-000000000001\nModel: not configured\nStarted: 2026-01-01T00:00:00Z\n"
+    );
+    assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+}

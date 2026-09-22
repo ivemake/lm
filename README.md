@@ -104,6 +104,33 @@ lm -ro "Draft an implementation plan"
 lm
 ```
 
+Bare `lm` prints session metadata followed by a compact history of all completed
+turns, without contacting a provider:
+
+```text
+Session: <session UUID>
+Model: <configured model>
+Started: <timestamp>
+
+1  Draft a plan: implement XYZ
+   ↳ Plan: modify parser, dispatcher, tests...
+
+2  Implement the plan
+   ↳ Implemented parser support and...
+```
+
+Each number identifies a saved user/assistant pair, starting at 1 within each
+session. IDs follow the append-only log order, including for existing sessions;
+`--new` restarts numbering. Failed or interrupted invocations and `--btw` do not
+consume IDs. Tool calls and intermediate assistant messages are not separate
+turns in this display.
+
+Prompts and final responses are shown as local excerpts, not generated summaries.
+Whitespace is collapsed, terminal controls are sanitized, and each excerpt is
+limited to 100 display columns (including `...` when truncated). Empty text is
+shown as `(empty)`. Full text remains unchanged in the session log. Empty sessions
+show metadata only; normal prompt output is unchanged.
+
 `--btw` suppresses transcript persistence only. Its agent still has `write`, `edit`, and `bash`, so it can modify the working tree.
 
 `-L` / `--local-forward` publishes a guest TCP service on host loopback.
