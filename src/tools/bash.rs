@@ -113,7 +113,7 @@ mod tests {
     #[tokio::test]
     async fn background_descendants_cannot_bypass_timeout() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
-        let sandbox = SandboxTurn::for_test(temp.path());
+        let sandbox = SandboxTurn::for_test_with_allow_writes(temp.path(), true);
         let started = std::time::Instant::now();
         let output = run(
             &sandbox,
@@ -132,7 +132,7 @@ mod tests {
     #[tokio::test]
     async fn streams_output_before_the_command_finishes() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
-        let sandbox = SandboxTurn::for_test(temp.path());
+        let sandbox = SandboxTurn::for_test_with_allow_writes(temp.path(), true);
         let (progress, mut events) = tokio::sync::mpsc::unbounded_channel();
         let task = tokio::spawn(async move {
             run(
@@ -165,7 +165,7 @@ mod tests {
     #[tokio::test]
     async fn captures_status_and_both_streams() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
-        let sandbox = SandboxTurn::for_test(temp.path());
+        let sandbox = SandboxTurn::for_test_with_allow_writes(temp.path(), true);
         let output = run(
             &sandbox,
             BashArgs {

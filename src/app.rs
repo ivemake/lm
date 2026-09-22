@@ -28,13 +28,13 @@ pub async fn execute(
         if cli.new
             || cli.btw
             || cli.effort.is_some()
-            || cli.readonly
+            || cli.allow_writes
             || !cli.ports.is_empty()
             || !cli.remote_ports.is_empty()
             || cli.prompt.is_some()
         {
             return Err(Error::Message(
-                "--new, --btw, --effort, --readonly, -L, -R, and PROMPT cannot be used with a subcommand"
+                "--new, --btw, --effort, --write, -L, -R, and PROMPT cannot be used with a subcommand"
                     .into(),
             ));
         }
@@ -49,12 +49,12 @@ pub async fn execute(
             if cli.new
                 || cli.btw
                 || cli.effort.is_some()
-                || cli.readonly
+                || cli.allow_writes
                 || !cli.ports.is_empty()
                 || !cli.remote_ports.is_empty()
             {
                 return Err(Error::Message(
-                    "--new, --btw, --effort, --readonly, -L, and -R require a prompt".into(),
+                    "--new, --btw, --effort, --write, -L, and -R require a prompt".into(),
                 ));
             }
             status(context.as_ref(), paths, &cancellation).await
@@ -68,7 +68,7 @@ pub async fn execute(
                 new: cli.new,
                 btw: cli.btw,
                 effort: cli.effort,
-                readonly: cli.readonly,
+                allow_writes: cli.allow_writes,
                 ports: &cli.ports,
                 remote_ports: &cli.remote_ports,
                 progress: &progress,
@@ -228,7 +228,7 @@ struct PromptRequest<'a> {
     new: bool,
     btw: bool,
     effort: Option<ReasoningEffort>,
-    readonly: bool,
+    allow_writes: bool,
     ports: &'a [PortMapping],
     remote_ports: &'a [RemotePortMapping],
     progress: &'a UnboundedSender<ProgressEvent>,
@@ -244,7 +244,7 @@ async fn run_prompt(request: PromptRequest<'_>) -> Result<String> {
         new,
         btw,
         effort,
-        readonly,
+        allow_writes,
         ports,
         remote_ports,
         progress,
@@ -266,7 +266,7 @@ async fn run_prompt(request: PromptRequest<'_>) -> Result<String> {
         cwd,
         sandbox: &effective.sandbox,
         effort,
-        readonly,
+        allow_writes,
         ports,
         remote_ports,
         history: prepared.history,

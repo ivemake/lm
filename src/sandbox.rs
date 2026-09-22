@@ -45,7 +45,7 @@ struct Inner {
     active_exec: Mutex<Option<ExecControl>>,
     shutdown_lock: Mutex<()>,
     stopped: AtomicBool,
-    readonly: bool,
+    allow_writes: bool,
     forwards: Mutex<Option<crate::sandbox_forward::ReverseForwards>>,
 }
 
@@ -100,17 +100,17 @@ impl SandboxTurn {
         config: &EffectiveSandboxConfig,
         workspace_root: &Path,
         cwd: &Path,
-        readonly: bool,
+        allow_writes: bool,
         ports: &[PortMapping],
     ) -> Result<Self> {
-        Self::start_with_forwards(config, workspace_root, cwd, readonly, ports, &[]).await
+        Self::start_with_forwards(config, workspace_root, cwd, allow_writes, ports, &[]).await
     }
 
     pub async fn start_with_forwards(
         config: &EffectiveSandboxConfig,
         workspace_root: &Path,
         cwd: &Path,
-        readonly: bool,
+        allow_writes: bool,
         ports: &[PortMapping],
         remote_ports: &[RemotePortMapping],
     ) -> Result<Self> {
@@ -171,7 +171,11 @@ impl SandboxTurn {
                 let mount = mount
                     .bind(&workspace_root)
                     .stat_virtualization(microsandbox::sandbox::StatVirtualization::Off);
-                if readonly { mount.readonly() } else { mount }
+                if allow_writes {
+                    mount
+                } else {
+                    mount.readonly()
+                }
             })
             .ephemeral(true);
         if lm_dir.is_dir() {
@@ -235,19 +239,19 @@ impl SandboxTurn {
                 active_exec: Mutex::new(None),
                 shutdown_lock: Mutex::new(()),
                 stopped: AtomicBool::new(false),
-                readonly,
+                allow_writes,
             }),
         })
     }
 
     #[cfg(test)]
     pub(crate) fn for_test(cwd: &Path) -> Self {
-        Self::for_test_with_readonly(cwd, false)
+        Self::for_test_with_allow_writes(cwd, false)
     }
 
     /// Sets prompt metadata only; the host test runtime does not enforce mounts.
     #[cfg(test)]
-    pub(crate) fn for_test_with_readonly(cwd: &Path, readonly: bool) -> Self {
+    pub(crate) fn for_test_with_allow_writes(cwd: &Path, allow_writes: bool) -> Self {
         Self {
             inner: Arc::new(Inner {
                 runtime: Runtime::Host,
@@ -256,13 +260,13 @@ impl SandboxTurn {
                 active_exec: Mutex::new(None),
                 shutdown_lock: Mutex::new(()),
                 stopped: AtomicBool::new(false),
-                readonly,
+                allow_writes,
             }),
         }
     }
 
-    pub(crate) fn readonly(&self) -> bool {
-        self.inner.readonly
+    pub(crate) fn allow_writes(&self) -> bool {
+        self.inner.allow_writes
     }
 
     pub(crate) fn resolve(&self, raw: &str) -> std::result::Result<PathBuf, String> {
@@ -917,7 +921,7 @@ mod tests {
                 &config,
                 temp.path(),
                 temp.path(),
-                true,
+                false,
                 &ports,
                 &[remote],
             )
@@ -1000,7 +1004,9 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires the microsandbox runtime and hardware virtualization"]
-    async fn real_microvm_readonly_workspace_rejects_mutation() {
+    async fn real_microvm_default_workspace_rejects_mutation() {
+        use clap::Parser;
+
         use crate::tools::files::{self, EditArgs, ReadArgs, WriteArgs};
 
         // Exercise both context-style mounts and standalone invocation roots.
@@ -1024,7 +1030,8 @@ mod tests {
             } else {
                 temp.path().to_path_buf()
             };
-            let sandbox = SandboxTurn::start(&config, temp.path(), &cwd, true, &[])
+            let cli = crate::cli::Cli::try_parse_from(["lm", "Review the workspace"]).unwrap();
+            let sandbox = SandboxTurn::start(&config, temp.path(), &cwd, cli.allow_writes, &[])
                 .await
                 .unwrap();
             let expected_cwd = if context {
@@ -1151,6 +1158,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the microsandbox runtime and hardware virtualization"]
     async fn real_microvm_persists_workspace_and_hides_lm_state() {
+        use clap::Parser;
+
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         std::fs::create_dir(temp.path().join(".lm")).unwrap();
         std::fs::write(temp.path().join(".lm/secret"), "host state").unwrap();
@@ -1162,9 +1171,11 @@ mod tests {
         };
         let invocation_dir = temp.path().join("nested");
         std::fs::create_dir(&invocation_dir).unwrap();
-        let sandbox = SandboxTurn::start(&config, temp.path(), &invocation_dir, false, &[])
-            .await
-            .unwrap();
+        let cli = crate::cli::Cli::try_parse_from(["lm", "--write", "Edit the workspace"]).unwrap();
+        let sandbox =
+            SandboxTurn::start(&config, temp.path(), &invocation_dir, cli.allow_writes, &[])
+                .await
+                .unwrap();
         let output = sandbox
             .run_shell(
                 "test \"$(pwd)\" = /workspace/nested && test ! -e ../.lm/secret && printf isolated > ../result.txt",
@@ -1179,6 +1190,26 @@ mod tests {
         // File tools share the guest filesystem with the shell, including
         // symlinks from the workspace to ephemeral guest paths.
         use crate::tools::files::{self, EditArgs, ReadArgs, WriteArgs};
+        files::write(
+            &sandbox,
+            WriteArgs {
+                path: "tool-file.txt".into(),
+                content: "original".into(),
+            },
+        )
+        .await
+        .unwrap();
+        files::edit(
+            &sandbox,
+            EditArgs {
+                path: "tool-file.txt".into(),
+                old_text: "original".into(),
+                new_text: "edited".into(),
+            },
+        )
+        .await
+        .unwrap();
+
         let output = sandbox
             .run_shell(
                 "ln -s /tmp/lm-guest-file /workspace/guest-link",
@@ -1232,6 +1263,10 @@ mod tests {
             .unwrap();
         assert_eq!(output.code, 0);
         sandbox.shutdown().await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(invocation_dir.join("tool-file.txt")).unwrap(),
+            "edited"
+        );
         assert_eq!(
             std::fs::read_to_string(temp.path().join("result.txt")).unwrap(),
             "isolated"

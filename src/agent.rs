@@ -26,8 +26,8 @@ const PREAMBLE: &str = r#"You are a coding agent. Work autonomously until the us
 
 const READONLY_NOTICE: &str = "The workspace mounted at `/workspace` is read-only for this invocation. You may inspect it, but cannot create, modify, rename, or delete files on that mount. Do not attempt to bypass this restriction. Use writable locations such as `/tmp` for scratch files; those files disappear when the sandbox stops. If the task requires workspace changes, explain the limitation and provide a proposed patch or plan instead.";
 
-fn preamble(readonly: bool) -> String {
-    if readonly {
+fn preamble(allow_writes: bool) -> String {
+    if !allow_writes {
         format!("{PREAMBLE}\n\n{READONLY_NOTICE}")
     } else {
         PREAMBLE.to_owned()
@@ -41,7 +41,7 @@ pub struct AgentRequest<'a> {
     pub cwd: &'a Path,
     pub sandbox: &'a EffectiveSandboxConfig,
     pub effort: Option<ReasoningEffort>,
-    pub readonly: bool,
+    pub allow_writes: bool,
     pub ports: &'a [PortMapping],
     pub remote_ports: &'a [RemotePortMapping],
     pub history: StoredHistory,
@@ -61,7 +61,7 @@ pub struct AgentOutcome {
 pub async fn run(request: AgentRequest<'_>) -> Result<AgentOutcome> {
     let history = request.history.decode()?;
     let sandbox = tokio::select! {
-        result = SandboxTurn::start_with_forwards(request.sandbox, request.workspace_root, request.cwd, request.readonly, request.ports, request.remote_ports) => result?,
+        result = SandboxTurn::start_with_forwards(request.sandbox, request.workspace_root, request.cwd, request.allow_writes, request.ports, request.remote_ports) => result?,
         _ = request.cancellation.cancelled() => return Err(Error::Interrupted),
         signal = tokio::signal::ctrl_c() => return interrupt_result(signal),
     };
@@ -166,7 +166,7 @@ where
     let model = crate::retry::RetryingModel::new(model, progress.clone());
     let mut builder = AgentBuilder::new(model)
         .name("lm")
-        .preamble(&preamble(sandbox.readonly()))
+        .preamble(&preamble(sandbox.allow_writes()))
         .tools(tools::default_tools(sandbox.clone(), progress.clone()))
         .default_max_turns(MAX_TURNS)
         .add_hook(Progress::new(progress));
@@ -203,6 +203,12 @@ where
 mod tests {
     use super::*;
     use rig::test_utils::{MockCompletionModel, MockStreamEvent};
+
+    #[test]
+    fn workspace_notice_matches_write_permission() {
+        assert!(preamble(false).contains(READONLY_NOTICE));
+        assert_eq!(preamble(true), PREAMBLE);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn executes_a_tool_and_returns_new_history() {
@@ -244,7 +250,7 @@ mod tests {
         let (progress, mut events) = tokio::sync::mpsc::unbounded_channel();
         let outcome = run_with_model(
             model,
-            SandboxTurn::for_test_with_readonly(temp.path(), true),
+            SandboxTurn::for_test(temp.path()),
             Some(ReasoningEffort::High),
             Vec::new(),
             "Read the note",
@@ -270,7 +276,7 @@ mod tests {
         assert_eq!(serialized[1], serialized[2]);
         assert_eq!(serialized[3], serialized[4]);
         assert!(request_log.requests().iter().all(|request| {
-            request.chat_history.iter().next() == Some(&Message::system(preamble(true)))
+            request.chat_history.iter().next() == Some(&Message::system(preamble(false)))
         }));
         assert!(!outcome.messages.values().is_empty());
         let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
@@ -310,7 +316,7 @@ mod tests {
         let (progress, _events) = tokio::sync::mpsc::unbounded_channel();
         run_with_model(
             model,
-            SandboxTurn::for_test(temp.path()),
+            SandboxTurn::for_test_with_allow_writes(temp.path(), true),
             None,
             Vec::new(),
             "Do it",

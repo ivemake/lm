@@ -84,7 +84,7 @@ lm "What's the capital of France?"
 
 # Initialize a context, then create/resume its current session.
 lm init
-lm "Implement feature X"
+lm -w "Implement feature X"
 
 # Switch to a new session.
 lm --new "Draft an implementation plan"
@@ -94,11 +94,11 @@ lm --btw "What do you mean by that?"
 
 # Set reasoning effort for one invocation.
 lm --effort high "Solve this carefully"
-lm -e low "Make this small edit"
+lm --write -e low "Make this small edit"
 
 # Review or plan without allowing guest tools to modify the workspace.
-lm --readonly "Review this code without changing it"
-lm -ro "Draft an implementation plan"
+lm "Review this code without changing it"
+lm "Draft an implementation plan"
 
 # Print status; this never contacts a provider.
 lm
@@ -131,7 +131,7 @@ limited to 100 display columns (including `...` when truncated). Empty text is
 shown as `(empty)`. Full text remains unchanged in the session log. Empty sessions
 show metadata only; normal prompt output is unchanged.
 
-`--btw` suppresses transcript persistence only. Its agent still has `write`, `edit`, and `bash`, so it can modify the working tree.
+`--btw` suppresses transcript persistence only. Workspace access is read-only by default; combine it with `-w` / `--write` to allow working-tree changes without appending the turn.
 
 `-L` / `--local-forward` publishes a guest TCP service on host loopback.
 `-R` / `--remote-forward` exposes a host-loopback TCP service on guest loopback.
@@ -243,9 +243,9 @@ One Alpine microVM is created per prompt and shared by all tool calls in that pr
 - `edit`: atomically replace text that occurs exactly once (files up to 32 MiB). Symlinks are followed and preserved as with `write`.
 - `bash`: run Alpine `/bin/sh -lc` with bounded output and a timeout.
 
-Inside a context, its root is mounted read-write at `/workspace` in the guest, with the `.lm` control directory hidden behind an ephemeral mount. Outside a context, the invocation directory is mounted at `/workspace`. Relative paths and shell commands still run from the corresponding directory beneath `/workspace` where `lm` was invoked. Workspace changes persist on the host and are immediately visible across tools. All tools may access the guest filesystem, including through symlinks; isolation from unmounted host files is enforced by the sandbox. Absolute paths outside the mounted workspace refer to the guest filesystem, are isolated from the host, and disappear when the VM stops.
+Inside a context, its root is mounted read-only by default at `/workspace` in the guest, with the `.lm` control directory hidden behind an ephemeral mount. Outside a context, the invocation directory is mounted at `/workspace`. Relative paths and shell commands still run from the corresponding directory beneath `/workspace` where `lm` was invoked. With `-w` / `--write`, workspace changes persist on the host and are immediately visible across tools. All tools may access the guest filesystem, including through symlinks; isolation from unmounted host files is enforced by the sandbox. Absolute paths outside the mounted workspace refer to the guest filesystem, are isolated from the host, and disappear when the VM stops.
 
-Pass `--readonly` (alias `-ro`) with a prompt to mount `/workspace` read-only for that invocation. The mount enforces the restriction for both shell commands and file tools, and the system prompt tells the agent to inspect rather than modify workspace files. Without the flag, the workspace remains read-write. Writable guest paths such as `/tmp` remain available for ephemeral scratch files; the hidden `.lm` mount remains separate from host control state. This is not a read-only session or a network restriction: host-side session history still persists normally unless `--btw` is used, and network policy is unchanged. The flag can be combined with `--new`, `--btw`, and `--effort`, but not with subcommands or status-only invocations.
+Pass `-w` / `--write` with a prompt to allow writes to `/workspace` for that invocation only. Without write permission, the mount rejects mutations from both shell commands and file tools, and the system prompt tells the agent to inspect rather than modify workspace files. Writable guest paths such as `/tmp` remain available for ephemeral scratch files; the hidden `.lm` mount remains separate from host control state. Workspace permissions do not affect session persistence or networking: host-side session history still persists normally unless `--btw` is used, and network policy is unchanged. `--write` can be combined with `--new`, `--btw`, `--effort`, `-L`, and `-R`, but not with subcommands or status-only invocations. Administrative subcommands such as `init`, `config set`, and `auth login` manage host-side state independently of workspace permissions.
 
 Host environment variables, home directories, provider credentials, and global lm configuration are not forwarded or mounted. Provider API and OAuth traffic remains in the host process. Alpine uses BusyBox by default, so host-installed commands are not automatically available in `bash`. Custom images must provide `/bin/sh` and `sync`.
 

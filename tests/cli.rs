@@ -251,9 +251,9 @@ fn new_without_prompt_is_a_usage_error() {
 }
 
 #[test]
-fn readonly_flags_reach_prompt_execution() {
+fn write_flags_reach_prompt_execution() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
-    for flag in ["--readonly", "-ro"] {
+    for flag in ["--write", "-w"] {
         let output = lm(temp.path(), temp.path())
             .args([flag, "Review this code"])
             .output()
@@ -273,10 +273,10 @@ fn readonly_flags_reach_prompt_execution() {
 }
 
 #[test]
-fn readonly_alias_after_separator_is_a_prompt() {
+fn write_flag_after_separator_is_a_prompt() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let output = lm(temp.path(), temp.path())
-        .args(["--", "-ro"])
+        .args(["--", "-w"])
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));

@@ -1,5 +1,3 @@
-use std::ffi::OsString;
-
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 /// A TCP port published on host loopback for one invocation.
@@ -123,9 +121,9 @@ pub struct Cli {
     #[arg(short = 'e', long, value_enum, requires = "prompt")]
     pub effort: Option<ReasoningEffort>,
 
-    /// Mount the guest workspace read-only for this prompt (alias: -ro).
-    #[arg(long, requires = "prompt")]
-    pub readonly: bool,
+    /// Allow writes to the guest workspace for this prompt (read-only by default).
+    #[arg(short = 'w', long = "write", requires = "prompt")]
+    pub allow_writes: bool,
 
     /// Publish a TCP port on 127.0.0.1 for this invocation (repeatable).
     /// A single number uses the same host and guest port.
@@ -152,47 +150,6 @@ pub struct Cli {
     /// Prompt to send. Quote prompts containing spaces.
     #[arg(value_name = "PROMPT")]
     pub prompt: Option<String>,
-}
-
-/// Clap only supports single-character short flags. Normalize our exact `-ro`
-/// spelling without interpreting option values, subcommand arguments, or the
-/// literal prompt after `--`. Keep OS strings intact (including non-UTF-8 args).
-pub fn normalize_args(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
-    let mut args = args.into_iter();
-    let mut normalized = Vec::new();
-    if let Some(program) = args.next() {
-        normalized.push(program);
-    }
-    let mut literal = false;
-    let mut option_value = false;
-    let mut prompt_mode = false;
-    for arg in args {
-        if literal || option_value {
-            option_value = false;
-            normalized.push(arg);
-            continue;
-        }
-        if arg == "--" || (!prompt_mode && (arg == "init" || arg == "config" || arg == "auth")) {
-            literal = true;
-        } else if arg == "--effort"
-            || arg == "-e"
-            || arg == "-L"
-            || arg == "--local-forward"
-            || arg == "-R"
-            || arg == "--remote-forward"
-        {
-            option_value = true;
-        } else if arg == "-ro" {
-            prompt_mode = true;
-            normalized.push(OsString::from("--readonly"));
-            continue;
-        }
-        // args_conflicts_with_subcommands makes subsequent subcommand names
-        // ordinary prompt text once a top-level argument has been supplied.
-        prompt_mode = true;
-        normalized.push(arg);
-    }
-    normalized
 }
 
 #[derive(Debug, Subcommand)]
@@ -242,10 +199,10 @@ pub enum AuthOperation {
 mod tests {
     use clap::{Parser, error::ErrorKind};
 
-    use super::{Cli, ReasoningEffort, normalize_args};
+    use super::{Cli, ReasoningEffort};
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
-        Cli::try_parse_from(normalize_args(args.iter().map(std::ffi::OsString::from)))
+        Cli::try_parse_from(args)
     }
 
     #[test]
@@ -259,7 +216,7 @@ mod tests {
                     "8080:3000",
                     "-L",
                     "9000",
-                    "-ro",
+                    "-w",
                     "-e",
                     "high",
                     "prompt",
@@ -278,7 +235,7 @@ mod tests {
                         }
                     ]
                 );
-                assert!(cli.readonly);
+                assert!(cli.allow_writes);
             }
             assert!(parse(&["lm", flag, "3000"]).is_err());
             assert!(parse(&["lm", "init", flag, "3000"]).is_err());
@@ -298,7 +255,7 @@ mod tests {
                 flag,
                 "8080:5432",
                 "-R9000",
-                "-ro",
+                "-w",
                 "prompt",
             ])
             .unwrap();
@@ -317,7 +274,7 @@ mod tests {
             );
             super::validate_ports(&cli.ports).unwrap();
             super::validate_remote_ports(&cli.remote_ports).unwrap();
-            assert!(cli.readonly);
+            assert!(cli.allow_writes);
             assert!(parse(&["lm", flag, "1234"]).is_err());
             assert!(parse(&["lm", "init", flag, "1234"]).is_err());
             for value in [
@@ -337,8 +294,7 @@ mod tests {
         let cli = parse(&["lm", "-L1:2", "--local-forward=1:3", "prompt"]).unwrap();
         assert!(super::validate_ports(&cli.ports).is_err());
         assert!(parse(&["lm", "--", "-R"]).unwrap().remote_ports.is_empty());
-        // Values must not be rewritten as the -ro alias.
-        assert!(parse(&["lm", "-R", "-ro", "prompt"]).is_err());
+        assert!(parse(&["lm", "-R", "-w", "prompt"]).is_err());
     }
 
     #[test]
@@ -364,11 +320,7 @@ mod tests {
             );
         }
         for flag in ["-L", "--local-forward"] {
-            let args: Vec<_> = ["lm", flag, "-ro", "prompt"]
-                .into_iter()
-                .map(std::ffi::OsString::from)
-                .collect();
-            assert_eq!(normalize_args(args.clone()), args);
+            assert!(parse(&["lm", flag, "-w", "prompt"]).is_err());
         }
     }
 
@@ -388,17 +340,24 @@ mod tests {
     }
 
     #[test]
-    fn readonly_spellings_and_combinations() {
-        assert!(!parse(&["lm", "prompt"]).unwrap().readonly);
-        for flag in ["--readonly", "-ro"] {
-            assert!(parse(&["lm", flag, "prompt"]).unwrap().readonly);
-            assert!(parse(&["lm", "prompt", flag]).unwrap().readonly);
+    fn write_spellings_and_combinations() {
+        for args in [
+            vec!["lm", "prompt"],
+            vec!["lm", "--new", "prompt"],
+            vec!["lm", "--btw", "prompt"],
+            vec!["lm", "-e", "high", "-L3000", "-R5432", "prompt"],
+        ] {
+            assert!(!parse(&args).unwrap().allow_writes);
+        }
+        for flag in ["--write", "-w"] {
+            assert!(parse(&["lm", flag, "prompt"]).unwrap().allow_writes);
+            assert!(parse(&["lm", "prompt", flag]).unwrap().allow_writes);
             let cli = parse(&["lm", "--new", "init", flag]).unwrap();
-            assert!(cli.readonly);
+            assert!(cli.allow_writes);
             assert_eq!(cli.prompt.as_deref(), Some("init"));
             for mode in ["--new", "--btw"] {
                 let cli = parse(&["lm", mode, flag, "-e", "high", "prompt"]).unwrap();
-                assert!(cli.readonly);
+                assert!(cli.allow_writes);
                 assert_eq!(cli.effort, Some(ReasoningEffort::High));
             }
             assert_eq!(
@@ -411,31 +370,31 @@ mod tests {
     }
 
     #[test]
-    fn readonly_normalization_preserves_literals_and_values() {
-        let cli = parse(&["lm", "--", "-ro"]).unwrap();
-        assert!(!cli.readonly);
-        assert_eq!(cli.prompt.as_deref(), Some("-ro"));
-        for args in [
-            vec!["lm", "-e", "-ro", "prompt"],
-            vec!["lm", "--effort", "-ro", "prompt"],
-            vec!["lm", "--effort=-ro", "prompt"],
-            vec!["lm", "-e-ro", "prompt"],
-            vec!["lm", "config", "set", "model", "-ro"],
-            vec!["-ro", "--", "-ro"],
-        ] {
-            let original: Vec<std::ffi::OsString> =
-                args.iter().map(std::ffi::OsString::from).collect();
-            assert_eq!(normalize_args(original.clone()), original);
+    fn write_preserves_literals_and_rejects_invalid_values() {
+        for flag in ["-w", "--write"] {
+            let cli = parse(&["lm", "--", flag]).unwrap();
+            assert!(!cli.allow_writes);
+            assert_eq!(cli.prompt.as_deref(), Some(flag));
         }
-        assert!(parse(&["lm", "-readonly", "prompt"]).is_err());
+        for args in [
+            vec!["lm", "-e", "-w", "prompt"],
+            vec!["lm", "--effort", "-w", "prompt"],
+            vec!["lm", "--effort=-w", "prompt"],
+            vec!["lm", "-e-w", "prompt"],
+            vec!["lm", "config", "set", "model", "-w"],
+            vec!["lm", "--write=false", "prompt"],
+        ] {
+            assert!(parse(&args).is_err());
+        }
     }
 
     #[test]
-    fn readonly_help_mentions_both_spellings() {
+    fn write_help_mentions_both_spellings() {
         use clap::CommandFactory;
         let help = Cli::command().render_long_help().to_string();
-        assert!(help.contains("--readonly"));
-        assert!(help.contains("-ro"));
+        assert!(help.contains("--write"));
+        assert!(help.contains("read-only by default"));
+        assert!(help.contains("-w"));
     }
 
     #[test]

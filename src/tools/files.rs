@@ -296,7 +296,7 @@ mod tests {
     async fn edit_requires_one_match() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         std::fs::write(temp.path().join("file"), "one two one").unwrap();
-        let sandbox = SandboxTurn::for_test(temp.path());
+        let sandbox = SandboxTurn::for_test_with_allow_writes(temp.path(), true);
         let result = edit(
             &sandbox,
             EditArgs {
@@ -313,7 +313,7 @@ mod tests {
     async fn edit_returns_preview_from_the_mutated_source() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         std::fs::write(temp.path().join("file"), "before\nold\nafter\n").unwrap();
-        let sandbox = SandboxTurn::for_test(temp.path());
+        let sandbox = SandboxTurn::for_test_with_allow_writes(temp.path(), true);
         let (_, snapshot) = edit_with_snapshot(
             &sandbox,
             EditArgs {
@@ -338,7 +338,7 @@ mod tests {
     async fn oversized_line_is_bounded_without_false_continuation() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         std::fs::write(temp.path().join("file"), vec![b'x'; MAX_READ_BYTES * 2]).unwrap();
-        let sandbox = SandboxTurn::for_test(temp.path());
+        let sandbox = SandboxTurn::for_test_with_allow_writes(temp.path(), true);
         let result = read(
             &sandbox,
             ReadArgs {
@@ -358,7 +358,7 @@ mod tests {
     async fn read_supports_line_offsets() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         std::fs::write(temp.path().join("file"), "a\nb\nc\n").unwrap();
-        let sandbox = SandboxTurn::for_test(temp.path());
+        let sandbox = SandboxTurn::for_test_with_allow_writes(temp.path(), true);
         let result = read(
             &sandbox,
             ReadArgs {
@@ -384,7 +384,7 @@ mod tests {
         )
         .unwrap();
         std::os::unix::fs::symlink("target", temp.path().join("link")).unwrap();
-        let sandbox = SandboxTurn::for_test(temp.path());
+        let sandbox = SandboxTurn::for_test_with_allow_writes(temp.path(), true);
         write(
             &sandbox,
             WriteArgs {
@@ -420,7 +420,7 @@ mod tests {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         std::fs::write(temp.path().join("target"), "original").unwrap();
         std::os::unix::fs::symlink("target", temp.path().join("link")).unwrap();
-        let sandbox = SandboxTurn::for_test(temp.path());
+        let sandbox = SandboxTurn::for_test_with_allow_writes(temp.path(), true);
         edit(
             &sandbox,
             EditArgs {
@@ -451,7 +451,7 @@ mod tests {
         let target = outside.path().join("target");
         std::fs::write(&target, "outside").unwrap();
         std::os::unix::fs::symlink(&target, workspace.path().join("link")).unwrap();
-        let sandbox = SandboxTurn::for_test(workspace.path());
+        let sandbox = SandboxTurn::for_test_with_allow_writes(workspace.path(), true);
 
         write(
             &sandbox,
@@ -504,7 +504,7 @@ mod tests {
         std::os::unix::fs::symlink("data", temp.path().join("linked-dir")).unwrap();
         std::os::unix::fs::symlink("linked-dir/file", temp.path().join("first")).unwrap();
         std::os::unix::fs::symlink("first", temp.path().join("second")).unwrap();
-        let sandbox = SandboxTurn::for_test(temp.path());
+        let sandbox = SandboxTurn::for_test_with_allow_writes(temp.path(), true);
 
         write(
             &sandbox,
@@ -533,7 +533,7 @@ mod tests {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         std::fs::create_dir(temp.path().join("data")).unwrap();
         std::os::unix::fs::symlink("data/new", temp.path().join("link")).unwrap();
-        let sandbox = SandboxTurn::for_test(temp.path());
+        let sandbox = SandboxTurn::for_test_with_allow_writes(temp.path(), true);
 
         write(
             &sandbox,
@@ -564,7 +564,7 @@ mod tests {
         std::fs::create_dir(&nested).unwrap();
         std::fs::write(temp.path().join("target"), "old").unwrap();
         std::os::unix::fs::symlink("../target", nested.join("link")).unwrap();
-        let sandbox = SandboxTurn::for_test(&nested);
+        let sandbox = SandboxTurn::for_test_with_allow_writes(&nested, true);
 
         write(
             &sandbox,
@@ -587,7 +587,7 @@ mod tests {
         let workspace = tempfile::tempdir_in("/tmp").unwrap();
         let outside = tempfile::tempdir_in("/tmp").unwrap();
         let destination = outside.path().join("direct");
-        let sandbox = SandboxTurn::for_test(workspace.path());
+        let sandbox = SandboxTurn::for_test_with_allow_writes(workspace.path(), true);
 
         write(
             &sandbox,
@@ -616,7 +616,7 @@ mod tests {
         let outside_name = outside.path().file_name().unwrap().to_string_lossy();
         let target_through_link = format!("link/../../{outside_name}/target");
         let missing_through_link = format!("link/../../{outside_name}/missing");
-        let sandbox = SandboxTurn::for_test(workspace.path());
+        let sandbox = SandboxTurn::for_test_with_allow_writes(workspace.path(), true);
 
         write(
             &sandbox,
@@ -661,7 +661,7 @@ mod tests {
         let workspace = tempfile::tempdir_in("/tmp").unwrap();
         std::fs::create_dir(workspace.path().join("data")).unwrap();
         std::os::unix::fs::symlink("data", workspace.path().join("link")).unwrap();
-        let sandbox = SandboxTurn::for_test(workspace.path());
+        let sandbox = SandboxTurn::for_test_with_allow_writes(workspace.path(), true);
 
         write(
             &sandbox,
@@ -685,7 +685,7 @@ mod tests {
         let workspace = tempfile::tempdir_in("/tmp").unwrap();
         let outside = tempfile::tempdir_in("/tmp").unwrap();
         std::os::unix::fs::symlink(outside.path(), workspace.path().join("linked-dir")).unwrap();
-        let sandbox = SandboxTurn::for_test(workspace.path());
+        let sandbox = SandboxTurn::for_test_with_allow_writes(workspace.path(), true);
 
         write(
             &sandbox,
