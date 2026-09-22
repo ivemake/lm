@@ -4,6 +4,7 @@ use std::{
 };
 
 use crossterm::{
+    cursor::{Hide, Show},
     queue,
     style::{Attribute, Color, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor},
 };
@@ -74,6 +75,20 @@ pub struct Ui<O: Write, E: Write> {
     active_bash: Option<ActiveBash>,
     pending_bash_report: Option<BashReport>,
     finished: bool,
+    redraw_active: bool,
+    cursor_restore_pending: bool,
+}
+
+/// Restores visibility on early returns and panic unwinding as well as success.
+struct Redraw<'a, O: Write, E: Write> {
+    ui: &'a mut Ui<O, E>,
+}
+
+impl<O: Write, E: Write> Drop for Redraw<'_, O, E> {
+    fn drop(&mut self) {
+        self.ui.redraw_active = false;
+        let _ = self.ui.restore_cursor();
+    }
 }
 
 impl<O: Write, E: Write> Ui<O, E> {
@@ -95,7 +110,33 @@ impl<O: Write, E: Write> Ui<O, E> {
             active_bash: None,
             pending_bash_report: None,
             finished: false,
+            redraw_active: false,
+            cursor_restore_pending: false,
         }
+    }
+
+    /// Only the outermost redraw controls visibility. Keep restoration pending
+    /// until both Show and its flush succeed, so finish/Drop can retry failures.
+    fn redraw(&mut self, draw: impl FnOnce(&mut Self) -> io::Result<()>) -> io::Result<()> {
+        if !self.stderr_is_tty || self.redraw_active {
+            return draw(self);
+        }
+        self.redraw_active = true;
+        self.cursor_restore_pending = true;
+        let guard = Redraw { ui: self };
+        let result = queue!(guard.ui.stderr, Hide).and_then(|()| draw(guard.ui));
+        let restored = guard.ui.restore_cursor();
+        // Prefer the drawing error, but report restoration failures on success.
+        result.and(restored)
+    }
+
+    fn restore_cursor(&mut self) -> io::Result<()> {
+        if self.cursor_restore_pending {
+            queue!(self.stderr, Show)?;
+            self.stderr.flush()?;
+            self.cursor_restore_pending = false;
+        }
+        Ok(())
     }
 
     pub fn handle(&mut self, event: UiEvent) -> io::Result<()> {
@@ -253,6 +294,7 @@ impl<O: Write, E: Write> Ui<O, E> {
     /// text that was already streamed. The returned output is a fallback for
     /// providers that emitted no text deltas for the final turn.
     pub fn finish(&mut self, output: Option<&str>) -> io::Result<()> {
+        self.restore_cursor()?;
         self.abandon_active_bash()?;
         self.stop_spinner()?;
         self.finish_streamed_turn()?;
@@ -283,30 +325,31 @@ impl<O: Write, E: Write> Ui<O, E> {
             return Ok(());
         }
 
-        // Keep the cursor immediately below the notice, with no separate spinner
-        // row. Explicit wrapping leaves a spare column to avoid terminal autowrap.
-        let lines = wrap_line(line(message), self.width.saturating_sub(1).max(1));
-        let old_rows = self.retry_rows.unwrap_or(0);
-        if old_rows > 0 {
-            write!(self.stderr, "\x1b[{old_rows}A")?;
-        } else {
-            self.begin_visible_event()?;
-        }
-        for index in 0..old_rows.max(lines.len()) {
-            self.stderr.write_all(b"\r\x1b[2K")?;
-            if let Some(line) = lines.get(index) {
-                for span in line {
-                    self.stderr.write_all(span.text.as_bytes())?;
-                }
+        self.redraw(|ui| {
+            // Keep the cursor immediately below the notice, with no separate spinner
+            // row. Explicit wrapping leaves a spare column to avoid terminal autowrap.
+            let lines = wrap_line(line(message), ui.width.saturating_sub(1).max(1));
+            let old_rows = ui.retry_rows.unwrap_or(0);
+            if old_rows > 0 {
+                write!(ui.stderr, "\x1b[{old_rows}A")?;
+            } else {
+                ui.begin_visible_event()?;
             }
-            self.stderr.write_all(b"\r\n")?;
-        }
-        if old_rows > lines.len() {
-            write!(self.stderr, "\x1b[{}A", old_rows - lines.len())?;
-        }
-        self.stderr.flush()?;
-        self.retry_rows = Some(lines.len());
-        Ok(())
+            for index in 0..old_rows.max(lines.len()) {
+                ui.stderr.write_all(b"\r\x1b[2K")?;
+                if let Some(line) = lines.get(index) {
+                    for span in line {
+                        ui.stderr.write_all(span.text.as_bytes())?;
+                    }
+                }
+                ui.stderr.write_all(b"\r\n")?;
+            }
+            if old_rows > lines.len() {
+                write!(ui.stderr, "\x1b[{}A", old_rows - lines.len())?;
+            }
+            ui.retry_rows = Some(lines.len());
+            Ok(())
+        })
     }
 
     fn finish_streamed_turn(&mut self) -> io::Result<()> {
@@ -344,18 +387,19 @@ impl<O: Write, E: Write> Ui<O, E> {
     }
 
     fn draw_spinner(&mut self) -> io::Result<()> {
-        write!(
-            self.stderr,
-            "\r\x1b[2K{} Working...",
-            BRAILLE[self.spinner_frame]
-        )?;
-        self.stderr.flush()
+        self.redraw(|ui| {
+            write!(
+                ui.stderr,
+                "\r\x1b[2K{} Working...",
+                BRAILLE[ui.spinner_frame]
+            )?;
+            Ok(())
+        })
     }
 
     fn stop_spinner(&mut self) -> io::Result<()> {
         if self.spinner_visible && self.stderr_is_tty {
-            self.stderr.write_all(b"\r\x1b[2K")?;
-            self.stderr.flush()?;
+            self.redraw(|ui| ui.stderr.write_all(b"\r\x1b[2K"))?;
             self.reuse_cleared_spinner_line = true;
         }
         self.spinner_visible = false;
@@ -465,21 +509,23 @@ impl<O: Write, E: Write> Ui<O, E> {
         background: Color,
         foreground: Color,
     ) -> io::Result<()> {
-        if old_rows > 0 {
-            write!(self.stderr, "\x1b[{old_rows}A")?;
-        }
-        let rows = old_rows.max(card.len());
-        for index in 0..rows {
-            self.stderr.write_all(b"\r\x1b[2K")?;
-            if let Some(line) = card.get(index) {
-                self.write_card_line(line, background, foreground)?;
+        self.redraw(|ui| {
+            if old_rows > 0 {
+                write!(ui.stderr, "\x1b[{old_rows}A")?;
             }
-            self.stderr.write_all(b"\n")?;
-        }
-        if old_rows > card.len() {
-            write!(self.stderr, "\x1b[{}A", old_rows - card.len())?;
-        }
-        self.stderr.flush()
+            let rows = old_rows.max(card.len());
+            for index in 0..rows {
+                ui.stderr.write_all(b"\r\x1b[2K")?;
+                if let Some(line) = card.get(index) {
+                    ui.write_card_line(line, background, foreground)?;
+                }
+                ui.stderr.write_all(b"\n")?;
+            }
+            if old_rows > card.len() {
+                write!(ui.stderr, "\x1b[{}A", old_rows - card.len())?;
+            }
+            Ok(())
+        })
     }
 
     fn write_card(
@@ -488,11 +534,13 @@ impl<O: Write, E: Write> Ui<O, E> {
         background: Color,
         foreground: Color,
     ) -> io::Result<()> {
-        for line in card {
-            self.write_card_line(line, background, foreground)?;
-            self.stderr.write_all(b"\n")?;
-        }
-        self.stderr.flush()
+        self.redraw(|ui| {
+            for line in card {
+                ui.write_card_line(line, background, foreground)?;
+                ui.stderr.write_all(b"\n")?;
+            }
+            Ok(())
+        })
     }
 
     fn write_card_line(
@@ -561,6 +609,7 @@ impl<O: Write, E: Write> Drop for Ui<O, E> {
         if !self.finished {
             let _ = self.stop_spinner();
         }
+        let _ = self.restore_cursor();
     }
 }
 
@@ -571,6 +620,164 @@ mod tests {
 
     fn strip_ansi(value: &[u8]) -> String {
         sanitize(&String::from_utf8_lossy(value))
+    }
+
+    #[derive(Default)]
+    struct FaultWriter {
+        bytes: Vec<u8>,
+        fail_at: Option<usize>,
+        flush_failures: usize,
+        flushes: usize,
+    }
+
+    impl Write for FaultWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.fail_at.is_some_and(|at| self.bytes.len() >= at) {
+                self.fail_at = None;
+                return Err(io::Error::other("draw failed"));
+            }
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushes += 1;
+            if self.flush_failures > 0 {
+                self.flush_failures -= 1;
+                return Err(io::Error::other("flush failed"));
+            }
+            Ok(())
+        }
+    }
+
+    fn assert_cursor_frame(bytes: &[u8]) {
+        let output = String::from_utf8_lossy(bytes);
+        assert!(output.starts_with("\x1b[?25l"), "{output:?}");
+        assert!(output.ends_with("\x1b[?25h"), "{output:?}");
+        assert_eq!(output.matches("\x1b[?25l").count(), 1);
+        assert_eq!(output.matches("\x1b[?25h").count(), 1);
+    }
+
+    #[test]
+    fn cursor_frames_initial_cards_and_growing_and_shrinking_replacements() {
+        let mut ui = Ui::new(Vec::new(), Vec::new(), true, 20);
+        let card = vec![line("one"), line("two")];
+        ui.write_card(&card, RUNNING_BACKGROUND, RUNNING_FOREGROUND)
+            .unwrap();
+        assert_cursor_frame(&ui.stderr);
+        for (old_rows, new_rows) in [(2, 1), (1, 2)] {
+            ui.stderr.clear();
+            ui.replace_card(
+                old_rows,
+                &card[..new_rows],
+                SUCCESS_BACKGROUND,
+                CARD_FOREGROUND,
+            )
+            .unwrap();
+            assert_cursor_frame(&ui.stderr);
+            let output = String::from_utf8_lossy(&ui.stderr);
+            assert!(output.starts_with(&format!("\x1b[?25l\x1b[{old_rows}A")));
+            assert_eq!(output.matches("\r\x1b[2K").count(), 2);
+            if new_rows < old_rows {
+                assert!(output.ends_with("\x1b[1A\x1b[?25h"));
+            }
+        }
+        assert!(ui.stdout.is_empty());
+    }
+
+    #[test]
+    fn cursor_frames_spinner_start_tick_and_clear() {
+        let mut ui = Ui::new(Vec::new(), Vec::new(), true, 80);
+        ui.start_spinner().unwrap();
+        assert_cursor_frame(&ui.stderr);
+        ui.stderr.clear();
+        ui.tick().unwrap();
+        assert_cursor_frame(&ui.stderr);
+        ui.stderr.clear();
+        ui.stop_spinner().unwrap();
+        assert_eq!(ui.stderr, b"\x1b[?25l\r\x1b[2K\x1b[?25h");
+    }
+
+    #[test]
+    fn nested_redraw_restores_only_after_outer_drawing_and_flushes_once() {
+        let mut ui = Ui::new(Vec::new(), FaultWriter::default(), true, 80);
+        ui.redraw(|ui| {
+            ui.redraw(|ui| ui.stderr.write_all(b"inner"))?;
+            ui.stderr.write_all(b"outer")
+        })
+        .unwrap();
+        assert_eq!(ui.stderr.bytes, b"\x1b[?25linnerouter\x1b[?25h");
+        assert_eq!(ui.stderr.flushes, 1);
+    }
+
+    #[test]
+    fn redirected_redraw_does_not_control_cursor() {
+        let mut ui = Ui::new(Vec::new(), Vec::new(), false, 80);
+        ui.redraw(|ui| ui.stderr.write_all(b"plain")).unwrap();
+        ui.finish(None).unwrap();
+        assert_eq!(ui.stderr, b"plain");
+    }
+
+    #[test]
+    fn write_errors_restore_cursor_before_returning_and_preserve_original_error() {
+        // Fail either while hiding or at the first draw write. Also fail the
+        // first restoration flush to check that the draw error takes priority.
+        for fail_at in [0, b"\x1b[?25l".len()] {
+            let writer = FaultWriter {
+                fail_at: Some(fail_at),
+                flush_failures: 1,
+                ..Default::default()
+            };
+            let mut ui = Ui::new(Vec::new(), writer, true, 80);
+            let error = ui.draw_spinner().unwrap_err();
+            assert_eq!(error.to_string(), "draw failed");
+            assert!(ui.stderr.bytes.ends_with(b"\x1b[?25h"));
+            assert!(!ui.cursor_restore_pending);
+            assert!(!ui.redraw_active);
+            assert_eq!(ui.stderr.flushes, 2);
+        }
+    }
+
+    #[test]
+    fn finish_and_drop_retry_failed_cursor_restoration() {
+        for finish in [false, true] {
+            let mut writer = FaultWriter {
+                // Explicit restoration and the redraw guard both fail; the
+                // next attempt by finish or Ui::drop must succeed.
+                flush_failures: 2,
+                ..Default::default()
+            };
+            {
+                let mut ui = Ui::new(Vec::new(), &mut writer, true, 80);
+                let error = ui.draw_spinner().unwrap_err();
+                assert_eq!(error.to_string(), "flush failed");
+                assert!(ui.cursor_restore_pending);
+                if finish {
+                    ui.finish(None).unwrap();
+                    assert!(!ui.cursor_restore_pending);
+                }
+            }
+            assert_eq!(writer.flushes, 3);
+            assert!(writer.bytes.ends_with(b"\x1b[?25h"));
+        }
+    }
+
+    #[test]
+    fn panic_unwinding_restores_cursor_and_allows_subsequent_redraws() {
+        let mut ui = Ui::new(Vec::new(), Vec::new(), true, 80);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = ui.redraw(|ui| {
+                ui.stderr.write_all(b"partial")?;
+                panic!("draw panicked");
+            });
+        }));
+        assert!(result.is_err());
+        assert_eq!(ui.stderr, b"\x1b[?25lpartial\x1b[?25h");
+        assert!(!ui.cursor_restore_pending);
+        assert!(!ui.redraw_active);
+        ui.stderr.clear();
+        ui.draw_spinner().unwrap();
+        assert_cursor_frame(&ui.stderr);
     }
 
     #[test]
@@ -693,7 +900,7 @@ mod tests {
         let rendered = String::from_utf8(stderr).unwrap();
         assert_eq!(rendered.matches("Working...").count(), 2);
         assert!(!rendered.contains("prose"));
-        assert!(rendered.ends_with("\r\x1b[2K"));
+        assert!(rendered.ends_with("\r\x1b[2K\x1b[?25h"));
     }
 
     #[test]
@@ -860,7 +1067,7 @@ mod tests {
         assert!(rendered.contains("hello"));
         assert!(rendered.contains("\x1b[3A"));
         assert!(rendered.contains("\x1b[48;2;40;50;40m"));
-        assert!(!rendered.contains("Working...") || rendered.ends_with("\r\x1b[2K"));
+        assert!(!rendered.contains("Working...") || rendered.ends_with("\r\x1b[2K\x1b[?25h"));
     }
 
     #[test]
@@ -940,7 +1147,7 @@ mod tests {
             assert!(!ui.spinner_visible);
             let update = String::from_utf8_lossy(&ui.stderr[start..]);
             if attempt > 1 {
-                assert!(update.starts_with("\x1b[1A\r\x1b[2K"));
+                assert!(update.starts_with("\x1b[?25l\x1b[1A\r\x1b[2K"));
             }
             assert!(update.contains(&format!("retry #{attempt}")));
             assert_eq!(update.matches("\r\n").count(), 1);
@@ -962,14 +1169,14 @@ mod tests {
         assert_eq!(ui.retry_rows, Some(1));
         assert_eq!(
             &ui.stderr[start..],
-            b"\x1b[3A\r\x1b[2Kshort\r\n\r\x1b[2K\r\n\r\x1b[2K\r\n\x1b[2A"
+            b"\x1b[?25l\x1b[3A\r\x1b[2Kshort\r\n\r\x1b[2K\r\n\r\x1b[2K\r\n\x1b[2A\x1b[?25h"
         );
         let start = ui.stderr.len();
         ui.render_retry("123456789012345").unwrap();
         assert_eq!(ui.retry_rows, Some(2));
         assert_eq!(
             &ui.stderr[start..],
-            b"\x1b[1A\r\x1b[2K12345678901\r\n\r\x1b[2K2345\r\n"
+            b"\x1b[?25l\x1b[1A\r\x1b[2K12345678901\r\n\r\x1b[2K2345\r\n\x1b[?25h"
         );
     }
 
