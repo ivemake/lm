@@ -57,7 +57,7 @@ pub async fn execute(
                     "--new, --btw, --effort, --write, -L, and -R require a prompt".into(),
                 ));
             }
-            status(context.as_ref(), paths, &cancellation).await
+            status(context.as_ref(), paths, &cancellation, false).await
         }
         Some(prompt) => {
             run_prompt(PromptRequest {
@@ -93,6 +93,10 @@ async fn execute_command(
                 "initialized a context in {}/\n",
                 initialized.lm_dir.display()
             ))
+        }
+        Command::History { full } => {
+            let context = context::discover(cwd)?;
+            status(context.as_ref(), paths, cancellation, full).await
         }
         Command::Config(args) => {
             let context = if args.global {
@@ -133,6 +137,7 @@ async fn status(
     context: Option<&Context>,
     paths: &ConfigPaths,
     cancellation: &Cancellation,
+    full: bool,
 ) -> Result<String> {
     let effective = config::effective(paths, context)?;
     let model = effective
@@ -152,7 +157,11 @@ async fn status(
                 );
                 if !log.turns.is_empty() {
                     output.push('\n');
-                    output.push_str(&format_session_history(&log.turns));
+                    output.push_str(&if full {
+                        format_full_session_history(&log.turns)
+                    } else {
+                        format_session_history(&log.turns)
+                    });
                 }
                 Ok(output)
             }
@@ -179,6 +188,31 @@ fn format_session_history(turns: &[Turn]) -> String {
         ));
     }
     output
+}
+
+fn format_full_session_history(turns: &[Turn]) -> String {
+    let mut output = String::new();
+    for (index, turn) in turns.iter().enumerate() {
+        if index > 0 {
+            output.push('\n');
+        }
+        let id = (index + 1).to_string();
+        // Provider messages include tools and intermediate prose. Only the
+        // saved prompt and final response belong in the displayed transcript.
+        output.push_str(&format!("{id}  User:\n"));
+        append_full_history_body(&mut output, &turn.prompt);
+        output.push_str(&format!("\n{}Assistant:\n", " ".repeat(id.len() + 2)));
+        append_full_history_body(&mut output, &turn.response);
+    }
+    output
+}
+
+fn append_full_history_body(output: &mut String, value: &str) {
+    let clean = crate::ui_layout::sanitize(value);
+    output.push_str(if clean.is_empty() { "(empty)" } else { &clean });
+    if !clean.ends_with('\n') {
+        output.push('\n');
+    }
 }
 
 fn history_excerpt(value: &str) -> String {
@@ -391,6 +425,36 @@ mod tests {
             format_session_history(&turns)
                 .ends_with("9  hello\n   ↳ world\n\n10  hello\n    ↳ world\n")
         );
+    }
+
+    #[test]
+    fn full_history_preserves_multiline_bodies_and_long_unicode_text() {
+        let prompt = format!(
+            "  Review:\n\n```rust\n    {}\n```\n\n",
+            "界e\u{301}".repeat(150)
+        );
+        let response = format!("\n  Answer  \n{}", "z".repeat(200));
+        assert_eq!(
+            format_full_session_history(&[turn(&prompt, &response)]),
+            format!("1  User:\n{prompt}\n   Assistant:\n{response}\n")
+        );
+    }
+
+    #[test]
+    fn full_history_handles_empty_bodies_controls_and_multi_digit_ids() {
+        assert_eq!(format_full_session_history(&[]), "");
+        assert_eq!(
+            format_full_session_history(&[turn("", "\x1b[31mred\x1b[0m\x07\r\n\ttext")]),
+            "1  User:\n(empty)\n\n   Assistant:\nred\n    text\n"
+        );
+        assert_eq!(
+            format_full_session_history(&[turn(" \n", "\x00")]),
+            "1  User:\n \n\n   Assistant:\n(empty)\n"
+        );
+        let turns = vec![turn("hello", "world"); 10];
+        assert!(format_full_session_history(&turns).ends_with(
+            "9  User:\nhello\n\n   Assistant:\nworld\n\n10  User:\nhello\n\n    Assistant:\nworld\n"
+        ));
     }
 
     #[test]

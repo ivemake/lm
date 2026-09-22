@@ -100,12 +100,17 @@ lm --write -e low "Make this small edit"
 lm "Review this code without changing it"
 lm "Draft an implementation plan"
 
-# Print status; this never contacts a provider.
+# Print status and compact history; neither command contacts a provider.
 lm
+lm history
+
+# Print complete saved user prompts and final assistant responses.
+lm history -f
+lm history --full
 ```
 
-Bare `lm` prints session metadata followed by a compact history of all completed
-turns, without contacting a provider:
+Bare `lm` and `lm history` print identical session metadata followed by a compact
+history of all completed turns, without contacting a provider:
 
 ```text
 Session: <session UUID>
@@ -130,6 +135,34 @@ Whitespace is collapsed, terminal controls are sanitized, and each excerpt is
 limited to 100 display columns (including `...` when truncated). Empty text is
 shown as `(empty)`. Full text remains unchanged in the session log. Empty sessions
 show metadata only; normal prompt output is unchanged.
+
+`lm history -f` (or `--full`) retains the same metadata and turn IDs but displays
+complete message bodies under `User:` and `Assistant:` headings:
+
+```text
+1  User:
+Review this function.
+Focus on error handling.
+
+   Assistant:
+The function has two issues:
+
+1. ...
+2. ...
+```
+
+Full mode does not truncate or collapse whitespace: line breaks, blank lines,
+indentation, and Markdown are retained. Terminal controls are still sanitized,
+tabs expand to four spaces, and carriage returns normalize to newlines; this is
+readable text, not a byte-for-byte export. Empty bodies are shown as `(empty)`.
+Both modes show only saved user prompts and final assistant responses, never tool
+calls, tool results, or intermediate assistant prose. They read the current
+session in the nearest context, not every saved session, and do not change the
+log or current-session pointer. No context or no current session produces the
+same metadata-only output as bare `lm`.
+
+The `-f` / `--full` option belongs only to `history`. To send the single-word
+prompt `history` instead of invoking the command, use `lm -- history`.
 
 `--btw` suppresses transcript persistence only. Workspace access is read-only by default; combine it with `-w` / `--write` to allow working-tree changes without appending the turn.
 

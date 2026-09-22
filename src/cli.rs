@@ -156,6 +156,12 @@ pub struct Cli {
 pub enum Command {
     /// Initialize an lm context in the current directory.
     Init,
+    /// Print the current session metadata and saved chat history.
+    History {
+        /// Show complete user prompts and final assistant responses without truncation.
+        #[arg(short, long)]
+        full: bool,
+    },
     /// Read or update configuration.
     Config(ConfigArgs),
     /// Manage provider authentication.
@@ -203,6 +209,38 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
         Cli::try_parse_from(args)
+    }
+
+    #[test]
+    fn history_command_and_full_flags() {
+        for (args, expected) in [
+            (vec!["lm", "history"], false),
+            (vec!["lm", "history", "-f"], true),
+            (vec!["lm", "history", "--full"], true),
+        ] {
+            assert!(matches!(
+                parse(&args).unwrap().command,
+                Some(super::Command::History { full }) if full == expected
+            ));
+        }
+        for args in [
+            vec!["lm", "-f"],
+            vec!["lm", "--full", "prompt"],
+            vec!["lm", "init", "--full"],
+            vec!["lm", "history", "prompt"],
+            vec!["lm", "history", "--new"],
+            vec!["lm", "history", "--btw"],
+            vec!["lm", "history", "-w"],
+            vec!["lm", "history", "-e", "high"],
+            vec!["lm", "history", "-L", "8080"],
+            vec!["lm", "history", "-R", "8080"],
+            vec!["lm", "--new", "prompt", "history"],
+        ] {
+            assert!(parse(&args).is_err(), "{args:?}");
+        }
+        let cli = parse(&["lm", "--", "history"]).unwrap();
+        assert_eq!(cli.prompt.as_deref(), Some("history"));
+        assert!(cli.command.is_none());
     }
 
     #[test]

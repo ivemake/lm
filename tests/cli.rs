@@ -409,3 +409,121 @@ fn status_of_empty_session_shows_only_metadata() {
     );
     assert_eq!(std::fs::read_to_string(path).unwrap(), original);
 }
+
+#[test]
+fn history_matches_status_from_context_subdirectory() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let nested = temp.path().join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let (path, original) = seed_status_session(
+        temp.path(),
+        &[
+            ("First\n prompt", "First\tresponse"),
+            ("Second", &"x".repeat(150)),
+        ],
+    );
+    let current = temp.path().join(".lm/current");
+    let target = std::fs::read_link(&current).unwrap();
+    let status = lm(&nested, temp.path()).output().unwrap();
+    assert!(status.status.success());
+    for _ in 0..2 {
+        let output = lm(&nested, temp.path()).arg("history").output().unwrap();
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        assert_eq!(output.stdout, status.stdout);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(std::fs::read_link(&current).unwrap(), target);
+    }
+}
+
+#[test]
+fn full_history_prints_only_complete_user_and_final_assistant_messages() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let prompt = format!("Review:\n\n```rust\n    {}\n```", "界".repeat(150));
+    let response = format!("Final answer:\n\n  {}", "z".repeat(200));
+    let (path, log) = seed_status_session(temp.path(), &[(&prompt, &response), ("", "")]);
+    // Keep provider history in the fixture to catch accidental raw-history rendering.
+    let messages = serde_json::json!([
+        {"role": "assistant", "content": [
+            {"type": "text", "text": "INTERMEDIATE_PROSE"},
+            {"type": "tool_call", "id": "call-1", "function": {
+                "name": "bash", "arguments": {"command": "TOOL_CALL_COMMAND"}
+            }}
+        ]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "id": "call-1", "content": [
+                {"type": "text", "text": "TOOL_RESULT_TEXT"}
+            ]}
+        ]}
+    ]);
+    let original = log.replace("\"messages\":[]", &format!("\"messages\":{messages}"));
+    assert_ne!(original, log);
+    std::fs::write(&path, &original).unwrap();
+    let current = temp.path().join(".lm/current");
+    let target = std::fs::read_link(&current).unwrap();
+    let expected = format!(
+        "Session: 00000000-0000-4000-8000-000000000001\nModel: not configured\nStarted: 2026-01-01T00:00:00Z\n\n1  User:\n{prompt}\n\n   Assistant:\n{response}\n\n2  User:\n(empty)\n\n   Assistant:\n(empty)\n"
+    );
+    for flag in ["-f", "--full"] {
+        let output = lm(temp.path(), temp.path())
+            .args(["history", flag])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(std::fs::read_link(&current).unwrap(), target);
+    }
+    let compact = lm(temp.path(), temp.path())
+        .arg("history")
+        .output()
+        .unwrap();
+    assert!(compact.status.success());
+    let compact = String::from_utf8(compact.stdout).unwrap();
+    assert!(compact.contains("..."));
+    for hidden in [
+        "INTERMEDIATE_PROSE",
+        "TOOL_CALL_COMMAND",
+        "TOOL_RESULT_TEXT",
+    ] {
+        assert!(!compact.contains(hidden));
+    }
+}
+
+#[test]
+fn history_handles_absent_and_empty_sessions_like_status() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    // No context, initialized context without a session, and an empty session.
+    for state in 0..3 {
+        let stored = match state {
+            1 => {
+                let output = lm(temp.path(), temp.path()).arg("init").output().unwrap();
+                assert!(output.status.success());
+                None
+            }
+            2 => Some(seed_status_session(temp.path(), &[])),
+            _ => None,
+        };
+        let status = lm(temp.path(), temp.path()).output().unwrap();
+        assert!(status.status.success());
+        for args in [
+            vec!["history"],
+            vec!["history", "-f"],
+            vec!["history", "--full"],
+        ] {
+            let output = lm(temp.path(), temp.path()).args(args).output().unwrap();
+            assert!(output.status.success());
+            assert!(output.stderr.is_empty());
+            assert_eq!(output.stdout, status.stdout);
+        }
+        if let Some((path, original)) = stored {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+        } else {
+            assert!(!temp.path().join(".lm/current").exists());
+            if state == 0 {
+                assert!(!temp.path().join(".lm").exists());
+            }
+        }
+    }
+}
