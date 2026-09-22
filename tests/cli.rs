@@ -246,8 +246,10 @@ fn prompt_and_subcommand_is_a_usage_error() {
 #[test]
 fn new_without_prompt_is_a_usage_error() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
-    let status = lm(temp.path(), temp.path()).arg("--new").status().unwrap();
-    assert_eq!(status.code(), Some(2));
+    for flag in ["--new", "-n"] {
+        let status = lm(temp.path(), temp.path()).arg(flag).status().unwrap();
+        assert_eq!(status.code(), Some(2));
+    }
 }
 
 #[test]

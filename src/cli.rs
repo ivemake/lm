@@ -110,7 +110,7 @@ impl ReasoningEffort {
 )]
 pub struct Cli {
     /// Start a new session before sending the prompt.
-    #[arg(long, conflicts_with = "btw", requires = "prompt")]
+    #[arg(short = 'n', long, conflicts_with = "btw", requires = "prompt")]
     pub new: bool,
 
     /// Use current session history without appending this turn.
@@ -215,6 +215,23 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
         Cli::try_parse_from(args)
+    }
+
+    #[test]
+    fn new_flag_spellings_and_constraints() {
+        for flag in ["--new", "-n"] {
+            let cli = parse(&["lm", flag, "hello"]).unwrap();
+            assert!(cli.new);
+            assert_eq!(cli.prompt.as_deref(), Some("hello"));
+            assert!(parse(&["lm", flag]).is_err());
+            assert!(parse(&["lm", flag, "--btw", "hello"]).is_err());
+            assert!(parse(&["lm", "show", flag]).is_err());
+            assert!(parse(&["lm", "history", flag]).is_err());
+            assert!(parse(&["lm", flag, "hello", "show"]).is_err());
+        }
+        let cli = parse(&["lm", "--", "-n"]).unwrap();
+        assert!(!cli.new);
+        assert_eq!(cli.prompt.as_deref(), Some("-n"));
     }
 
     #[test]
