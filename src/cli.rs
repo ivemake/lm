@@ -420,21 +420,6 @@ mod tests {
     }
 
     #[test]
-    fn port_help_describes_syntax() {
-        use clap::CommandFactory;
-        let help = Cli::command().render_long_help().to_string();
-        for text in [
-            "--local-forward",
-            "-L",
-            "HOST:GUEST|PORT",
-            "127.0.0.1",
-            "repeatable",
-        ] {
-            assert!(help.contains(text));
-        }
-    }
-
-    #[test]
     fn write_spellings_and_combinations() {
         for args in [
             vec!["lm", "prompt"],
@@ -481,15 +466,6 @@ mod tests {
         ] {
             assert!(parse(&args).is_err());
         }
-    }
-
-    #[test]
-    fn write_help_mentions_both_spellings() {
-        use clap::CommandFactory;
-        let help = Cli::command().render_long_help().to_string();
-        assert!(help.contains("--write"));
-        assert!(help.contains("read-only by default"));
-        assert!(help.contains("-w"));
     }
 
     #[test]

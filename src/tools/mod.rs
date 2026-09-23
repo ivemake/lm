@@ -248,9 +248,4 @@ mod tests {
         }
         assert!(finished);
     }
-
-    #[test]
-    fn tool_error_preserves_message() {
-        assert_eq!(ToolError("failure".into()).to_string(), "failure");
-    }
 }

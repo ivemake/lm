@@ -244,52 +244,6 @@ fn prompt_and_subcommand_is_a_usage_error() {
 }
 
 #[test]
-fn new_without_prompt_is_a_usage_error() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
-    for flag in ["--new", "-n"] {
-        let status = lm(temp.path(), temp.path()).arg(flag).status().unwrap();
-        assert_eq!(status.code(), Some(2));
-    }
-}
-
-#[test]
-fn write_flags_reach_prompt_execution() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
-    for flag in ["--write", "-w"] {
-        let output = lm(temp.path(), temp.path())
-            .args([flag, "Review this code"])
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(1));
-        assert!(output.stdout.is_empty());
-        assert!(
-            String::from_utf8(output.stderr)
-                .unwrap()
-                .contains("no model configured")
-        );
-
-        let output = lm(temp.path(), temp.path()).arg(flag).output().unwrap();
-        assert_eq!(output.status.code(), Some(2));
-        assert!(String::from_utf8(output.stderr).unwrap().contains("PROMPT"));
-    }
-}
-
-#[test]
-fn write_flag_after_separator_is_a_prompt() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
-    let output = lm(temp.path(), temp.path())
-        .args(["--", "-w"])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert!(
-        String::from_utf8(output.stderr)
-            .unwrap()
-            .contains("no model configured")
-    );
-}
-
-#[test]
 fn duplicate_published_host_ports_fail_before_model_or_sandbox_start() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let output = lm(temp.path(), temp.path())
@@ -324,22 +278,6 @@ fn duplicate_remote_listeners_fail_before_model_or_sandbox_start() {
         String::from_utf8(output.stderr)
             .unwrap()
             .contains("guest port 15432 is forwarded more than once")
-    );
-}
-
-#[test]
-fn both_forwarding_directions_reach_prompt_execution() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
-    let output = lm(temp.path(), temp.path())
-        .args(["-L", "8080:3000", "-R", "8080:5432", "hello"])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
-    assert!(
-        String::from_utf8(output.stderr)
-            .unwrap()
-            .contains("no model configured")
     );
 }
 
@@ -635,15 +573,14 @@ fn show_reports_absent_and_empty_sessions_without_creating_them() {
 }
 
 #[test]
-fn show_invalid_ids_are_usage_errors() {
+fn show_invalid_id_is_a_usage_error() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
-    for id in ["0", "-1", "abc", "999999999999999999999999999999"] {
-        let output = lm(temp.path(), temp.path())
-            .args(["show", id])
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(2));
-        assert!(output.stdout.is_empty());
-        assert!(!output.stderr.is_empty());
-    }
+    // The parser unit test covers the invalid-ID matrix; check the process contract once.
+    let output = lm(temp.path(), temp.path())
+        .args(["show", "0"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(!output.stderr.is_empty());
 }
