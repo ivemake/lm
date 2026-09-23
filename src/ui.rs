@@ -7,6 +7,7 @@ use crossterm::{
     cursor::{Hide, Show},
     queue,
     style::{Attribute, Color, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor},
+    terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate},
 };
 
 use crate::{
@@ -76,10 +77,10 @@ pub struct Ui<O: Write, E: Write> {
     pending_bash_report: Option<BashReport>,
     finished: bool,
     redraw_active: bool,
-    cursor_restore_pending: bool,
+    redraw_restore_pending: bool,
 }
 
-/// Restores visibility on early returns and panic unwinding as well as success.
+/// Ends the synchronized update and restores visibility, including during unwinding.
 struct Redraw<'a, O: Write, E: Write> {
     ui: &'a mut Ui<O, E>,
 }
@@ -87,7 +88,7 @@ struct Redraw<'a, O: Write, E: Write> {
 impl<O: Write, E: Write> Drop for Redraw<'_, O, E> {
     fn drop(&mut self) {
         self.ui.redraw_active = false;
-        let _ = self.ui.restore_cursor();
+        let _ = self.ui.restore_terminal();
     }
 }
 
@@ -111,30 +112,35 @@ impl<O: Write, E: Write> Ui<O, E> {
             pending_bash_report: None,
             finished: false,
             redraw_active: false,
-            cursor_restore_pending: false,
+            redraw_restore_pending: false,
         }
     }
 
-    /// Only the outermost redraw controls visibility. Keep restoration pending
-    /// until both Show and its flush succeed, so finish/Drop can retry failures.
+    /// Only the outermost redraw synchronizes output and controls visibility.
+    /// Keep restoration pending until both commands and the flush succeed.
     fn redraw(&mut self, draw: impl FnOnce(&mut Self) -> io::Result<()>) -> io::Result<()> {
         if !self.stderr_is_tty || self.redraw_active {
             return draw(self);
         }
         self.redraw_active = true;
-        self.cursor_restore_pending = true;
+        self.redraw_restore_pending = true;
         let guard = Redraw { ui: self };
-        let result = queue!(guard.ui.stderr, Hide).and_then(|()| draw(guard.ui));
-        let restored = guard.ui.restore_cursor();
+        let result =
+            queue!(guard.ui.stderr, BeginSynchronizedUpdate, Hide).and_then(|()| draw(guard.ui));
+        let restored = guard.ui.restore_terminal();
         // Prefer the drawing error, but report restoration failures on success.
         result.and(restored)
     }
 
-    fn restore_cursor(&mut self) -> io::Result<()> {
-        if self.cursor_restore_pending {
-            queue!(self.stderr, Show)?;
-            self.stderr.flush()?;
-            self.cursor_restore_pending = false;
+    fn restore_terminal(&mut self) -> io::Result<()> {
+        if self.redraw_restore_pending {
+            // Do not short-circuit: ending synchronization and flushing must be
+            // attempted even when restoring cursor visibility fails.
+            let show = queue!(self.stderr, Show);
+            let end = queue!(self.stderr, EndSynchronizedUpdate);
+            let flush = self.stderr.flush();
+            show.and(end).and(flush)?;
+            self.redraw_restore_pending = false;
         }
         Ok(())
     }
@@ -146,13 +152,13 @@ impl<O: Write, E: Write> Ui<O, E> {
             self.retry_rows = None;
         }
         match event {
-            UiEvent::CompletionCall => {
-                self.abandon_active_bash()?;
-                self.finish_streamed_turn()?;
-                self.turn_had_text = false;
-                self.stdout_ends_with_newline = true;
-                self.start_spinner()?;
-            }
+            UiEvent::CompletionCall => self.redraw(|ui| {
+                ui.abandon_active_bash()?;
+                ui.finish_streamed_turn()?;
+                ui.turn_had_text = false;
+                ui.stdout_ends_with_newline = true;
+                ui.start_spinner()
+            })?,
             UiEvent::TextDelta(delta) => {
                 if !delta.is_empty() {
                     self.abandon_active_bash()?;
@@ -189,26 +195,26 @@ impl<O: Write, E: Write> Ui<O, E> {
                 args,
                 result,
                 outcome,
-            } => {
-                self.stop_spinner()?;
-                let snapshot = self.pending_edits.remove(&internal_call_id);
+            } => self.redraw(|ui| {
+                ui.stop_spinner()?;
+                let snapshot = ui.pending_edits.remove(&internal_call_id);
                 if name == "edit" {
-                    self.active_edit_call = None;
+                    ui.active_edit_call = None;
                 }
                 let bash_report = (name == "bash")
-                    .then(|| self.pending_bash_report.take())
+                    .then(|| ui.pending_bash_report.take())
                     .flatten();
                 if name == "bash"
-                    && self.stderr_is_tty
-                    && self
+                    && ui.stderr_is_tty
+                    && ui
                         .active_bash
                         .as_ref()
                         .is_some_and(|active| active.internal_call_id == internal_call_id)
                 {
-                    self.finish_bash(&result, &outcome, bash_report.as_ref())?;
+                    ui.finish_bash(&result, &outcome, bash_report.as_ref())?;
                 } else {
-                    self.abandon_active_bash()?;
-                    self.render_tool(
+                    ui.abandon_active_bash()?;
+                    ui.render_tool(
                         &name,
                         &args,
                         &result,
@@ -217,8 +223,8 @@ impl<O: Write, E: Write> Ui<O, E> {
                         bash_report.as_ref(),
                     )?;
                 }
-                self.start_spinner()?;
-            }
+                ui.start_spinner()
+            })?,
             UiEvent::EditPreview(snapshot) => {
                 if let Some(call_id) = self.active_edit_call.take() {
                     self.pending_edits.insert(call_id, snapshot);
@@ -232,11 +238,11 @@ impl<O: Write, E: Write> Ui<O, E> {
                     self.append_bash_output(stream, &bytes)?;
                 }
             }
-            UiEvent::InvalidToolCall { name, args } => {
-                self.abandon_active_bash()?;
-                self.stop_spinner()?;
+            UiEvent::InvalidToolCall { name, args } => self.redraw(|ui| {
+                ui.abandon_active_bash()?;
+                ui.stop_spinner()?;
                 let raw_args = args.unwrap_or_else(|| "<arguments unavailable>".to_owned());
-                self.render_tool(
+                ui.render_tool(
                     &name,
                     &raw_args,
                     "model requested an unknown or invalid tool",
@@ -247,19 +253,25 @@ impl<O: Write, E: Write> Ui<O, E> {
                     None,
                     None,
                 )?;
-                self.start_spinner()?;
-            }
-            UiEvent::AuthDeviceCode { url, code } => {
-                self.abandon_active_bash()?;
-                self.stop_spinner()?;
-                self.begin_visible_event()?;
-                writeln!(self.stderr, "Open {url} and enter code: {code}")?;
-                self.stderr.flush()?;
-            }
-            UiEvent::AuthWaiting => {
-                writeln!(self.stderr, "Waiting for authorization...")?;
-                self.stderr.flush()?;
-            }
+                ui.start_spinner()
+            })?,
+            UiEvent::AuthDeviceCode { url, code } => self.redraw(|ui| {
+                ui.abandon_active_bash()?;
+                ui.stop_spinner()?;
+                ui.begin_visible_event()?;
+                writeln!(ui.stderr, "Open {url} and enter code: {code}")?;
+                if !ui.stderr_is_tty {
+                    ui.stderr.flush()?;
+                }
+                Ok(())
+            })?,
+            UiEvent::AuthWaiting => self.redraw(|ui| {
+                writeln!(ui.stderr, "Waiting for authorization...")?;
+                if !ui.stderr_is_tty {
+                    ui.stderr.flush()?;
+                }
+                Ok(())
+            })?,
             UiEvent::LlmRequestRetry {
                 attempt,
                 delay,
@@ -271,13 +283,16 @@ impl<O: Write, E: Write> Ui<O, E> {
                     delay.as_secs()
                 ))?;
             }
-            UiEvent::Warning(message) => {
-                self.abandon_active_bash()?;
-                self.stop_spinner()?;
-                self.begin_visible_event()?;
-                writeln!(self.stderr, "warning: {}", sanitize(&message))?;
-                self.stderr.flush()?;
-            }
+            UiEvent::Warning(message) => self.redraw(|ui| {
+                ui.abandon_active_bash()?;
+                ui.stop_spinner()?;
+                ui.begin_visible_event()?;
+                writeln!(ui.stderr, "warning: {}", sanitize(&message))?;
+                if !ui.stderr_is_tty {
+                    ui.stderr.flush()?;
+                }
+                Ok(())
+            })?,
         }
         Ok(())
     }
@@ -294,7 +309,7 @@ impl<O: Write, E: Write> Ui<O, E> {
     /// text that was already streamed. The returned output is a fallback for
     /// providers that emitted no text deltas for the final turn.
     pub fn finish(&mut self, output: Option<&str>) -> io::Result<()> {
-        self.restore_cursor()?;
+        self.restore_terminal()?;
         self.abandon_active_bash()?;
         self.stop_spinner()?;
         self.finish_streamed_turn()?;
@@ -313,7 +328,6 @@ impl<O: Write, E: Write> Ui<O, E> {
 
     fn render_retry(&mut self, message: &str) -> io::Result<()> {
         self.finish_streamed_turn()?;
-        self.stop_spinner()?;
         if !self.stderr_is_tty {
             // Logs cannot replace earlier output. Emit one notice per sequence,
             // without carriage returns or terminal escape codes.
@@ -326,6 +340,7 @@ impl<O: Write, E: Write> Ui<O, E> {
         }
 
         self.redraw(|ui| {
+            ui.stop_spinner()?;
             // Keep the cursor immediately below the notice, with no separate spinner
             // row. Explicit wrapping leaves a spare column to avoid terminal autowrap.
             let lines = wrap_line(line(message), ui.width.saturating_sub(1).max(1));
@@ -368,9 +383,11 @@ impl<O: Write, E: Write> Ui<O, E> {
         if !self.stderr_is_tty || self.spinner_visible {
             return Ok(());
         }
-        self.begin_visible_event()?;
-        self.spinner_visible = true;
-        self.draw_spinner()
+        self.redraw(|ui| {
+            ui.begin_visible_event()?;
+            ui.spinner_visible = true;
+            ui.draw_spinner()
+        })
     }
 
     fn begin_visible_event(&mut self) -> io::Result<()> {
@@ -379,7 +396,6 @@ impl<O: Write, E: Write> Ui<O, E> {
                 self.reuse_cleared_spinner_line = false;
             } else if self.has_visible_event {
                 self.stderr.write_all(b"\r\n")?;
-                self.stderr.flush()?;
             }
             self.has_visible_event = true;
         }
@@ -407,20 +423,22 @@ impl<O: Write, E: Write> Ui<O, E> {
     }
 
     fn start_bash(&mut self, internal_call_id: String, args: String) -> io::Result<()> {
-        self.abandon_active_bash()?;
-        self.stop_spinner()?;
-        self.finish_streamed_turn()?;
-        self.begin_visible_event()?;
-        let card = running_bash_card(&args, &[], &[], self.width);
-        self.write_card(&card, RUNNING_BACKGROUND, RUNNING_FOREGROUND)?;
-        self.active_bash = Some(ActiveBash {
-            internal_call_id,
-            args,
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-            rendered_rows: card.len(),
-        });
-        Ok(())
+        self.redraw(|ui| {
+            ui.abandon_active_bash()?;
+            ui.stop_spinner()?;
+            ui.finish_streamed_turn()?;
+            ui.begin_visible_event()?;
+            let card = running_bash_card(&args, &[], &[], ui.width);
+            ui.write_card(&card, RUNNING_BACKGROUND, RUNNING_FOREGROUND)?;
+            ui.active_bash = Some(ActiveBash {
+                internal_call_id,
+                args,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                rendered_rows: card.len(),
+            });
+            Ok(())
+        })
     }
 
     fn append_bash_output(&mut self, stream: BashStream, bytes: &[u8]) -> io::Result<()> {
@@ -593,14 +611,16 @@ impl<O: Write, E: Write> Ui<O, E> {
             return self.stderr.flush();
         }
 
-        self.begin_visible_event()?;
         let card = tool_card(name, args, result, outcome, edit, bash_report, self.width);
         let background = if outcome.succeeded() {
             SUCCESS_BACKGROUND
         } else {
             FAILURE_BACKGROUND
         };
-        self.write_card(&card, background, CARD_FOREGROUND)
+        self.redraw(|ui| {
+            ui.begin_visible_event()?;
+            ui.write_card(&card, background, CARD_FOREGROUND)
+        })
     }
 }
 
@@ -609,7 +629,7 @@ impl<O: Write, E: Write> Drop for Ui<O, E> {
         if !self.finished {
             let _ = self.stop_spinner();
         }
-        let _ = self.restore_cursor();
+        let _ = self.restore_terminal();
     }
 }
 
@@ -650,21 +670,22 @@ mod tests {
         }
     }
 
-    fn assert_cursor_frame(bytes: &[u8]) {
+    fn assert_synchronized_frame(bytes: &[u8]) {
         let output = String::from_utf8_lossy(bytes);
-        assert!(output.starts_with("\x1b[?25l"), "{output:?}");
-        assert!(output.ends_with("\x1b[?25h"), "{output:?}");
-        assert_eq!(output.matches("\x1b[?25l").count(), 1);
-        assert_eq!(output.matches("\x1b[?25h").count(), 1);
+        assert!(output.starts_with("\x1b[?2026h\x1b[?25l"), "{output:?}");
+        assert!(output.ends_with("\x1b[?25h\x1b[?2026l"), "{output:?}");
+        for command in ["\x1b[?2026h", "\x1b[?25l", "\x1b[?25h", "\x1b[?2026l"] {
+            assert_eq!(output.matches(command).count(), 1, "{output:?}");
+        }
     }
 
     #[test]
-    fn cursor_frames_initial_cards_and_growing_and_shrinking_replacements() {
+    fn synchronized_frames_initial_cards_and_growing_and_shrinking_replacements() {
         let mut ui = Ui::new(Vec::new(), Vec::new(), true, 20);
         let card = vec![line("one"), line("two")];
         ui.write_card(&card, RUNNING_BACKGROUND, RUNNING_FOREGROUND)
             .unwrap();
-        assert_cursor_frame(&ui.stderr);
+        assert_synchronized_frame(&ui.stderr);
         for (old_rows, new_rows) in [(2, 1), (1, 2)] {
             ui.stderr.clear();
             ui.replace_card(
@@ -674,28 +695,31 @@ mod tests {
                 CARD_FOREGROUND,
             )
             .unwrap();
-            assert_cursor_frame(&ui.stderr);
+            assert_synchronized_frame(&ui.stderr);
             let output = String::from_utf8_lossy(&ui.stderr);
-            assert!(output.starts_with(&format!("\x1b[?25l\x1b[{old_rows}A")));
+            assert!(output.starts_with(&format!("\x1b[?2026h\x1b[?25l\x1b[{old_rows}A")));
             assert_eq!(output.matches("\r\x1b[2K").count(), 2);
             if new_rows < old_rows {
-                assert!(output.ends_with("\x1b[1A\x1b[?25h"));
+                assert!(output.ends_with("\x1b[1A\x1b[?25h\x1b[?2026l"));
             }
         }
         assert!(ui.stdout.is_empty());
     }
 
     #[test]
-    fn cursor_frames_spinner_start_tick_and_clear() {
+    fn synchronized_frames_spinner_start_tick_and_clear() {
         let mut ui = Ui::new(Vec::new(), Vec::new(), true, 80);
         ui.start_spinner().unwrap();
-        assert_cursor_frame(&ui.stderr);
+        assert_synchronized_frame(&ui.stderr);
         ui.stderr.clear();
         ui.tick().unwrap();
-        assert_cursor_frame(&ui.stderr);
+        assert_synchronized_frame(&ui.stderr);
         ui.stderr.clear();
         ui.stop_spinner().unwrap();
-        assert_eq!(ui.stderr, b"\x1b[?25l\r\x1b[2K\x1b[?25h");
+        assert_eq!(
+            ui.stderr,
+            b"\x1b[?2026h\x1b[?25l\r\x1b[2K\x1b[?25h\x1b[?2026l"
+        );
     }
 
     #[test]
@@ -706,12 +730,140 @@ mod tests {
             ui.stderr.write_all(b"outer")
         })
         .unwrap();
-        assert_eq!(ui.stderr.bytes, b"\x1b[?25linnerouter\x1b[?25h");
+        assert_eq!(
+            ui.stderr.bytes,
+            b"\x1b[?2026h\x1b[?25linnerouter\x1b[?25h\x1b[?2026l"
+        );
         assert_eq!(ui.stderr.flushes, 1);
     }
 
     #[test]
-    fn redirected_redraw_does_not_control_cursor() {
+    fn compound_transitions_are_single_synchronized_frames() {
+        let events = [
+            UiEvent::ToolCall {
+                name: "bash".into(),
+                internal_call_id: "bash-1".into(),
+                args: r#"{"command":"echo hello"}"#.into(),
+                edit_snapshot: None,
+            },
+            UiEvent::BashOutput {
+                stream: BashStream::Stdout,
+                bytes: b"hello\n".to_vec(),
+            },
+            UiEvent::ToolResult {
+                name: "bash".into(),
+                internal_call_id: "bash-1".into(),
+                args: r#"{"command":"echo hello"}"#.into(),
+                result: "status: 0\nstdout:\nhello\nstderr:\n".into(),
+                outcome: Outcome::Success,
+            },
+            UiEvent::ToolResult {
+                name: "read".into(),
+                internal_call_id: "read-1".into(),
+                args: r#"{"path":"README.md"}"#.into(),
+                result: "contents".into(),
+                outcome: Outcome::Success,
+            },
+            UiEvent::InvalidToolCall {
+                name: "unknown".into(),
+                args: None,
+            },
+            UiEvent::LlmRequestRetry {
+                attempt: 1,
+                delay: std::time::Duration::from_secs(1),
+                reason: "temporary failure".into(),
+            },
+            UiEvent::LlmRequestRetry {
+                attempt: 2,
+                delay: std::time::Duration::from_secs(2),
+                reason: "temporary failure".into(),
+            },
+            UiEvent::Warning("warning".into()),
+            UiEvent::AuthDeviceCode {
+                url: "https://example.com".into(),
+                code: "1234".into(),
+            },
+            UiEvent::AuthWaiting,
+            UiEvent::CompletionCall,
+        ];
+        for tty in [false, true] {
+            let mut ui = Ui::new(Vec::new(), FaultWriter::default(), tty, 40);
+            ui.start_spinner().unwrap();
+            for event in &events {
+                ui.stderr.bytes.clear();
+                ui.stderr.flushes = 0;
+                ui.handle(event.clone()).unwrap();
+                if tty {
+                    assert_synchronized_frame(&ui.stderr.bytes);
+                    assert_eq!(ui.stderr.flushes, 1, "{event:?}");
+                } else {
+                    assert!(!ui.stderr.bytes.contains(&b'\x1b'), "{event:?}");
+                }
+                assert!(ui.stdout.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn initial_spacing_is_inside_the_synchronized_frame() {
+        let mut ui = Ui::new(Vec::new(), FaultWriter::default(), true, 40);
+        ui.has_visible_event = true;
+        ui.start_spinner().unwrap();
+        assert_synchronized_frame(&ui.stderr.bytes);
+        assert!(ui.stderr.bytes.starts_with(b"\x1b[?2026h\x1b[?25l\r\n"));
+        assert_eq!(ui.stderr.flushes, 1);
+    }
+
+    #[test]
+    fn metadata_and_idle_ticks_do_not_open_synchronized_updates() {
+        let mut ui = Ui::new(Vec::new(), FaultWriter::default(), true, 40);
+        ui.handle(UiEvent::EditPreview(
+            EditSnapshot::from_edit("old", "old", "new").unwrap(),
+        ))
+        .unwrap();
+        ui.handle(UiEvent::BashFinished(BashReport {
+            status: crate::event::BashStatus::Exited(0),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        }))
+        .unwrap();
+        ui.handle(UiEvent::TextDelta(String::new())).unwrap();
+        ui.handle(UiEvent::ModelTurnFinished).unwrap();
+        ui.tick().unwrap();
+        ui.finish(None).unwrap();
+        assert!(ui.stderr.bytes.is_empty());
+        assert_eq!(ui.stderr.flushes, 0);
+    }
+
+    #[test]
+    fn restoration_attempts_both_commands_and_flush_even_after_write_failure() {
+        for (fail_at, expected) in [
+            (0, b"\x1b[?2026l".as_slice()),
+            (b"\x1b[?25h".len(), b"\x1b[?25h".as_slice()),
+        ] {
+            let writer = FaultWriter {
+                fail_at: Some(fail_at),
+                ..Default::default()
+            };
+            let mut ui = Ui::new(Vec::new(), writer, true, 80);
+            ui.redraw_restore_pending = true;
+            let error = ui.restore_terminal().unwrap_err();
+            assert_eq!(error.to_string(), "draw failed");
+            assert_eq!(ui.stderr.bytes, expected);
+            assert_eq!(ui.stderr.flushes, 1);
+            assert!(ui.redraw_restore_pending);
+
+            ui.restore_terminal().unwrap();
+            assert!(ui.stderr.bytes.ends_with(b"\x1b[?25h\x1b[?2026l"));
+            assert_eq!(ui.stderr.flushes, 2);
+            assert!(!ui.redraw_restore_pending);
+        }
+    }
+
+    #[test]
+    fn redirected_redraw_does_not_control_terminal() {
         let mut ui = Ui::new(Vec::new(), Vec::new(), false, 80);
         ui.redraw(|ui| ui.stderr.write_all(b"plain")).unwrap();
         ui.finish(None).unwrap();
@@ -719,10 +871,10 @@ mod tests {
     }
 
     #[test]
-    fn write_errors_restore_cursor_before_returning_and_preserve_original_error() {
-        // Fail either while hiding or at the first draw write. Also fail the
+    fn write_errors_restore_terminal_before_returning_and_preserve_original_error() {
+        // Fail while beginning synchronization, hiding, or at the first draw write. Also fail the
         // first restoration flush to check that the draw error takes priority.
-        for fail_at in [0, b"\x1b[?25l".len()] {
+        for fail_at in [0, b"\x1b[?2026h".len(), b"\x1b[?2026h\x1b[?25l".len()] {
             let writer = FaultWriter {
                 fail_at: Some(fail_at),
                 flush_failures: 1,
@@ -731,15 +883,15 @@ mod tests {
             let mut ui = Ui::new(Vec::new(), writer, true, 80);
             let error = ui.draw_spinner().unwrap_err();
             assert_eq!(error.to_string(), "draw failed");
-            assert!(ui.stderr.bytes.ends_with(b"\x1b[?25h"));
-            assert!(!ui.cursor_restore_pending);
+            assert!(ui.stderr.bytes.ends_with(b"\x1b[?25h\x1b[?2026l"));
+            assert!(!ui.redraw_restore_pending);
             assert!(!ui.redraw_active);
             assert_eq!(ui.stderr.flushes, 2);
         }
     }
 
     #[test]
-    fn finish_and_drop_retry_failed_cursor_restoration() {
+    fn finish_and_drop_retry_failed_terminal_restoration() {
         for finish in [false, true] {
             let mut writer = FaultWriter {
                 // Explicit restoration and the redraw guard both fail; the
@@ -751,19 +903,19 @@ mod tests {
                 let mut ui = Ui::new(Vec::new(), &mut writer, true, 80);
                 let error = ui.draw_spinner().unwrap_err();
                 assert_eq!(error.to_string(), "flush failed");
-                assert!(ui.cursor_restore_pending);
+                assert!(ui.redraw_restore_pending);
                 if finish {
                     ui.finish(None).unwrap();
-                    assert!(!ui.cursor_restore_pending);
+                    assert!(!ui.redraw_restore_pending);
                 }
             }
             assert_eq!(writer.flushes, 3);
-            assert!(writer.bytes.ends_with(b"\x1b[?25h"));
+            assert!(writer.bytes.ends_with(b"\x1b[?25h\x1b[?2026l"));
         }
     }
 
     #[test]
-    fn panic_unwinding_restores_cursor_and_allows_subsequent_redraws() {
+    fn panic_unwinding_restores_terminal_and_allows_subsequent_redraws() {
         let mut ui = Ui::new(Vec::new(), Vec::new(), true, 80);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = ui.redraw(|ui| {
@@ -772,12 +924,15 @@ mod tests {
             });
         }));
         assert!(result.is_err());
-        assert_eq!(ui.stderr, b"\x1b[?25lpartial\x1b[?25h");
-        assert!(!ui.cursor_restore_pending);
+        assert_eq!(
+            ui.stderr,
+            b"\x1b[?2026h\x1b[?25lpartial\x1b[?25h\x1b[?2026l"
+        );
+        assert!(!ui.redraw_restore_pending);
         assert!(!ui.redraw_active);
         ui.stderr.clear();
         ui.draw_spinner().unwrap();
-        assert_cursor_frame(&ui.stderr);
+        assert_synchronized_frame(&ui.stderr);
     }
 
     #[test]
@@ -900,7 +1055,7 @@ mod tests {
         let rendered = String::from_utf8(stderr).unwrap();
         assert_eq!(rendered.matches("Working...").count(), 2);
         assert!(!rendered.contains("prose"));
-        assert!(rendered.ends_with("\r\x1b[2K\x1b[?25h"));
+        assert!(rendered.ends_with("\r\x1b[2K\x1b[?25h\x1b[?2026l"));
     }
 
     #[test]
@@ -1067,7 +1222,9 @@ mod tests {
         assert!(rendered.contains("hello"));
         assert!(rendered.contains("\x1b[3A"));
         assert!(rendered.contains("\x1b[48;2;40;50;40m"));
-        assert!(!rendered.contains("Working...") || rendered.ends_with("\r\x1b[2K\x1b[?25h"));
+        assert!(
+            !rendered.contains("Working...") || rendered.ends_with("\r\x1b[2K\x1b[?25h\x1b[?2026l")
+        );
     }
 
     #[test]
@@ -1147,7 +1304,7 @@ mod tests {
             assert!(!ui.spinner_visible);
             let update = String::from_utf8_lossy(&ui.stderr[start..]);
             if attempt > 1 {
-                assert!(update.starts_with("\x1b[?25l\x1b[1A\r\x1b[2K"));
+                assert!(update.starts_with("\x1b[?2026h\x1b[?25l\x1b[1A\r\x1b[2K"));
             }
             assert!(update.contains(&format!("retry #{attempt}")));
             assert_eq!(update.matches("\r\n").count(), 1);
@@ -1169,14 +1326,14 @@ mod tests {
         assert_eq!(ui.retry_rows, Some(1));
         assert_eq!(
             &ui.stderr[start..],
-            b"\x1b[?25l\x1b[3A\r\x1b[2Kshort\r\n\r\x1b[2K\r\n\r\x1b[2K\r\n\x1b[2A\x1b[?25h"
+            b"\x1b[?2026h\x1b[?25l\x1b[3A\r\x1b[2Kshort\r\n\r\x1b[2K\r\n\r\x1b[2K\r\n\x1b[2A\x1b[?25h\x1b[?2026l"
         );
         let start = ui.stderr.len();
         ui.render_retry("123456789012345").unwrap();
         assert_eq!(ui.retry_rows, Some(2));
         assert_eq!(
             &ui.stderr[start..],
-            b"\x1b[?25l\x1b[1A\r\x1b[2K12345678901\r\n\r\x1b[2K2345\r\n\x1b[?25h"
+            b"\x1b[?2026h\x1b[?25l\x1b[1A\r\x1b[2K12345678901\r\n\r\x1b[2K2345\r\n\x1b[?25h\x1b[?2026l"
         );
     }
 
