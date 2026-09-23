@@ -584,3 +584,296 @@ fn show_invalid_id_is_a_usage_error() {
     assert!(output.stdout.is_empty());
     assert!(!output.stderr.is_empty());
 }
+
+fn seed_named_session(root: &Path, number: u128, created: &str, updated: Option<&str>) -> String {
+    let id = uuid::Uuid::from_u128(number).to_string();
+    let dir = root.join(".lm/sessions").join(&id);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut log = serde_json::json!({
+        "type": "session", "version": 1, "id": id, "created_at": created
+    })
+    .to_string();
+    log.push('\n');
+    if let Some(updated) = updated {
+        log.push_str(
+            &serde_json::json!({
+                "type": "turn", "started_at": created, "completed_at": updated,
+                "provider": "openai", "model": "test-model",
+                "prompt": format!("Prompt {number}\n\u{1b}[31msanitized\u{1b}[0m"),
+                "response": "answer", "messages": []
+            })
+            .to_string(),
+        );
+        log.push('\n');
+    }
+    std::fs::write(dir.join("log.jsonl"), log).unwrap();
+    id
+}
+
+fn listed_ids(output: &str) -> Vec<&str> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let id = line.get(2..38)?;
+            uuid::Uuid::parse_str(id).ok().map(|_| id)
+        })
+        .collect()
+}
+
+#[test]
+fn sessions_limits_order_and_footer_without_pager_or_configuration() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let base = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap();
+    let mut ids = Vec::new();
+    for number in 1..=137 {
+        let created = (base + chrono::Duration::seconds(number)).to_rfc3339();
+        ids.push(seed_named_session(
+            temp.path(),
+            number as u128,
+            &created,
+            None,
+        ));
+    }
+    let current = temp.path().join(".lm/current");
+    std::os::unix::fs::symlink(format!("sessions/{}", ids[0]), &current).unwrap();
+    std::fs::write(temp.path().join(".lm/config.toml"), "invalid toml [").unwrap();
+    let nested = temp.path().join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    for (args, count, hint) in [
+        (vec!["sessions"], 20, true),
+        (vec!["sessions", "--limit", "20"], 20, false),
+        (vec!["sessions", "--limit", "1"], 1, false),
+        (vec!["sessions", "--limit", "200"], 137, false),
+        (vec!["sessions", "--all"], 137, false),
+    ] {
+        let output = lm(&nested, temp.path())
+            .args(args)
+            .env("PAGER", "/does/not/exist")
+            .env("LESS", "invalid")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(
+            listed_ids(&text),
+            ids.iter()
+                .rev()
+                .take(count)
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+        );
+        assert!(text.contains("UPDATED"));
+        assert!(!text.contains("CREATED"));
+        assert!(text.contains(" ago"));
+        assert_eq!(text.contains("Showing"), hint);
+        if hint {
+            assert!(
+                text.ends_with(
+                    "Showing 20 of 137 sessions. Use --limit N or --all to show more.\n"
+                )
+            );
+        }
+        if count == 137 {
+            assert!(text.contains(&format!("* {}", ids[0])));
+        }
+        assert_eq!(
+            std::fs::read_link(&current).unwrap(),
+            std::path::PathBuf::from(format!("sessions/{}", ids[0]))
+        );
+    }
+}
+
+#[test]
+fn sessions_sort_by_activity_and_switch_preserves_logs_and_order() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let old = seed_named_session(
+        temp.path(),
+        1,
+        "2026-01-01T00:00:00Z",
+        Some("2026-01-10T00:00:00Z"),
+    );
+    // Same update instant with a different offset; creation time breaks the tie.
+    let tied = seed_named_session(
+        temp.path(),
+        2,
+        "2026-01-02T00:00:00Z",
+        Some("2026-01-09T19:00:00-05:00"),
+    );
+    let tied_id = seed_named_session(
+        temp.path(),
+        3,
+        "2026-01-02T00:00:00Z",
+        Some("2026-01-10T00:00:00Z"),
+    );
+    let empty = seed_named_session(temp.path(), 4, "2026-01-05T00:00:00Z", None);
+    std::fs::write(temp.path().join(".lm/config.toml"), "invalid toml [").unwrap();
+    let logs: Vec<_> = [&old, &tied, &tied_id, &empty]
+        .into_iter()
+        .map(|id| {
+            let path = temp.path().join(".lm/sessions").join(id).join("log.jsonl");
+            let original = std::fs::read(&path).unwrap();
+            (path, original)
+        })
+        .collect();
+    let nested = temp.path().join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    for id in [&empty, &empty, &old] {
+        let output = lm(&nested, temp.path())
+            .args(["switch", id])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("Switched to session {id}.\n")
+        );
+        assert!(output.stderr.is_empty());
+        assert_eq!(
+            std::fs::read_link(temp.path().join(".lm/current")).unwrap(),
+            std::path::PathBuf::from(format!("sessions/{id}"))
+        );
+        let output = lm(&nested, temp.path()).arg("sessions").output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(
+            listed_ids(&text),
+            vec![
+                tied.as_str(),
+                tied_id.as_str(),
+                old.as_str(),
+                empty.as_str()
+            ]
+        );
+        assert!(text.contains(&format!("* {id}")));
+        assert!(text.contains("(no turns)"));
+        assert!(text.contains("Prompt 1 sanitized"));
+        assert!(!text.contains('\u{1b}'));
+        assert!(!text.contains("Showing"));
+        for (path, original) in &logs {
+            assert_eq!(&std::fs::read(path).unwrap(), original);
+        }
+    }
+    // The existing show handler should immediately use the selected session.
+    let output = lm(&nested, temp.path()).arg("show").output().unwrap();
+    assert!(output.status.success());
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("Prompt 1")
+    );
+}
+
+#[test]
+fn sessions_empty_missing_context_and_invalid_arguments() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let id = "00000000-0000-4000-8000-000000000001";
+    for args in [vec!["sessions"], vec!["switch", id]] {
+        let output = lm(temp.path(), temp.path()).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8(output.stderr)
+                .unwrap()
+                .contains("no lm context found")
+        );
+    }
+    assert!(!temp.path().join(".lm").exists());
+    assert!(
+        lm(temp.path(), temp.path())
+            .arg("init")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    for args in [
+        vec!["sessions"],
+        vec!["sessions", "--all"],
+        vec!["sessions", "--limit", "1"],
+    ] {
+        let output = lm(temp.path(), temp.path()).args(args).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"No sessions found.\n");
+    }
+    assert!(std::fs::symlink_metadata(temp.path().join(".lm/current")).is_err());
+    for args in [
+        vec!["sessions", "--limit", "0"],
+        vec!["sessions", "--limit", "-1"],
+        vec!["sessions", "--limit", "abc"],
+        vec!["sessions", "--limit", "9999999999999999999999999"],
+        vec!["sessions", "--all", "--limit", "1"],
+        vec!["sessions", "--new"],
+        vec!["sessions", "extra"],
+        vec!["switch"],
+        vec!["switch", "abc"],
+        vec!["switch", "../outside"],
+        vec!["switch", id, "extra"],
+        vec!["switch", id, "--all"],
+    ] {
+        let output = lm(temp.path(), temp.path()).args(&args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty());
+    }
+}
+
+#[test]
+fn switch_failures_preserve_current_and_listing_reports_corruption() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let good = seed_named_session(temp.path(), 1, "2026-01-01T00:00:00Z", None);
+    let pointer = temp.path().join(".lm/current");
+    let target = std::path::PathBuf::from(format!("sessions/{good}"));
+    std::os::unix::fs::symlink(&target, &pointer).unwrap();
+    let missing = uuid::Uuid::from_u128(2).to_string();
+    let corrupt = seed_named_session(temp.path(), 3, "2026-01-01T00:00:00Z", None);
+    let corrupt_log = temp
+        .path()
+        .join(".lm/sessions")
+        .join(&corrupt)
+        .join("log.jsonl");
+    std::fs::write(&corrupt_log, "not json\n").unwrap();
+    let linked = uuid::Uuid::from_u128(4).to_string();
+    std::os::unix::fs::symlink(
+        temp.path().join(".lm/sessions").join(&good),
+        temp.path().join(".lm/sessions").join(&linked),
+    )
+    .unwrap();
+    for id in [&missing, &corrupt, &linked] {
+        let output = lm(temp.path(), temp.path())
+            .args(["switch", id])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(!output.stderr.is_empty());
+        assert_eq!(std::fs::read_link(&pointer).unwrap(), target);
+    }
+    std::fs::remove_file(temp.path().join(".lm/sessions").join(&linked)).unwrap();
+    let output = lm(temp.path(), temp.path())
+        .arg("sessions")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8(output.stderr).unwrap().contains(&corrupt));
+    // A valid log with a mismatched header must not be selectable either.
+    std::fs::copy(
+        temp.path()
+            .join(".lm/sessions")
+            .join(&good)
+            .join("log.jsonl"),
+        &corrupt_log,
+    )
+    .unwrap();
+    let output = lm(temp.path(), temp.path())
+        .args(["switch", &corrupt])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("does not match directory")
+    );
+    assert_eq!(std::fs::read_link(&pointer).unwrap(), target);
+}

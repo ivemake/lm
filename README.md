@@ -185,6 +185,56 @@ Zero, negative, nonnumeric, overflowing, or extra turn arguments are usage error
 nonexistent turn IDs produce an error (exit status 1). Errors go to stderr with
 empty stdout. To send the literal prompt `show`, use `lm -- show`.
 
+### List and switch sessions
+
+```sh
+lm sessions                 # 20 most recently updated sessions, newest first
+lm sessions --limit 50      # At most 50 sessions
+lm sessions --all           # Every saved session
+lm switch 550e8400-e29b-41d4-a716-446655440000
+```
+
+Both commands operate in the nearest enclosing context and need no model
+configuration, credentials, provider calls, or sandbox. Output goes directly to
+stdout without a pager. Missing context is an error; neither command creates a
+session implicitly.
+
+The listing includes the full session UUID, `UPDATED` (for example, `2 minutes
+ago`), and a sanitized, truncated excerpt of the first prompt. `*` marks the
+current session without pinning it to the top. Sessions without completed turns
+show `(no turns)`; an empty store prints `No sessions found.`
+
+Updated time is the last saved turn's completion time, falling back to creation
+time for sessions without turns. Sorting uses actual timestamps, not filesystem
+modification times or the displayed relative age. Ties use creation time newest
+first, then session UUID ascending. Reading or switching sessions and failed or
+interrupted turns do not change updated time. Relative ages are rounded down to
+the largest whole unit (seconds through years, using 30-day months and 365-day
+years); subsecond and future timestamps display `0 seconds ago`.
+
+When bare `lm sessions` truncates the results, it ends with a note such as:
+
+```text
+Showing 20 of 137 sessions. Use --limit N or --all to show more.
+```
+
+The note is omitted with 20 or fewer sessions and whenever `--limit` or `--all`
+is explicit. `--limit` requires a positive integer and cannot be combined with
+`--all`.
+
+`switch` requires a full hyphenated session UUID, not a prefix. It validates the
+saved session and atomically selects it for subsequent prompts, `history`, and
+`show`, printing `Switched to session <UUID>.` It does not alter logs or model
+configuration. Selecting the already-current session succeeds without changing
+the pointer; an in-flight prompt remains attached to its previously selected
+session. Unknown, corrupt, or symlinked session directories are errors and leave
+the current pointer unchanged. Listing also reports corrupt sessions rather than
+silently omitting them. Usage errors exit with status 2; store errors exit with
+status 1, with diagnostics on stderr and empty stdout.
+
+To send either command name as a literal prompt, use `lm -- sessions` or
+`lm -- switch`.
+
 `--btw` suppresses transcript persistence only. Workspace access is read-only by default; combine it with `-w` / `--write` to allow working-tree changes without appending the turn.
 
 `-L` / `--local-forward` publishes a guest TCP service on host loopback.

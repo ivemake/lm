@@ -132,18 +132,100 @@ fn session_from_target(context: &Context, target: &Path) -> Result<Session> {
     };
     Uuid::parse_str(&id)
         .map_err(|_| Error::Message(".lm/current contains an invalid session ID".into()))?;
-    let dir = context.sessions_dir().join(&id);
-    require_real_directory(&dir).map_err(|_| {
+    session_by_id(context, &id).map_err(|_| {
         Error::Message(format!(
             "current session {} does not exist or is not a real directory",
-            dir.display()
+            context.sessions_dir().join(&id).display()
         ))
-    })?;
+    })
+}
+
+fn session_by_id(context: &Context, id: &str) -> Result<Session> {
+    // Validate before joining an untrusted ID into a filesystem path.
+    Uuid::parse_str(id)
+        .map_err(|_| Error::Message("invalid session ID; expected a full UUID".into()))?;
+    let dir = context.sessions_dir().join(id);
+    require_real_directory(&dir)?;
     Ok(Session {
-        id,
+        id: id.to_owned(),
         log_path: dir.join("log.jsonl"),
         dir,
     })
+}
+
+#[derive(Debug)]
+pub struct SessionSummary {
+    pub id: String,
+    pub created_at: chrono::DateTime<Utc>,
+    pub updated_at: chrono::DateTime<Utc>,
+    pub first_prompt: Option<String>,
+}
+
+fn timestamp(value: &str, path: &Path) -> Result<chrono::DateTime<Utc>> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .map(|date| date.with_timezone(&Utc))
+        .map_err(|error| Error::InvalidSession {
+            path: path.to_owned(),
+            message: format!("invalid timestamp {value:?}: {error}"),
+        })
+}
+
+/// Read summaries without retaining entire histories or holding multiple session locks.
+pub async fn list(context: &Context, cancellation: &Cancellation) -> Result<Vec<SessionSummary>> {
+    validate_store(context)?;
+    // Prevent enumeration from observing a newly created session before its log exists.
+    let _context_lock = FileLock::shared(&context.lm_dir.join(".lock"), cancellation).await?;
+    let entries = std::fs::read_dir(context.sessions_dir())
+        .map_err(|error| Error::io("read", context.sessions_dir(), error))?;
+    let mut summaries = Vec::new();
+    for entry in entries {
+        if cancellation.is_cancelled() {
+            return Err(Error::Interrupted);
+        }
+        let entry = entry.map_err(|error| Error::io("read", context.sessions_dir(), error))?;
+        let name = entry.file_name();
+        let Some(id) = name.to_str() else { continue };
+        if Uuid::parse_str(id).is_err() {
+            continue;
+        }
+        let session = session_by_id(context, id)?;
+        let guard = session.lock_shared(cancellation).await?;
+        let log = guard.load()?;
+        let created_at = timestamp(&log.created_at, &session.log_path)?;
+        let updated_at = match log.turns.last() {
+            Some(turn) => timestamp(&turn.completed_at, &session.log_path)?,
+            None => created_at,
+        };
+        summaries.push(SessionSummary {
+            id: log.id,
+            created_at,
+            updated_at,
+            first_prompt: log.turns.first().map(|turn| turn.prompt.clone()),
+        });
+    }
+    summaries.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| b.created_at.cmp(&a.created_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok(summaries)
+}
+
+pub async fn switch(context: &Context, id: &str, cancellation: &Cancellation) -> Result<Session> {
+    validate_store(context)?;
+    let _context_lock = FileLock::exclusive(&context.lm_dir.join(".lock"), cancellation).await?;
+    let session = session_by_id(context, id)?;
+    let guard = session.lock_shared(cancellation).await?;
+    guard.load()?;
+    if cancellation.is_cancelled() {
+        return Err(Error::Interrupted);
+    }
+    let target = PathBuf::from("sessions").join(&session.id);
+    if std::fs::read_link(context.current_path()).ok().as_ref() != Some(&target) {
+        set_current(context, &session)?;
+    }
+    Ok(session)
 }
 
 pub async fn current_or_create(context: &Context, cancellation: &Cancellation) -> Result<Session> {
@@ -462,6 +544,58 @@ mod tests {
             serde_json::from_str(encoded.lines().nth(1).unwrap()).unwrap();
         assert_eq!(turn["provider"], "openai");
         assert_eq!(turn["model"], "test-model");
+    }
+
+    #[tokio::test]
+    async fn listing_and_switching_cancel_while_waiting_for_session_lock() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let context = context::initialize(temp.path()).unwrap();
+        let cancellation = Cancellation::new();
+        let target = create_current(&context, &cancellation).await.unwrap();
+        let original = create_current(&context, &cancellation).await.unwrap();
+        let _held = target.lock_exclusive(&cancellation).await.unwrap();
+        for switching in [false, true] {
+            let waiting = Cancellation::new();
+            let trigger = waiting.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                trigger.cancel();
+            });
+            let result = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                if switching {
+                    switch(&context, &target.id, &waiting).await.map(|_| ())
+                } else {
+                    list(&context, &waiting).await.map(|_| ())
+                }
+            })
+            .await
+            .unwrap();
+            assert!(matches!(result, Err(Error::Interrupted)));
+            assert_eq!(current(&context).unwrap().unwrap().id, original.id);
+        }
+    }
+
+    #[tokio::test]
+    async fn summaries_ignore_unrelated_entries_and_reject_bad_timestamps() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let context = context::initialize(temp.path()).unwrap();
+        let cancellation = Cancellation::new();
+        std::fs::write(context.sessions_dir().join("notes"), "ignored").unwrap();
+        let session = create_current(&context, &cancellation).await.unwrap();
+        assert_eq!(list(&context, &cancellation).await.unwrap().len(), 1);
+        save_log(
+            &session.log_path,
+            &SessionLog {
+                id: session.id.clone(),
+                created_at: "invalid".into(),
+                turns: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            list(&context, &cancellation).await,
+            Err(Error::InvalidSession { .. })
+        ));
     }
 
     #[tokio::test]

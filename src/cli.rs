@@ -168,10 +168,33 @@ pub enum Command {
         #[arg(value_name = "TURN")]
         turn: Option<std::num::NonZeroUsize>,
     },
+    /// List saved sessions, most recently updated first.
+    Sessions {
+        /// Show every saved session.
+        #[arg(long, conflicts_with = "limit")]
+        all: bool,
+        /// Maximum number of sessions to show (default: 20).
+        #[arg(long, value_name = "N")]
+        limit: Option<std::num::NonZeroUsize>,
+    },
+    /// Select an existing session for subsequent invocations.
+    Switch {
+        /// Full session UUID from `lm sessions`.
+        #[arg(value_name = "SESSION_ID", value_parser = parse_session_id)]
+        session_id: String,
+    },
     /// Read or update configuration.
     Config(ConfigArgs),
     /// Manage provider authentication.
     Auth(AuthArgs),
+}
+
+fn parse_session_id(value: &str) -> Result<String, String> {
+    let id = uuid::Uuid::parse_str(value).map_err(|_| "expected a full session UUID".to_owned())?;
+    if value.len() != 36 {
+        return Err("expected a full hyphenated session UUID".into());
+    }
+    Ok(id.to_string())
 }
 
 #[derive(Debug, Args)]
@@ -215,6 +238,40 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
         Cli::try_parse_from(args)
+    }
+
+    #[test]
+    fn session_commands_preserve_explicit_limits_and_literal_prompts() {
+        assert!(matches!(
+            parse(&["lm", "sessions"]).unwrap().command,
+            Some(super::Command::Sessions {
+                all: false,
+                limit: None
+            })
+        ));
+        assert!(
+            matches!(parse(&["lm", "sessions", "--limit", "20"]).unwrap().command,
+            Some(super::Command::Sessions { all: false, limit: Some(n) }) if n.get() == 20)
+        );
+        assert!(matches!(
+            parse(&["lm", "sessions", "--all"]).unwrap().command,
+            Some(super::Command::Sessions {
+                all: true,
+                limit: None
+            })
+        ));
+        let id = "550e8400-e29b-41d4-a716-446655440000";
+        assert!(matches!(parse(&["lm", "switch", id]).unwrap().command,
+            Some(super::Command::Switch { session_id }) if session_id == id));
+        for name in ["sessions", "switch"] {
+            let cli = parse(&["lm", "--", name]).unwrap();
+            assert_eq!(cli.prompt.as_deref(), Some(name));
+            assert!(cli.command.is_none());
+        }
+        for flag in ["--new", "--btw", "-w", "--full", "-e", "-L", "-R"] {
+            assert!(parse(&["lm", "sessions", flag]).is_err());
+            assert!(parse(&["lm", "switch", id, flag]).is_err());
+        }
     }
 
     #[test]

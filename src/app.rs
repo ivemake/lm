@@ -99,6 +99,12 @@ async fn execute_command(
             status(context.as_ref(), paths, cancellation, full).await
         }
         Command::Show { turn } => show(cwd, turn, cancellation).await,
+        Command::Sessions { all, limit } => sessions(cwd, all, limit, cancellation).await,
+        Command::Switch { session_id } => {
+            let context = context::discover(cwd)?.ok_or(Error::NoContext)?;
+            let selected = session::switch(&context, &session_id, cancellation).await?;
+            Ok(format!("Switched to session {}.\n", selected.id))
+        }
         Command::Config(args) => {
             let context = if args.global {
                 None
@@ -132,6 +138,75 @@ async fn execute_command(
             ))),
         },
     }
+}
+
+async fn sessions(
+    cwd: &Path,
+    all: bool,
+    limit: Option<std::num::NonZeroUsize>,
+    cancellation: &Cancellation,
+) -> Result<String> {
+    let context = context::discover(cwd)?.ok_or(Error::NoContext)?;
+    let summaries = session::list(&context, cancellation).await?;
+    let current = session::current(&context)?;
+    let total = summaries.len();
+    if total == 0 {
+        return Ok("No sessions found.\n".into());
+    }
+    let shown = if all {
+        total
+    } else {
+        total.min(limit.map_or(20, std::num::NonZeroUsize::get))
+    };
+    let now = chrono::Utc::now();
+    let mut output = format!("  {:36}  {:15}  FIRST PROMPT\n", "SESSION ID", "UPDATED");
+    for summary in summaries.iter().take(shown) {
+        let marker = if current
+            .as_ref()
+            .is_some_and(|session| session.id == summary.id)
+        {
+            '*'
+        } else {
+            ' '
+        };
+        let prompt = summary
+            .first_prompt
+            .as_deref()
+            .map(history_excerpt)
+            .unwrap_or_else(|| "(no turns)".into());
+        output.push_str(&format!(
+            "{marker} {:36}  {:15}  {prompt}\n",
+            summary.id,
+            relative_time(summary.updated_at, now)
+        ));
+    }
+    if !all && limit.is_none() && shown < total {
+        output.push_str(&format!(
+            "\nShowing {shown} of {total} sessions. Use --limit N or --all to show more.\n"
+        ));
+    }
+    Ok(output)
+}
+
+fn relative_time(
+    updated: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    let seconds = now.signed_duration_since(updated).num_seconds().max(0);
+    let (size, unit) = [
+        (365 * 86400, "year"),
+        (30 * 86400, "month"),
+        (7 * 86400, "week"),
+        (86400, "day"),
+        (3600, "hour"),
+        (60, "minute"),
+        (1, "second"),
+    ]
+    .into_iter()
+    .find(|(size, _)| seconds >= *size)
+    .unwrap_or((1, "second"));
+    let count = seconds / size;
+    format!("{count} {unit}{} ago", if count == 1 { "" } else { "s" })
 }
 
 async fn show(
@@ -419,6 +494,42 @@ mod tests {
             response: response.into(),
             messages: StoredHistory::default(),
         }
+    }
+
+    #[test]
+    fn relative_times_use_whole_units_and_clamp_future_dates() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        for (seconds, expected) in [
+            (-100, "0 seconds ago"),
+            (0, "0 seconds ago"),
+            (1, "1 second ago"),
+            (59, "59 seconds ago"),
+            (60, "1 minute ago"),
+            (119, "1 minute ago"),
+            (120, "2 minutes ago"),
+            (3599, "59 minutes ago"),
+            (3600, "1 hour ago"),
+            (86399, "23 hours ago"),
+            (86400, "1 day ago"),
+            (7 * 86400 - 1, "6 days ago"),
+            (7 * 86400, "1 week ago"),
+            (30 * 86400 - 1, "4 weeks ago"),
+            (30 * 86400, "1 month ago"),
+            (365 * 86400 - 1, "12 months ago"),
+            (365 * 86400, "1 year ago"),
+            (2 * 365 * 86400, "2 years ago"),
+        ] {
+            assert_eq!(
+                relative_time(now - chrono::Duration::seconds(seconds), now),
+                expected
+            );
+        }
+        assert_eq!(
+            relative_time(now - chrono::Duration::milliseconds(999), now),
+            "0 seconds ago"
+        );
     }
 
     #[test]
