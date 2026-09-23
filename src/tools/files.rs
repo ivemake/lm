@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use rig::schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::{event::EditSnapshot, sandbox::SandboxTurn};
@@ -8,12 +9,16 @@ const MAX_READ_LINES: usize = 2_000;
 const MAX_READ_BYTES: usize = 50 * 1024;
 const MAX_EDIT_BYTES: u64 = 32 * 1024 * 1024;
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[schemars(crate = "rig::schemars", deny_unknown_fields)]
 pub struct ReadArgs {
+    /// Relative or absolute file path
     pub path: String,
     #[serde(default = "default_offset")]
+    #[schemars(range(min = 1))]
     pub offset: usize,
     #[serde(default = "default_limit")]
+    #[schemars(range(min = 1, max = MAX_READ_LINES))]
     pub limit: usize,
 }
 
@@ -25,13 +30,15 @@ fn default_limit() -> usize {
     MAX_READ_LINES
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[schemars(crate = "rig::schemars", deny_unknown_fields)]
 pub struct WriteArgs {
     pub path: String,
     pub content: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[schemars(crate = "rig::schemars", deny_unknown_fields)]
 pub struct EditArgs {
     pub path: String,
     pub old_text: String,
