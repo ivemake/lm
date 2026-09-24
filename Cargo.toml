@@ -33,12 +33,6 @@ tokio = { version = "1.48.0", features = ["test-util"] }
 assert_cmd = "2.1.1"
 rig = { package = "rig-core", version = "=0.40.0", default-features = false, features = ["test-utils"] }
 
-[patch.crates-io]
-# rig-core enables futures-timer's WebAssembly dependencies even for native
-# resolution. The harness is Unix-only, so use the same crate without its
-# incompatible WebAssembly dependency graph.
-futures-timer = { path = "vendor/futures-timer" }
-
 [profile.release]
 lto = "fat"
 strip = true
