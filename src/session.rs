@@ -13,7 +13,7 @@ use crate::{
     config::Provider,
     context::Context,
     error::{Error, Result},
-    history::StoredHistory,
+    history::{HistoryDecoder, SCHEMA_VERSION, StoredHistory},
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -50,6 +50,7 @@ pub struct Session {
 
 #[derive(Clone, Debug)]
 pub struct SessionLog {
+    version: u32,
     pub id: String,
     pub created_at: String,
     pub turns: Vec<Turn>,
@@ -93,6 +94,12 @@ impl SessionWriteGuard {
 
     pub fn append(&self, turn: Turn) -> Result<()> {
         let mut log = self.load()?;
+        if log.version == 1 {
+            let mut decoder = HistoryDecoder::default();
+            for previous in &mut log.turns {
+                previous.messages = StoredHistory::encode(decoder.decode(&previous.messages)?)?;
+            }
+        }
         log.turns.push(turn);
         save_log(&self.0.session.log_path, &log)
     }
@@ -283,6 +290,7 @@ fn create_locked(context: &Context) -> Result<Session> {
         dir,
     };
     let log = SessionLog {
+        version: SCHEMA_VERSION,
         id,
         created_at: now(),
         turns: Vec::new(),
@@ -364,7 +372,7 @@ fn load_log(path: &Path) -> Result<SessionLog> {
             });
         }
     };
-    if version != 1 {
+    if version != 1 && version != SCHEMA_VERSION {
         return Err(Error::InvalidSession {
             path: path.to_path_buf(),
             message: format!("unsupported schema version {version}"),
@@ -373,7 +381,10 @@ fn load_log(path: &Path) -> Result<SessionLog> {
     let mut turns = Vec::new();
     for record in records.into_iter().skip(1) {
         match record {
-            Record::Turn { turn } => turns.push(turn),
+            Record::Turn { mut turn } => {
+                turn.messages.set_version(version);
+                turns.push(turn);
+            }
             Record::Session { .. } => {
                 return Err(Error::InvalidSession {
                     path: path.to_path_buf(),
@@ -383,6 +394,7 @@ fn load_log(path: &Path) -> Result<SessionLog> {
         }
     }
     Ok(SessionLog {
+        version,
         id,
         created_at,
         turns,
@@ -409,7 +421,7 @@ fn save_log(path: &Path, log: &SessionLog) -> Result<()> {
         write_record(
             &mut file,
             &Record::Session {
-                version: 1,
+                version: SCHEMA_VERSION,
                 id: log.id.clone(),
                 created_at: log.created_at.clone(),
             },
@@ -420,6 +432,9 @@ fn save_log(path: &Path, log: &SessionLog) -> Result<()> {
         }
         file.sync_all()
             .map_err(|error| Error::io("flush", &temporary, error))?;
+        if log.version == 1 {
+            backup_v1(path)?;
+        }
         std::fs::rename(&temporary, path).map_err(|error| Error::io("replace", path, error))?;
         if let Ok(directory) = File::open(parent) {
             let _ = directory.sync_all();
@@ -430,6 +445,31 @@ fn save_log(path: &Path, log: &SessionLog) -> Result<()> {
         let _ = std::fs::remove_file(&temporary);
     }
     result
+}
+
+/// Publish a private, complete backup without ever overwriting a previous one.
+/// Called under the exclusive session lock, after the replacement is flushed.
+fn backup_v1(path: &Path) -> Result<()> {
+    let parent = path.parent().expect("session log has a parent");
+    let backup = parent.join(format!("log.v1.{}.jsonl", Uuid::new_v4()));
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".backup.")
+        .tempfile_in(parent)
+        .map_err(|error| Error::io("create backup of", path, error))?;
+    let mut source = File::open(path).map_err(|error| Error::io("read", path, error))?;
+    std::io::copy(&mut source, &mut temporary)
+        .map_err(|error| Error::io("back up", path, error))?;
+    temporary
+        .as_file()
+        .sync_all()
+        .map_err(|error| Error::io("flush backup of", path, error))?;
+    temporary
+        .persist_noclobber(&backup)
+        .map_err(|error| Error::io("save backup of", path, error.error))?;
+    File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| Error::io("flush backup directory", parent, error))?;
+    Ok(())
 }
 
 fn write_record(file: &mut File, record: &Record, path: &Path) -> Result<()> {
@@ -546,6 +586,144 @@ mod tests {
         assert_eq!(turn["model"], "test-model");
     }
 
+    fn write_legacy_session(session: &Session, messages: serde_json::Value) -> String {
+        let header = serde_json::json!({
+            "type":"session", "version":1, "id":session.id, "created_at":"2026-01-01T00:00:00Z"
+        });
+        let turn = serde_json::json!({
+            "type":"turn", "started_at":"2026-01-01T00:00:01Z", "completed_at":"2026-01-01T00:00:02Z",
+            "provider":"openai", "model":"test-model", "prompt":"Read note.txt", "response":"Done.", "messages":messages
+        });
+        let contents = format!("{header}\n{turn}\n");
+        std::fs::write(&session.log_path, &contents).unwrap();
+        contents
+    }
+
+    fn next_turn() -> Turn {
+        Turn {
+            started_at: now(),
+            completed_at: now(),
+            provider: Provider::Openai,
+            model: "test-model".into(),
+            prompt: "next".into(),
+            response: "done".into(),
+            messages: StoredHistory::encode(vec![rig::completion::Message::user("next")]).unwrap(),
+        }
+    }
+
+    fn backups(session: &Session) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(&session.dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("log.v1.")
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn upgrades_only_on_successful_append_with_private_exact_backup() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let context = context::initialize(temp.path()).unwrap();
+        let cancellation = Cancellation::new();
+        let session = create_current(&context, &cancellation).await.unwrap();
+        let original = write_legacy_session(
+            &session,
+            serde_json::from_str(include_str!("../tests/fixtures/history-v1.json")).unwrap(),
+        );
+        let original_turn = {
+            let guard = session.lock_shared(&cancellation).await.unwrap();
+            let log = guard.load().unwrap();
+            assert_eq!(log.version, 1);
+            assert!(log.turns[0].messages.decode().is_ok());
+            log.turns[0].clone()
+        };
+        // Reading/decoding for --btw must neither migrate nor create a backup.
+        assert_eq!(
+            std::fs::read_to_string(&session.log_path).unwrap(),
+            original
+        );
+        assert!(backups(&session).is_empty());
+        let guard = session.lock_exclusive(&cancellation).await.unwrap();
+        guard.append(next_turn()).unwrap();
+        let loaded = guard.load().unwrap();
+        assert_eq!(loaded.version, SCHEMA_VERSION);
+        assert_eq!(loaded.id, session.id);
+        assert_eq!(loaded.created_at, "2026-01-01T00:00:00Z");
+        assert_eq!(loaded.turns.len(), 2);
+        let migrated = &loaded.turns[0];
+        assert_eq!(migrated.started_at, original_turn.started_at);
+        assert_eq!(migrated.completed_at, original_turn.completed_at);
+        assert_eq!(migrated.prompt, original_turn.prompt);
+        assert_eq!(migrated.response, original_turn.response);
+        assert_eq!(
+            migrated.messages.decode().unwrap(),
+            original_turn.messages.decode().unwrap()
+        );
+        let backups = backups(&session);
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read_to_string(&backups[0]).unwrap(), original);
+        assert_eq!(
+            std::fs::metadata(&backups[0]).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&session.log_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        guard.append(next_turn()).unwrap();
+        assert_eq!(guard.load().unwrap().turns.len(), 3);
+        assert_eq!(self::backups(&session), backups);
+    }
+
+    #[tokio::test]
+    async fn failed_history_upgrade_preserves_log_and_current_pointer() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let context = context::initialize(temp.path()).unwrap();
+        let cancellation = Cancellation::new();
+        let session = create_current(&context, &cancellation).await.unwrap();
+        let original = write_legacy_session(
+            &session,
+            serde_json::json!([
+                {"role":"assistant", "content":[{"text":"text", "function":{"name":"read","arguments":{}}}]}
+            ]),
+        );
+        let guard = session.lock_exclusive(&cancellation).await.unwrap();
+        assert!(guard.append(next_turn()).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&session.log_path).unwrap(),
+            original
+        );
+        assert_eq!(current(&context).unwrap().unwrap().id, session.id);
+        assert!(backups(&session).is_empty());
+        assert_eq!(std::fs::read_dir(&session.dir).unwrap().count(), 2); // log and lock
+    }
+
+    #[tokio::test]
+    async fn new_sessions_use_v2_and_unknown_versions_fail() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let context = context::initialize(temp.path()).unwrap();
+        let cancellation = Cancellation::new();
+        let session = create_current(&context, &cancellation).await.unwrap();
+        let guard = session.lock_exclusive(&cancellation).await.unwrap();
+        assert_eq!(guard.load().unwrap().version, SCHEMA_VERSION);
+        guard.append(next_turn()).unwrap();
+        assert!(backups(&session).is_empty());
+        let contents = std::fs::read_to_string(&session.log_path)
+            .unwrap()
+            .replacen("\"version\":2", "\"version\":999", 1);
+        std::fs::write(&session.log_path, contents).unwrap();
+        assert!(matches!(guard.load(), Err(Error::InvalidSession { .. })));
+    }
+
     #[tokio::test]
     async fn listing_and_switching_cancel_while_waiting_for_session_lock() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
@@ -586,6 +764,7 @@ mod tests {
         save_log(
             &session.log_path,
             &SessionLog {
+                version: SCHEMA_VERSION,
                 id: session.id.clone(),
                 created_at: "invalid".into(),
                 turns: Vec::new(),

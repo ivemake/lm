@@ -1,7 +1,8 @@
-use rig::{
-    agent::{AgentHook, Flow, HookContext, StepEvent, StepEventKind},
-    completion::CompletionModel,
-    tool::ToolOutcome,
+use rig::tool::ToolResult;
+use rig_agent::agent::{
+    AgentHook, CompletionCallAction, CompletionCallEvent, HookContext, InvalidToolCallAction,
+    InvalidToolCallContext, ModelTurnAction, ModelTurnFinished, ObservationAction, StepEventKind,
+    TextDelta, ToolCall, ToolCallAction, ToolResultAction, ToolResultEvent,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -20,54 +21,70 @@ impl Progress {
     }
 
     fn send(&self, event: ProgressEvent) {
-        // The renderer may already have gone away after an interrupt or output
-        // error. That must not change the outcome of the agent run.
+        // A closed renderer must not change the outcome of the agent run.
         let _ = self.sender.send(event);
     }
 }
 
-impl<M: CompletionModel> AgentHook<M> for Progress {
-    async fn on_event(&self, _context: &HookContext, event: StepEvent<'_, M>) -> Flow {
-        match event {
-            StepEvent::CompletionCall { .. } => self.send(ProgressEvent::CompletionCall),
-            StepEvent::TextDelta { delta, .. } => {
-                self.send(ProgressEvent::TextDelta(delta.to_owned()))
-            }
-            StepEvent::ModelTurnFinished { .. } => self.send(ProgressEvent::ModelTurnFinished),
-            StepEvent::ToolCall {
-                tool_name,
-                internal_call_id,
-                args,
-                ..
-            } => {
-                self.send(ProgressEvent::ToolCall {
-                    name: tool_name.to_owned(),
-                    internal_call_id: internal_call_id.to_owned(),
-                    args: args.to_owned(),
-                    edit_snapshot: None,
-                });
-            }
-            StepEvent::ToolResult {
-                tool_name,
-                internal_call_id,
-                args,
-                result,
-                outcome,
-                ..
-            } => self.send(ProgressEvent::ToolResult {
-                name: tool_name.to_owned(),
-                internal_call_id: internal_call_id.to_owned(),
-                args: args.to_owned(),
-                result: result.to_owned(),
-                outcome: classify(outcome),
-            }),
-            StepEvent::InvalidToolCall(context) => self.send(ProgressEvent::InvalidToolCall {
-                name: context.tool_name.clone(),
-                args: context.args.clone(),
-            }),
-            _ => {}
-        }
-        Flow::cont()
+impl AgentHook for Progress {
+    async fn on_completion_call(
+        &self,
+        _: &HookContext,
+        _: CompletionCallEvent<'_>,
+    ) -> CompletionCallAction {
+        self.send(ProgressEvent::CompletionCall);
+        CompletionCallAction::Continue
+    }
+
+    async fn on_text_delta(&self, _: &HookContext, event: TextDelta<'_>) -> ObservationAction {
+        self.send(ProgressEvent::TextDelta(event.delta.to_owned()));
+        ObservationAction::Continue
+    }
+
+    async fn on_model_turn_finished(
+        &self,
+        _: &HookContext,
+        _: ModelTurnFinished<'_>,
+    ) -> ModelTurnAction {
+        self.send(ProgressEvent::ModelTurnFinished);
+        ModelTurnAction::Continue
+    }
+
+    async fn on_tool_call(&self, _: &HookContext, event: ToolCall<'_>) -> ToolCallAction {
+        self.send(ProgressEvent::ToolCall {
+            name: event.tool_name.to_owned(),
+            internal_call_id: event.internal_call_id.to_owned(),
+            args: event.args.to_owned(),
+            edit_snapshot: None,
+        });
+        ToolCallAction::Run
+    }
+
+    async fn on_tool_result(
+        &self,
+        _: &HookContext,
+        event: ToolResultEvent<'_>,
+    ) -> ToolResultAction {
+        self.send(ProgressEvent::ToolResult {
+            name: event.tool_name.to_owned(),
+            internal_call_id: event.internal_call_id.to_owned(),
+            args: event.args.to_owned(),
+            result: event.presentation.render(),
+            outcome: classify(event.raw_result),
+        });
+        ToolResultAction::Keep
+    }
+
+    async fn on_invalid_tool_call(
+        &self,
+        _: &HookContext,
+        event: &InvalidToolCallContext,
+    ) -> Option<InvalidToolCallAction> {
+        self.send(ProgressEvent::InvalidToolCall {
+            name: event.tool_name.clone(),
+            args: event.args.clone(),
+        });
+        None
     }
 
     fn observes(&self, kind: StepEventKind) -> bool {
@@ -83,18 +100,43 @@ impl<M: CompletionModel> AgentHook<M> for Progress {
     }
 }
 
-fn classify(outcome: &ToolOutcome) -> Outcome {
-    match outcome {
-        ToolOutcome::Success => Outcome::Success,
-        ToolOutcome::Error(failure) => Outcome::Failure {
-            kind: failure.kind.as_str().to_owned(),
-            message: failure.message.clone(),
-        },
-        ToolOutcome::Skipped => Outcome::Skipped,
-        ToolOutcome::Denied => Outcome::Denied,
-        _ => Outcome::Failure {
-            kind: "unknown".to_owned(),
-            message: "unknown tool outcome".to_owned(),
-        },
+fn classify(result: &ToolResult) -> Outcome {
+    if let Some(error) = result.error() {
+        Outcome::Failure {
+            kind: error.kind().as_str().to_owned(),
+            message: error.message().to_owned(),
+        }
+    } else if result.is_refused() {
+        Outcome::Denied
+    } else if result.is_skipped() {
+        Outcome::Skipped
+    } else {
+        Outcome::Success
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rig::tool::{ToolExecutionError, ToolOutput};
+
+    #[test]
+    fn structured_tool_dispositions_remain_distinct() {
+        assert_eq!(
+            classify(&ToolResult::success(ToolOutput::text("done"))),
+            Outcome::Success
+        );
+        assert_eq!(classify(&ToolResult::skipped("skip")), Outcome::Skipped);
+        assert_eq!(
+            classify(&ToolResult::failed(ToolExecutionError::refused("no"))),
+            Outcome::Denied
+        );
+        assert_eq!(
+            classify(&ToolResult::failed(ToolExecutionError::other("failed"))),
+            Outcome::Failure {
+                kind: "other".into(),
+                message: "failed".into(),
+            }
+        );
     }
 }

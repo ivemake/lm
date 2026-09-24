@@ -220,15 +220,15 @@ impl SandboxTurn {
         })?;
         let mut startup = StartupSandbox(Some(sandbox));
         let sandbox = startup.0.as_ref().expect("startup owns sandbox");
-        if let Some(forwards) = &mut forwards {
-            if let Err(error) = forwards.start_guest(sandbox, remote_ports).await {
-                forwards.shutdown().await;
-                if let Err(cleanup) = sandbox.stop_with_timeout(CLEANUP_TIMEOUT).await {
-                    eprintln!("warning: stop sandbox after forwarding failure: {cleanup}");
-                }
-                startup.0.take();
-                return Err(Error::Sandbox(error));
+        if let Some(forwards) = &mut forwards
+            && let Err(error) = forwards.start_guest(sandbox, remote_ports).await
+        {
+            forwards.shutdown().await;
+            if let Err(cleanup) = sandbox.stop_with_timeout(CLEANUP_TIMEOUT).await {
+                eprintln!("warning: stop sandbox after forwarding failure: {cleanup}");
             }
+            startup.0.take();
+            return Err(Error::Sandbox(error));
         }
         let sandbox = startup.0.take().expect("startup owns sandbox");
         Ok(Self {

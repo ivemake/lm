@@ -1,7 +1,8 @@
 pub mod bash;
 pub mod files;
 
-use rig::tool::{Tool, ToolDyn};
+use rig::tool::{PortableTool, ToolExecutionError};
+use rig_agent::tool::ToolSet;
 use tokio::sync::mpsc::UnboundedSender;
 
 use self::{
@@ -10,18 +11,14 @@ use self::{
 };
 use crate::{event::ProgressEvent, sandbox::SandboxTurn};
 
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub struct ToolError(String);
-
 #[derive(Clone)]
 struct ReadTool {
     sandbox: SandboxTurn,
 }
 
-impl Tool for ReadTool {
+impl PortableTool for ReadTool {
     const NAME: &'static str = "read";
-    type Error = ToolError;
+    type Error = ToolExecutionError;
     type Args = ReadArgs;
     type Output = String;
 
@@ -34,7 +31,9 @@ impl Tool for ReadTool {
     }
 
     async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
-        files::read(&self.sandbox, args).await.map_err(ToolError)
+        files::read(&self.sandbox, args)
+            .await
+            .map_err(ToolExecutionError::other)
     }
 }
 
@@ -43,9 +42,9 @@ struct WriteTool {
     sandbox: SandboxTurn,
 }
 
-impl Tool for WriteTool {
+impl PortableTool for WriteTool {
     const NAME: &'static str = "write";
-    type Error = ToolError;
+    type Error = ToolExecutionError;
     type Args = WriteArgs;
     type Output = String;
 
@@ -58,7 +57,9 @@ impl Tool for WriteTool {
     }
 
     async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
-        files::write(&self.sandbox, args).await.map_err(ToolError)
+        files::write(&self.sandbox, args)
+            .await
+            .map_err(ToolExecutionError::other)
     }
 }
 
@@ -68,9 +69,9 @@ struct EditTool {
     progress: UnboundedSender<ProgressEvent>,
 }
 
-impl Tool for EditTool {
+impl PortableTool for EditTool {
     const NAME: &'static str = "edit";
-    type Error = ToolError;
+    type Error = ToolExecutionError;
     type Args = EditArgs;
     type Output = String;
 
@@ -85,7 +86,7 @@ impl Tool for EditTool {
     async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
         let (result, snapshot) = files::edit_with_snapshot(&self.sandbox, args)
             .await
-            .map_err(ToolError)?;
+            .map_err(ToolExecutionError::other)?;
         let _ = self.progress.send(ProgressEvent::EditPreview(snapshot));
         Ok(result)
     }
@@ -97,9 +98,9 @@ struct BashTool {
     progress: UnboundedSender<ProgressEvent>,
 }
 
-impl Tool for BashTool {
+impl PortableTool for BashTool {
     const NAME: &'static str = "bash";
-    type Error = ToolError;
+    type Error = ToolExecutionError;
     type Args = BashArgs;
     type Output = String;
 
@@ -114,31 +115,29 @@ impl Tool for BashTool {
     async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
         run_bash(&self.sandbox, args, Some(&self.progress))
             .await
-            .map_err(ToolError)
+            .map_err(ToolExecutionError::other)
     }
 }
 
-pub fn default_tools(
-    sandbox: SandboxTurn,
-    progress: UnboundedSender<ProgressEvent>,
-) -> Vec<Box<dyn ToolDyn>> {
-    vec![
-        Box::new(ReadTool {
-            sandbox: sandbox.clone(),
-        }),
-        Box::new(WriteTool {
-            sandbox: sandbox.clone(),
-        }),
-        Box::new(EditTool {
-            sandbox: sandbox.clone(),
-            progress: progress.clone(),
-        }),
-        Box::new(BashTool { sandbox, progress }),
-    ]
+pub fn default_tools(sandbox: SandboxTurn, progress: UnboundedSender<ProgressEvent>) -> ToolSet {
+    let mut tools = ToolSet::default();
+    tools.add_tool(ReadTool {
+        sandbox: sandbox.clone(),
+    });
+    tools.add_tool(WriteTool {
+        sandbox: sandbox.clone(),
+    });
+    tools.add_tool(EditTool {
+        sandbox: sandbox.clone(),
+        progress: progress.clone(),
+    });
+    tools.add_tool(BashTool { sandbox, progress });
+    tools
 }
 
 #[cfg(test)]
 mod tests {
+    use rig_agent::tool::ToolContext;
     use serde_json::json;
 
     use super::*;
@@ -158,10 +157,11 @@ mod tests {
             ),
             ("bash", vec!["command"], vec!["command", "timeout_seconds"]),
         ];
-        assert_eq!(tools.len(), expected.len());
-        for (tool, (name, required, fields)) in tools.iter().zip(expected) {
-            assert_eq!(tool.name(), name);
-            let schema = tool.parameters();
+        let definitions = tools.get_tool_definitions();
+        assert_eq!(definitions.len(), expected.len());
+        for (tool, (name, required, fields)) in definitions.iter().zip(expected) {
+            assert_eq!(tool.name, name);
+            let schema = &tool.parameters;
             assert_eq!(schema["type"], "object");
             assert_eq!(schema["additionalProperties"], false);
             assert_eq!(schema["required"], json!(required));
@@ -175,12 +175,12 @@ mod tests {
                 assert_eq!(properties[field]["type"], expected_type, "{name}.{field}");
             }
         }
-        let read = tools[0].parameters();
+        let read = &definitions[0].parameters;
         assert_eq!(
             read["properties"]["path"]["description"],
             "Relative or absolute file path"
         );
-        let bash = tools[3].parameters();
+        let bash = &definitions[3].parameters;
         for (schema, field, default, maximum) in [
             (&read, "offset", 1, None),
             (&read, "limit", 2000, Some(2000.0)),
@@ -210,6 +210,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tool_errors_keep_actionable_model_feedback() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        std::fs::write(temp.path().join("file"), "original").unwrap();
+        let (progress, _) = tokio::sync::mpsc::unbounded_channel();
+        let tools = default_tools(SandboxTurn::for_test(temp.path()), progress);
+        let mut context = ToolContext::default();
+        let result = tools
+            .execute(
+                "edit",
+                json!({
+                    "path":"file", "old_text":"not present", "new_text":"new"
+                })
+                .to_string(),
+                &mut context,
+            )
+            .await;
+        assert!(result.is_error());
+        let feedback = result.output().as_text().unwrap();
+        assert!(feedback.contains("old_text"), "{feedback}");
+        assert_eq!(feedback, result.error().unwrap().message());
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("file")).unwrap(),
+            "original"
+        );
+        let invalid = tools.execute("read", "{}", &mut context).await;
+        assert!(invalid.is_error());
+        assert!(invalid.output().as_text().unwrap().contains("path"));
+    }
+
+    #[tokio::test]
     async fn registered_tools_preserve_execution_and_progress() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         let (progress, mut events) = tokio::sync::mpsc::unbounded_channel();
@@ -217,29 +247,48 @@ mod tests {
             SandboxTurn::for_test_with_allow_writes(temp.path(), true),
             progress,
         );
-        tools[1]
-            .call(json!({"path": "file", "content": "old"}).to_string())
-            .await
-            .unwrap();
-        tools[2]
-            .call(json!({"path": "file", "old_text": "old", "new_text": "new"}).to_string())
-            .await
-            .unwrap();
+        let mut context = ToolContext::default();
+        assert!(
+            tools
+                .execute(
+                    "write",
+                    json!({"path": "file", "content": "old"}).to_string(),
+                    &mut context
+                )
+                .await
+                .is_success()
+        );
+        assert!(
+            tools
+                .execute(
+                    "edit",
+                    json!({"path": "file", "old_text": "old", "new_text": "new"}).to_string(),
+                    &mut context
+                )
+                .await
+                .is_success()
+        );
         assert!(matches!(
             events.try_recv().unwrap(),
             ProgressEvent::EditPreview(_)
         ));
         assert_eq!(
-            tools[0]
-                .call(json!({"path": "file"}).to_string())
+            tools
+                .execute("read", json!({"path": "file"}).to_string(), &mut context)
                 .await
-                .unwrap(),
-            "new"
+                .output()
+                .as_text(),
+            Some("new")
         );
-        let output = tools[3]
-            .call(json!({"command": "printf hello"}).to_string())
-            .await
-            .unwrap();
+        let result = tools
+            .execute(
+                "bash",
+                json!({"command": "printf hello"}).to_string(),
+                &mut context,
+            )
+            .await;
+        assert!(result.is_success());
+        let output = result.output().as_text().unwrap();
         assert!(output.contains("status: 0"));
         assert!(output.contains("hello"));
         let mut finished = false;

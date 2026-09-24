@@ -3,11 +3,14 @@ use std::{collections::HashMap, time::Duration};
 
 use futures::StreamExt;
 use rig::{
-    completion::{CompletionError, CompletionModel, CompletionRequest, CompletionResponse},
+    completion::{
+        CompletionError, CompletionModel, CompletionRequest, CompletionResponse,
+        ProviderCapabilities,
+    },
     message::AssistantContent,
     streaming::{
-        RawStreamingChoice, RawStreamingToolCall, StreamedAssistantContent,
-        StreamingCompletionResponse,
+        MintKind, RawStreamingChoice, RawStreamingToolCall, StreamedAssistantContent,
+        StreamingCompletionResponse, SyntheticIds, WireId,
     },
 };
 use tokio::sync::mpsc::UnboundedSender;
@@ -55,22 +58,14 @@ impl Backoff {
 }
 
 impl<M: CompletionModel + 'static> CompletionModel for RetryingModel<M> {
-    type Response = M::Response;
-    type StreamingResponse = M::StreamingResponse;
-    type Client = (M::Client, UnboundedSender<ProgressEvent>);
-
-    fn make(client: &Self::Client, model: impl Into<String>) -> Self {
-        Self::new(M::make(&client.0, model), client.1.clone())
-    }
-
-    fn composes_native_output_with_tools(&self) -> bool {
-        self.inner.composes_native_output_with_tools()
+    fn capabilities(&self) -> ProviderCapabilities {
+        self.inner.capabilities()
     }
 
     async fn completion(
         &self,
         request: CompletionRequest,
-    ) -> Result<CompletionResponse<Self::Response>, CompletionError> {
+    ) -> Result<CompletionResponse, CompletionError> {
         let mut backoff = Backoff::default();
         loop {
             match self.inner.completion(request.clone()).await {
@@ -83,7 +78,7 @@ impl<M: CompletionModel + 'static> CompletionModel for RetryingModel<M> {
     async fn stream(
         &self,
         request: CompletionRequest,
-    ) -> Result<StreamingCompletionResponse<Self::StreamingResponse>, CompletionError> {
+    ) -> Result<StreamingCompletionResponse, CompletionError> {
         let mut backoff = Backoff::default();
         loop {
             match self.buffered_stream(request.clone()).await {
@@ -98,8 +93,9 @@ impl<M: CompletionModel + 'static> RetryingModel<M> {
     async fn buffered_stream(
         &self,
         request: CompletionRequest,
-    ) -> Result<StreamingCompletionResponse<M::StreamingResponse>, CompletionError> {
+    ) -> Result<StreamingCompletionResponse, CompletionError> {
         let mut response = self.inner.stream(request).await?;
+        let provider = response.provider().to_owned();
         let mut call_ids = HashMap::new();
         let mut items = Vec::new();
         while let Some(item) = response.next().await {
@@ -121,21 +117,33 @@ impl<M: CompletionModel + 'static> RetryingModel<M> {
         })?;
         // Reconstruct from the aggregated choice, rather than text deltas, to retain
         // provider metadata, encrypted reasoning, and tool-call signatures.
+        let mut ids = SyntheticIds::new(MintKind::Block);
         for content in response.choice {
+            let id = ids.mint();
             match content {
                 AssistantContent::Text(text) => {
                     items.push(RawStreamingChoice::TextStart {
+                        id: id.clone(),
                         additional_params: text.additional_params,
                     });
                     items.push(RawStreamingChoice::Message(text.text));
+                    items.push(RawStreamingChoice::TextEnd { id });
                 }
                 AssistantContent::ToolCall(call) => {
+                    let (tool_id, call_id) = match call.provider {
+                        Some(provider) => match provider.item_id {
+                            Some(item_id) => (WireId::new(item_id), Some(provider.call_id)),
+                            None => (WireId::new(provider.call_id), None),
+                        },
+                        None => (None, None),
+                    };
                     items.push(RawStreamingChoice::ToolCall(RawStreamingToolCall {
                         internal_call_id: call_ids
                             .remove(&call.id)
-                            .unwrap_or_else(|| call.id.clone()),
-                        id: call.id,
-                        call_id: call.call_id,
+                            .unwrap_or_else(|| call.id.to_string()),
+                        id,
+                        tool_id,
+                        call_id,
                         name: call.function.name,
                         arguments: call.function.arguments,
                         signature: call.signature,
@@ -143,12 +151,16 @@ impl<M: CompletionModel + 'static> RetryingModel<M> {
                     }));
                 }
                 AssistantContent::Reasoning(reasoning) => {
-                    for content in reasoning.content {
-                        items.push(RawStreamingChoice::Reasoning {
-                            id: reasoning.id.clone(),
-                            content,
-                        });
-                    }
+                    items.push(RawStreamingChoice::ReasoningStart {
+                        id: id.clone(),
+                        provider_id: reasoning.id.clone().and_then(WireId::new),
+                    });
+                    items.push(RawStreamingChoice::ReasoningEnd {
+                        id,
+                        reasoning: Some(reasoning),
+                        signature: None,
+                        wire_sent: true,
+                    });
                 }
                 _ => {
                     return Err(CompletionError::ResponseError(
@@ -161,9 +173,10 @@ impl<M: CompletionModel + 'static> RetryingModel<M> {
             items.push(RawStreamingChoice::MessageId(id));
         }
         items.push(RawStreamingChoice::FinalResponse(final_response));
-        Ok(StreamingCompletionResponse::stream(Box::pin(
-            futures::stream::iter(items.into_iter().map(Ok)),
-        )))
+        Ok(StreamingCompletionResponse::stream(
+            provider,
+            Box::pin(futures::stream::iter(items.into_iter().map(Ok))),
+        ))
     }
 }
 
@@ -171,7 +184,6 @@ impl<M: CompletionModel + 'static> RetryingModel<M> {
 mod tests {
     use super::*;
     use rig::{
-        OneOrMany,
         message::Message,
         test_utils::{MockCompletionModel, MockStreamEvent, MockTurn},
     };
@@ -180,7 +192,7 @@ mod tests {
         CompletionRequest {
             model: None,
             preamble: None,
-            chat_history: OneOrMany::one(Message::user("hello")),
+            chat_history: vec![Message::user("hello")],
             documents: Vec::new(),
             tools: Vec::new(),
             temperature: None,
@@ -188,6 +200,7 @@ mod tests {
             tool_choice: None,
             additional_params: None,
             output_schema: None,
+            record_telemetry_content: false,
         }
     }
 
@@ -197,7 +210,7 @@ mod tests {
         // Normal EOF without a final response must also be retried.
         turns.push(vec![MockStreamEvent::text("incomplete")]);
         turns.push(vec![
-            MockStreamEvent::text_start(Some(serde_json::json!({"source": "test"}))),
+            MockStreamEvent::text_start("msg-1", Some(serde_json::json!({"source": "test"}))),
             MockStreamEvent::text("done"),
             MockStreamEvent::MessageId("message-1".into()),
             MockStreamEvent::final_response_with_total_tokens(42),
@@ -212,13 +225,13 @@ mod tests {
         assert_eq!(inner.requests().len(), 602);
         assert_eq!(response.message_id.as_deref(), Some("message-1"));
         assert_eq!(response.usage().total_tokens, 42);
-        let AssistantContent::Text(text) = response.choice.first() else {
+        let Some(AssistantContent::Text(text)) = response.choice.first() else {
             panic!("expected text")
         };
         assert_eq!(text.text, "done");
         assert_eq!(
-            text.additional_params,
-            Some(serde_json::json!({"source": "test"}))
+            serde_json::to_value(&text.additional_params).unwrap(),
+            serde_json::json!({"source": "test"})
         );
         let notices: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
         assert_eq!(notices.len(), 601);
@@ -242,12 +255,15 @@ mod tests {
         use rig::message::ReasoningContent;
         let events = vec![
             MockStreamEvent::Reasoning {
-                id: Some("reasoning-1".into()),
+                id: "rs_1".into(),
                 content: ReasoningContent::Encrypted("opaque payload".into()),
             },
-            MockStreamEvent::text_start(Some(serde_json::json!({"phase": "commentary"}))),
+            MockStreamEvent::text_start("msg-1", Some(serde_json::json!({"phase": "commentary"}))),
             MockStreamEvent::text("first block"),
-            MockStreamEvent::text_start(Some(serde_json::json!({"phase": "final_answer"}))),
+            MockStreamEvent::text_start(
+                "msg-2",
+                Some(serde_json::json!({"phase": "final_answer"})),
+            ),
             MockStreamEvent::text("second block"),
             MockStreamEvent::ToolCall {
                 id: "tool-1".into(),
@@ -273,6 +289,130 @@ mod tests {
         }
         assert_eq!(actual.choice, expected.choice);
         assert_eq!(actual.usage(), expected.usage());
+    }
+
+    #[derive(Clone)]
+    struct RawModel(Vec<RawStreamingChoice>);
+
+    impl CompletionModel for RawModel {
+        async fn completion(
+            &self,
+            _: CompletionRequest,
+        ) -> Result<CompletionResponse, CompletionError> {
+            Err(CompletionError::ResponseError("stream-only fixture".into()))
+        }
+
+        async fn stream(
+            &self,
+            _: CompletionRequest,
+        ) -> Result<StreamingCompletionResponse, CompletionError> {
+            Ok(StreamingCompletionResponse::stream(
+                "openai",
+                Box::pin(futures::stream::iter(self.0.clone().into_iter().map(Ok))),
+            ))
+        }
+
+        fn capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities::new().with_native_output_tool_composition(true)
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_preserves_lifecycle_signatures_and_terminal_metadata() {
+        use rig::{
+            completion::{FinishReason, Usage},
+            message::{Reasoning, ReasoningContent},
+            streaming::StreamFinal,
+        };
+        let mut terminal =
+            StreamFinal::new("openai", Usage::new()).with_finish_reason(FinishReason::ToolCalls);
+        terminal.usage.total_tokens = 37;
+        terminal.response_id = Some("resp_1".into());
+        terminal.provider_request_id = Some("request_1".into());
+        terminal.model = Some("test-model".into());
+        terminal.raw = serde_json::json!({"provider_specific":"terminal-value"});
+        let reasoning = Reasoning {
+            id: Some("rs_1".into()),
+            content: vec![
+                ReasoningContent::Text {
+                    text: "thinking".into(),
+                    signature: Some("signed".into()),
+                },
+                ReasoningContent::Encrypted("encrypted".into()),
+            ],
+        };
+        let call =
+            RawStreamingToolCall::new("fc_1", "read".into(), serde_json::json!({"path":"file"}))
+                .with_call_id("call_1".into())
+                .with_signature(Some("tool-signature".into()))
+                .with_additional_params(Some(serde_json::json!({"opaque":true})));
+        let internal_id = call.internal_call_id.clone();
+        let model = RawModel(vec![
+            RawStreamingChoice::ReasoningStart {
+                id: "rs_1".into(),
+                provider_id: WireId::new("rs_1"),
+            },
+            RawStreamingChoice::ReasoningEnd {
+                id: "rs_1".into(),
+                reasoning: Some(reasoning),
+                signature: None,
+                wire_sent: true,
+            },
+            RawStreamingChoice::TextStart {
+                id: "text-a".into(),
+                additional_params: None,
+            },
+            RawStreamingChoice::Message("first".into()),
+            RawStreamingChoice::TextEnd {
+                id: "text-a".into(),
+            },
+            RawStreamingChoice::TextStart {
+                id: "text-b".into(),
+                additional_params: None,
+            },
+            RawStreamingChoice::Message("second".into()),
+            RawStreamingChoice::TextEnd {
+                id: "text-b".into(),
+            },
+            RawStreamingChoice::ToolCall(call),
+            RawStreamingChoice::Unknown(serde_json::json!({"unmodeled":"payload"}).into()),
+            RawStreamingChoice::MessageId("msg_1".into()),
+            RawStreamingChoice::FinalResponse(terminal.clone()),
+        ]);
+        let mut expected = model.stream(request()).await.unwrap();
+        while let Some(item) = expected.next().await {
+            item.unwrap();
+        }
+        let (sender, _) = tokio::sync::mpsc::unbounded_channel();
+        let wrapped = RetryingModel::new(model, sender);
+        assert!(wrapped.capabilities().composes_native_output_with_tools);
+        let mut actual = wrapped.stream(request()).await.unwrap();
+        let mut seen_unknown = false;
+        let mut seen_call = false;
+        while let Some(item) = actual.next().await {
+            match item.unwrap() {
+                StreamedAssistantContent::ToolCall {
+                    internal_call_id, ..
+                } => {
+                    assert_eq!(internal_call_id, internal_id);
+                    seen_call = true;
+                }
+                StreamedAssistantContent::Unknown(value) => {
+                    assert_eq!(value.value(), &serde_json::json!({"unmodeled":"payload"}));
+                    seen_unknown = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(seen_call && seen_unknown);
+        assert_eq!(actual.choice, expected.choice);
+        assert_eq!(actual.choice.len(), 4);
+        assert_eq!(actual.provider(), "openai");
+        assert_eq!(actual.identity(), expected.identity());
+        assert_eq!(
+            serde_json::to_value(actual.response.unwrap()).unwrap(),
+            serde_json::to_value(terminal).unwrap()
+        );
     }
 
     #[tokio::test(start_paused = true)]

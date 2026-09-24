@@ -2,10 +2,13 @@ use std::path::Path;
 
 use futures::StreamExt;
 use rig::{
-    agent::{AgentBuilder, MultiTurnStreamItem},
     client::{CompletionClient, ProviderClient},
     completion::{CompletionModel, Message},
     providers::{chatgpt, openai},
+};
+use rig_agent::{
+    agent::{AgentBuilder, MultiTurnStreamItem},
+    tool::server::ToolServer,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -164,10 +167,14 @@ where
     M: CompletionModel + 'static,
 {
     let model = crate::retry::RetryingModel::new(model, progress.clone());
+    let tool_server = ToolServer::new().run();
+    tool_server
+        .append_toolset(tools::default_tools(sandbox.clone(), progress.clone()))
+        .await;
     let mut builder = AgentBuilder::new(model)
         .name("lm")
         .preamble(&preamble(sandbox.allow_writes()))
-        .tools(tools::default_tools(sandbox.clone(), progress.clone()))
+        .tool_server_handle(tool_server)
         .default_max_turns(MAX_TURNS)
         .add_hook(Progress::new(progress));
     if let Some(effort) = effort {
@@ -227,12 +234,8 @@ mod tests {
             ],
             vec![
                 MockStreamEvent::text("I'll read the note first.\n"),
-                MockStreamEvent::tool_call_name_delta("call-1", "item-1", "read"),
-                MockStreamEvent::tool_call_arguments_delta(
-                    "call-1",
-                    "item-1",
-                    r#"{"path":"note.txt"}"#,
-                ),
+                MockStreamEvent::tool_call_name_delta("call-1", "read"),
+                MockStreamEvent::tool_call_arguments_delta("call-1", r#"{"path":"note.txt"}"#),
                 MockStreamEvent::tool_call(
                     "call-1",
                     "read",
@@ -276,7 +279,7 @@ mod tests {
         assert_eq!(serialized[1], serialized[2]);
         assert_eq!(serialized[3], serialized[4]);
         assert!(request_log.requests().iter().all(|request| {
-            request.chat_history.iter().next() == Some(&Message::system(preamble(false)))
+            request.chat_history.first() == Some(&Message::system(preamble(false)))
         }));
         assert!(!outcome.messages.values().is_empty());
         let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
@@ -299,10 +302,49 @@ mod tests {
             .collect();
         assert_eq!(delays, [1, 2, 1]);
         assert!(
-            !serde_json::to_string(outcome.messages.values())
+            !serde_json::to_string(&outcome.messages.values())
                 .unwrap()
                 .contains("failed-call")
         );
+    }
+
+    #[tokio::test]
+    async fn resumes_legacy_history_without_persisting_it_twice() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let mut stored = StoredHistory::from_values(
+            serde_json::from_str(include_str!("../tests/fixtures/history-v1.json")).unwrap(),
+        );
+        stored.set_version(1);
+        let history = stored.decode().unwrap();
+        let model = MockCompletionModel::from_stream_turns([vec![
+            MockStreamEvent::text("Next response."),
+            MockStreamEvent::final_response_with_total_tokens(0),
+        ]]);
+        let request_log = model.clone();
+        let (progress, _) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = run_with_model(
+            model,
+            SandboxTurn::for_test(temp.path()),
+            None,
+            history.clone(),
+            "Next prompt",
+            progress,
+        )
+        .await
+        .unwrap();
+        let requests = request_log.requests();
+        assert_eq!(
+            &requests[0].chat_history[1..1 + history.len()],
+            history.as_slice()
+        );
+        assert_eq!(
+            requests[0].chat_history.last(),
+            Some(&Message::user("Next prompt"))
+        );
+        let new_messages = outcome.messages.decode().unwrap();
+        assert_eq!(new_messages.len(), 2);
+        assert_eq!(new_messages[0], Message::user("Next prompt"));
+        assert_eq!(outcome.output, "Next response.");
     }
 
     #[tokio::test]
@@ -326,7 +368,7 @@ mod tests {
         .unwrap();
         assert_eq!(request_log.requests()[0].additional_params, None);
         assert_eq!(
-            request_log.requests()[0].chat_history.iter().next(),
+            request_log.requests()[0].chat_history.first(),
             Some(&Message::system(PREAMBLE))
         );
     }

@@ -9,9 +9,51 @@ It is written in Rust and uses [Rig](https://github.com/0xPlaygrounds/rig) for m
 Rust 1.94 or newer is required.
 
 ```sh
-cargo build --release
+cargo build --locked --release
 install -m 755 target/release/lm ~/.local/bin/lm
 ```
+
+On Debian/Ubuntu, the native build prerequisites include:
+
+```sh
+sudo apt-get install build-essential pkg-config libcap-ng-dev
+```
+
+Microsandbox is built with local VM, networking, and runtime-download support
+only; cloud and OS-keyring support are disabled. Its build script installs the
+matching `msb` executable and firmware library under `$MSB_HOME` (by default
+`~/.microsandbox`). A first build may download these artifacts. An offline build
+needs the matching runtime pair provisioned ahead of time; `--locked` locks Cargo
+dependencies, not these external downloads. When deploying to another machine,
+provision the matching Microsandbox runtime there too. D-Bus/keyring development
+packages are not required by this build.
+
+### Development checks
+
+```sh
+cargo fmt --check
+cargo check --locked --all-targets
+cargo test --locked --all-targets
+cargo clippy --locked --all-targets -- -D warnings
+cargo +1.94.0 test --locked --all-targets
+cargo audit
+```
+
+The ordinary tests use mocks/host fixtures and need no provider credentials or
+hardware virtualization. Real-microVM tests are ignored by default; run them on
+a supported host with access to the OCI registry and a forwarding-capable image:
+
+```sh
+LM_FORWARD_TEST_IMAGE=your-forwarding-image:tag \
+  cargo test --locked real_microvm_ -- --ignored --test-threads=1
+```
+
+Rig's core and agent runtime are pinned together because its serialized message
+format is part of session persistence. Microsandbox is pinned because its SDK
+and downloaded runtime must be tested together. Review upstream changes before
+moving these pins. The current dependency audit reports an unmaintained
+`bincode` transitive dependency (RUSTSEC-2025-0141) through Microsandbox; it cannot
+be replaced independently without an upstream serialization/runtime change.
 
 ## Configure
 
@@ -316,6 +358,25 @@ The model selection is resolved from project-over-global configuration on every 
 
 Session updates are locked and atomically replaced. Assistant text is displayed after each successful model response, before required persistence completes. A newly selected session remains current if its invocation fails or is interrupted, but no failed turn is appended.
 
+### Session format upgrades
+
+New sessions use schema version 2 (Rig 0.42 message encoding). Schema-v1 sessions
+remain readable and resumable: legacy tool identities, provider metadata, and
+reasoning are converted in memory. Status, history, show, listing, switching,
+and `--btw` never rewrite the log to upgrade it.
+
+The first successful persisted turn upgrades an old session under its exclusive
+lock. Before atomically replacing `log.jsonl`, lm saves an exact, private
+(mode `0600`) backup named `log.v1.<UUID>.jsonl` in that session's directory.
+Session identity, timestamps, completed-turn order, prompts, and responses are
+preserved. Ambiguous history or metadata that cannot be preserved causes an
+error rather than silent data loss; the old log remains intact. Backups are not
+automatically deleted.
+
+Older lm versions cannot read schema v2. To roll back, stop all invocations and
+restore the v1 backup as `log.jsonl`; this discards turns added since the upgrade,
+so save the v2 log separately first.
+
 ### LLM request retries
 
 Both OpenAI and Codex retry failed LLM requests within the same agent run, including the initial request and requests after tool execution. Retries preserve the request history and existing sandbox; completed tools are not replayed. Request retries do not consume the agent's model-turn budget.
@@ -360,5 +421,5 @@ Sandbox startup, image, mount, and network-policy errors fail the invocation wit
 - Unix is required for session symlinks and advisory locks.
 - Microsandbox requires its local hardware-virtualization backend: Linux with KVM or macOS on Apple Silicon. Cloud backend profiles are rejected because lm requires a local host-workspace mount. The first use may need to pull the configured OCI image.
 - Session history is unbounded and may eventually exceed a model's context window.
-- Rig message serialization is part of the log format, so `rig-core` is pinned while schema version 1 is in use.
+- Rig message serialization is part of the log format; `rig-core` and `rig-agent` remain pinned, with explicit schema-v1-to-v2 compatibility.
 - Codex OAuth currently supports file credentials and device login, not Codex keyring storage.
