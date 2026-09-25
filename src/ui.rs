@@ -62,6 +62,8 @@ pub struct Ui<O: Write, E: Write> {
     stdout: O,
     stderr: E,
     stderr_is_tty: bool,
+    /// `Some` enables terminal Markdown and buffers the current model turn.
+    pending_markdown: Option<String>,
     width: usize,
     spinner_visible: bool,
     spinner_frame: usize,
@@ -94,10 +96,22 @@ impl<O: Write, E: Write> Drop for Redraw<'_, O, E> {
 
 impl<O: Write, E: Write> Ui<O, E> {
     pub fn new(stdout: O, stderr: E, stderr_is_tty: bool, width: usize) -> Self {
+        Self::with_markdown(stdout, stderr, stderr_is_tty, false, width)
+    }
+
+    /// Construct a UI that renders assistant Markdown on an interactive stdout.
+    pub(crate) fn with_markdown(
+        stdout: O,
+        stderr: E,
+        stderr_is_tty: bool,
+        markdown_output: bool,
+        width: usize,
+    ) -> Self {
         Self {
             stdout,
             stderr,
             stderr_is_tty,
+            pending_markdown: markdown_output.then(String::new),
             width: width.max(12),
             spinner_visible: false,
             spinner_frame: 0,
@@ -163,10 +177,14 @@ impl<O: Write, E: Write> Ui<O, E> {
                 if !delta.is_empty() {
                     self.abandon_active_bash()?;
                     self.stop_spinner()?;
-                    self.stdout.write_all(delta.as_bytes())?;
-                    self.stdout.flush()?;
+                    if let Some(markdown) = &mut self.pending_markdown {
+                        markdown.push_str(&delta);
+                    } else {
+                        self.stdout.write_all(delta.as_bytes())?;
+                        self.stdout.flush()?;
+                        self.stdout_ends_with_newline = delta.ends_with('\n');
+                    }
                     self.turn_had_text = true;
-                    self.stdout_ends_with_newline = delta.ends_with('\n');
                 }
             }
             UiEvent::ModelTurnFinished => self.finish_streamed_turn()?,
@@ -317,13 +335,19 @@ impl<O: Write, E: Write> Ui<O, E> {
             && let Some(text) = output
             && !text.is_empty()
         {
-            self.stdout
-                .write_all(text.trim_end_matches('\n').as_bytes())?;
-            self.stdout.write_all(b"\n")?;
-            self.stdout.flush()?;
+            self.write_complete_response(text.trim_end_matches('\n'))?;
         }
         self.finished = true;
         Ok(())
+    }
+
+    fn write_complete_response(&mut self, text: &str) -> io::Result<()> {
+        if self.pending_markdown.is_some() {
+            crate::ui_markdown::write(&mut self.stdout, text, self.width)?;
+        } else {
+            writeln!(self.stdout, "{text}")?;
+        }
+        self.stdout.flush()
     }
 
     fn render_retry(&mut self, message: &str) -> io::Result<()> {
@@ -368,6 +392,14 @@ impl<O: Write, E: Write> Ui<O, E> {
     }
 
     fn finish_streamed_turn(&mut self) -> io::Result<()> {
+        if let Some(markdown) = &mut self.pending_markdown
+            && !markdown.is_empty()
+        {
+            crate::ui_markdown::write(&mut self.stdout, markdown, self.width)?;
+            self.stdout.flush()?;
+            markdown.clear();
+            self.stdout_ends_with_newline = true;
+        }
         if self.turn_had_text && !self.stdout_ends_with_newline {
             self.stdout.write_all(b"\n")?;
             self.stdout.flush()?;
@@ -933,6 +965,22 @@ mod tests {
         ui.stderr.clear();
         ui.draw_spinner().unwrap();
         assert_synchronized_frame(&ui.stderr);
+    }
+
+    #[test]
+    fn terminal_markdown_is_buffered_and_rendered_once_per_turn() {
+        let mut ui = Ui::with_markdown(Vec::new(), Vec::new(), false, true, 80);
+        ui.handle(UiEvent::CompletionCall).unwrap();
+        ui.handle(UiEvent::TextDelta("# Ti".into())).unwrap();
+        ui.handle(UiEvent::TextDelta("tle".into())).unwrap();
+        assert!(ui.stdout.is_empty());
+
+        ui.handle(UiEvent::ModelTurnFinished).unwrap();
+        assert_eq!(strip_ansi(&ui.stdout), "Title\n");
+        let rendered_len = ui.stdout.len();
+
+        ui.finish(Some("# Title")).unwrap();
+        assert_eq!(ui.stdout.len(), rendered_len);
     }
 
     #[test]

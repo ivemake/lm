@@ -389,7 +389,7 @@ Responses are buffered until their provider stream completes successfully. Faile
 
 For an agent invocation:
 
-- `stdout`: assistant response text, emitted after each successful model response and newline-terminated.
+- `stdout`: assistant response text, emitted after each successful model response and newline-terminated. When stdout is an interactive terminal, responses are rendered as terminal Markdown (headings, emphasis, links, code, quotes, lists, and tables); redirected stdout retains the original Markdown.
 - `stderr`: tool progress, status messages, warnings, and errors.
 - On an interactive terminal, a running `bash` call is shown immediately as a dark gray card with white text. Its bounded stdout and stderr are added to the card as the command runs; the card turns green or red when the command succeeds or fails. Redirected stderr retains concise completion summaries instead of terminal animation.
 - Exit `0`: success.

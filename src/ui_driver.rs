@@ -23,15 +23,22 @@ pub async fn drive<F>(
 where
     F: Future<Output = Result<String>>,
 {
+    let stdout_is_tty = std::io::stdout().is_terminal();
     let stderr_is_tty = std::io::stderr().is_terminal();
-    let width = if stderr_is_tty {
+    let width = if stdout_is_tty || stderr_is_tty {
         crossterm::terminal::size()
             .map(|(columns, _)| usize::from(columns))
             .unwrap_or(80)
     } else {
         80
     };
-    let ui = Ui::new(std::io::stdout(), std::io::stderr(), stderr_is_tty, width);
+    let ui = Ui::with_markdown(
+        std::io::stdout(),
+        std::io::stderr(),
+        stderr_is_tty,
+        stdout_is_tty,
+        width,
+    );
     drive_with_ui_control(future, events, ui, cancellation).await
 }
 

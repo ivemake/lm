@@ -21,6 +21,7 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 crossterm = { version = "0.29.0", default-features = false }
 futures = { version = "0.3.34", default-features = false, features = ["std"] }
 similar = "3.2.0"
+pulldown-cmark = { version = "0.13.0", default-features = false }
 tokio = { version = "1.53.1", features = ["net", "fs", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
 toml = "1.1.6"
 unicode-width = "0.2.2"
