@@ -10,12 +10,12 @@ use rig::{
     message::AssistantContent,
     streaming::{
         MintKind, RawStreamingChoice, RawStreamingToolCall, StreamedAssistantContent,
-        StreamingCompletionResponse, SyntheticIds, WireId,
+        StreamingCompletionResponse, SyntheticIds, ToolCallDeltaContent, WireId,
     },
 };
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::event::ProgressEvent;
+use crate::event::{ProgressEvent, ToolCallUpdate};
 
 #[derive(Clone)]
 pub(crate) struct RetryingModel<M> {
@@ -100,10 +100,32 @@ impl<M: CompletionModel + 'static> RetryingModel<M> {
         let mut items = Vec::new();
         while let Some(item) = response.next().await {
             match item? {
+                StreamedAssistantContent::Text(text) => {
+                    let _ = self.progress.send(ProgressEvent::TextDelta(text.text));
+                }
+                StreamedAssistantContent::ToolCallDelta {
+                    internal_call_id,
+                    content,
+                } => {
+                    let update = match content {
+                        ToolCallDeltaContent::Name(name) => ToolCallUpdate::Name(name),
+                        ToolCallDeltaContent::Delta(delta) => ToolCallUpdate::Arguments(delta),
+                    };
+                    let _ = self.progress.send(ProgressEvent::ToolCallDelta {
+                        internal_call_id,
+                        update,
+                    });
+                }
                 StreamedAssistantContent::ToolCall {
                     tool_call,
                     internal_call_id,
                 } => {
+                    let args = tool_call.function.arguments.to_string();
+                    let _ = self.progress.send(ProgressEvent::ToolCall {
+                        name: tool_call.function.name.clone(),
+                        internal_call_id: internal_call_id.clone(),
+                        args,
+                    });
                     call_ids.insert(tool_call.id, internal_call_id);
                 }
                 StreamedAssistantContent::Unknown(value) => {
@@ -233,7 +255,21 @@ mod tests {
             serde_json::to_value(&text.additional_params).unwrap(),
             serde_json::json!({"source": "test"})
         );
-        let notices: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        let all_events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(
+            all_events.iter().any(
+                |event| matches!(event, ProgressEvent::TextDelta(text) if text == "incomplete")
+            )
+        );
+        assert!(
+            all_events
+                .iter()
+                .any(|event| matches!(event, ProgressEvent::TextDelta(text) if text == "done"))
+        );
+        let notices: Vec<_> = all_events
+            .into_iter()
+            .filter(|event| matches!(event, ProgressEvent::LlmRequestRetry { .. }))
+            .collect();
         assert_eq!(notices.len(), 601);
         for (index, notice) in notices.into_iter().enumerate() {
             let ProgressEvent::LlmRequestRetry {

@@ -99,6 +99,12 @@ pub enum BashStream {
 }
 
 #[derive(Clone, Debug)]
+pub enum ToolCallUpdate {
+    Name(String),
+    Arguments(String),
+}
+
+#[derive(Clone, Debug)]
 pub enum ProgressEvent {
     CompletionCall,
     LlmRequestRetry {
@@ -107,12 +113,20 @@ pub enum ProgressEvent {
         reason: String,
     },
     TextDelta(String),
-    ModelTurnFinished,
+    ToolCallDelta {
+        internal_call_id: String,
+        update: ToolCallUpdate,
+    },
+    FinalResponse(String),
     ToolCall {
         name: String,
         internal_call_id: String,
         args: String,
-        edit_snapshot: Option<EditSnapshot>,
+    },
+    ToolExecutionStarted {
+        name: String,
+        internal_call_id: String,
+        args: String,
     },
     ToolResult {
         name: String,

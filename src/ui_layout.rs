@@ -8,10 +8,7 @@ use serde_json::Value;
 use similar::{ChangeTag, TextDiff};
 use unicode_width::UnicodeWidthChar;
 
-use crate::{
-    event::{BashReport, BashStatus, EditSnapshot, Outcome},
-    ui::ActiveBash,
-};
+use crate::event::{BashReport, BashStatus, EditSnapshot, Outcome};
 
 const PATH_FOREGROUND: Color = Color::Rgb {
     r: 80,
@@ -88,10 +85,64 @@ pub(crate) fn apply_style(
     Ok(())
 }
 
+pub(crate) fn pending_tool_card(name: &str, args: &str, status: &str, width: usize) -> Vec<Line> {
+    if name == "bash" {
+        return bash_progress_card(args, &[], &[], status, width);
+    }
+
+    let value = serde_json::from_str::<Value>(args).ok();
+    let path = value
+        .as_ref()
+        .and_then(|value| value.get("path"))
+        .and_then(Value::as_str);
+    let mut header = vec![span(sanitize(name).to_lowercase(), SpanStyle::Bold)];
+    if let Some(path) = path {
+        header.push(span(" ", SpanStyle::Normal));
+        header.push(span(path, SpanStyle::Path));
+    }
+    header.push(span(format!(" ({status})"), SpanStyle::Dim));
+    let inner_width = width.max(12).saturating_sub(4).max(1);
+    let mut card = vec![Vec::new()];
+    card.extend(wrap_line(header, inner_width));
+    card.push(Vec::new());
+    card
+}
+
 pub(crate) fn running_bash_card(
     args: &str,
     stdout: &[u8],
     stderr: &[u8],
+    width: usize,
+) -> Vec<Line> {
+    let value = serde_json::from_str::<Value>(args).ok();
+    let timeout = value
+        .as_ref()
+        .and_then(|value| value.get("timeout_seconds"))
+        .and_then(Value::as_u64)
+        .unwrap_or(120);
+    bash_progress_card(
+        args,
+        stdout,
+        stderr,
+        &format!("running; timeout {timeout}s"),
+        width,
+    )
+}
+
+pub(crate) fn unfinished_bash_card(
+    args: &str,
+    stdout: &[u8],
+    stderr: &[u8],
+    width: usize,
+) -> Vec<Line> {
+    bash_progress_card(args, stdout, stderr, "unfinished", width)
+}
+
+fn bash_progress_card(
+    args: &str,
+    stdout: &[u8],
+    stderr: &[u8],
+    status: &str,
     width: usize,
 ) -> Vec<Line> {
     let value = serde_json::from_str::<Value>(args).ok();
@@ -100,18 +151,13 @@ pub(crate) fn running_bash_card(
         .and_then(|value| value.get("command"))
         .and_then(Value::as_str)
         .unwrap_or("<command unavailable>");
-    let timeout = value
-        .as_ref()
-        .and_then(|value| value.get("timeout_seconds"))
-        .and_then(Value::as_u64)
-        .unwrap_or(120);
     let inner_width = width.max(12).saturating_sub(4).max(1);
     let mut card = vec![Vec::new()];
     card.extend(wrap_line(
         vec![
             span("$ ", SpanStyle::Normal),
             span(command, SpanStyle::Bold),
-            span(format!(" (running; timeout {timeout}s)"), SpanStyle::Dim),
+            span(format!(" ({status})"), SpanStyle::Dim),
         ],
         inner_width,
     ));
@@ -137,14 +183,6 @@ pub(crate) fn running_bash_card(
     }
     card.push(Vec::new());
     card
-}
-
-pub(crate) fn captured_bash_result(status: &str, active: &ActiveBash) -> String {
-    format!(
-        "{status}\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&active.stdout),
-        String::from_utf8_lossy(&active.stderr)
-    )
 }
 
 pub(crate) fn tool_card(
@@ -511,6 +549,24 @@ pub(crate) fn wrap_line(line: Line, width: usize) -> Vec<Line> {
         }
     }
     output
+}
+
+pub(crate) fn plain_tool_label(name: &str, args: &str) -> String {
+    let value = serde_json::from_str::<Value>(args).ok();
+    let detail = match name {
+        "bash" => value
+            .as_ref()
+            .and_then(|value| value.get("command"))
+            .and_then(Value::as_str)
+            .map(|command| format!(" $ {command}")),
+        _ => value
+            .as_ref()
+            .and_then(|value| value.get("path"))
+            .and_then(Value::as_str)
+            .map(|path| format!(" {path}")),
+    }
+    .unwrap_or_default();
+    format!("{}{}", sanitize(name), sanitize(&detail))
 }
 
 pub(crate) fn plain_summary(

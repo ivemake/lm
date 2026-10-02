@@ -1,8 +1,8 @@
 use rig::tool::ToolResult;
 use rig_agent::agent::{
     AgentHook, CompletionCallAction, CompletionCallEvent, HookContext, InvalidToolCallAction,
-    InvalidToolCallContext, ModelTurnAction, ModelTurnFinished, ObservationAction, StepEventKind,
-    TextDelta, ToolCall, ToolCallAction, ToolResultAction, ToolResultEvent,
+    InvalidToolCallContext, StepEventKind, ToolCall, ToolCallAction, ToolResultAction,
+    ToolResultEvent,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -36,26 +36,11 @@ impl AgentHook for Progress {
         CompletionCallAction::Continue
     }
 
-    async fn on_text_delta(&self, _: &HookContext, event: TextDelta<'_>) -> ObservationAction {
-        self.send(ProgressEvent::TextDelta(event.delta.to_owned()));
-        ObservationAction::Continue
-    }
-
-    async fn on_model_turn_finished(
-        &self,
-        _: &HookContext,
-        _: ModelTurnFinished<'_>,
-    ) -> ModelTurnAction {
-        self.send(ProgressEvent::ModelTurnFinished);
-        ModelTurnAction::Continue
-    }
-
     async fn on_tool_call(&self, _: &HookContext, event: ToolCall<'_>) -> ToolCallAction {
-        self.send(ProgressEvent::ToolCall {
+        self.send(ProgressEvent::ToolExecutionStarted {
             name: event.tool_name.to_owned(),
             internal_call_id: event.internal_call_id.to_owned(),
             args: event.args.to_owned(),
-            edit_snapshot: None,
         });
         ToolCallAction::Run
     }
@@ -91,8 +76,6 @@ impl AgentHook for Progress {
         matches!(
             kind,
             StepEventKind::CompletionCall
-                | StepEventKind::TextDelta
-                | StepEventKind::ModelTurnFinished
                 | StepEventKind::ToolCall
                 | StepEventKind::ToolResult
                 | StepEventKind::InvalidToolCall

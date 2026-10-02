@@ -176,7 +176,7 @@ where
         .preamble(&preamble(sandbox.allow_writes()))
         .tool_server_handle(tool_server)
         .default_max_turns(MAX_TURNS)
-        .add_hook(Progress::new(progress));
+        .add_hook(Progress::new(progress.clone()));
     if let Some(effort) = effort {
         builder = builder.additional_params(serde_json::json!({
             "reasoning": { "effort": effort.as_str() }
@@ -193,7 +193,10 @@ where
 
     let response = loop {
         match stream.next().await {
-            Some(Ok(MultiTurnStreamItem::FinalResponse(response))) => break response,
+            Some(Ok(MultiTurnStreamItem::FinalResponse(response))) => {
+                let _ = progress.send(ProgressEvent::FinalResponse(response.output.clone()));
+                break response;
+            }
             Some(Ok(_)) => {}
             Some(Err(error)) => return Err(Error::Agent(error.to_string())),
             None => return Err(Error::Agent("stream ended without a final response".into())),
@@ -290,9 +293,26 @@ mod tests {
                 .count(),
             1
         );
-        assert!(!events.iter().any(
+        assert!(events.iter().any(
             |event| matches!(event, ProgressEvent::TextDelta(text) if text.contains("discard"))
         ));
+        assert!(events.iter().any(
+            |event| matches!(event, ProgressEvent::FinalResponse(text) if text == "I read the note.")
+        ));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, ProgressEvent::ToolExecutionStarted { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, ProgressEvent::ToolCall { .. }))
+                .count(),
+            2
+        );
         let delays: Vec<_> = events
             .iter()
             .filter_map(|event| match event {

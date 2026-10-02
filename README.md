@@ -383,21 +383,21 @@ Both OpenAI and Codex retry failed LLM requests within the same agent run, inclu
 
 There is no retry-count limit. Backoff starts at 1 second, doubles to a maximum delay of 60 seconds, and resets after each successful response. On interactive terminals, consecutive retries update a single stderr notice with the latest retry number, delay, and safe error category instead of adding new messages. Redirected output emits only the first notice per retry sequence, without terminal control codes. All LLM request errors are retried, including permanent API rejections; press Ctrl-C to stop a request or backoff wait and clean up the sandbox. Configuration, authentication setup, tool, and persistence failures are not covered by this policy.
 
-Responses are buffered until their provider stream completes successfully. Failed or incomplete attempts are discarded before their text, tool calls, or history reach the agent runner. Consequently, assistant text appears per completed model response rather than token by token. Tool execution progress remains live.
+Provider responses remain buffered before they reach the agent runner, so a failed attempt cannot mutate history or execute a tool. Text and tool-call construction are mirrored to the UI as they arrive, however: interrupted prose and unresolved tool cards remain visible in the interactive alternate screen while the invocation runs, and a retried response starts below the failed attempt. With redirected stderr, the same progress remains in the plain-text log. Only a successfully terminated stream is replayed into the runner and allowed to execute tools.
 
 ## Output contract
 
 For an agent invocation:
 
-- `stdout`: assistant response text, emitted after each successful model response and newline-terminated. When stdout is an interactive terminal, responses are rendered as terminal Markdown (headings, emphasis, links, code, quotes, lists, and tables); redirected stdout retains the original Markdown.
-- `stderr`: tool progress, status messages, warnings, and errors.
-- On an interactive terminal, a running `bash` call is shown immediately as a dark gray card with white text. Its bounded stdout and stderr are added to the card as the command runs; the card turns green or red when the command succeeds or fails. Redirected stderr retains concise completion summaries instead of terminal animation.
+- `stdout`: the completed final assistant response, written once after the final model stream succeeds. When stdout is an interactive terminal, the response is rendered as terminal Markdown (headings, emphasis, links, code, quotes, lists, and tables); redirected stdout retains the original Markdown.
+- `stderr`: live provisional assistant prose, intermediate model turns, tool progress, retry notices, warnings, and errors. Interactive progress is rendered in an alternate screen, which is left before the completed response is written to stdout; provisional output therefore does not remain underneath or get overlaid by the final answer. Redirected stderr retains the same progress as plain text without terminal control codes.
+- On an interactive terminal, every tool call is shown immediately as a dark gray in-progress card before the provider stream ends. A running `bash` call adds its bounded stdout and stderr to the card; all cards turn green or red when execution succeeds or fails. Redirected stderr retains concise lifecycle summaries without terminal animation.
 - Exit `0`: success.
 - Exit `1`: configuration, provider, tool-loop, or persistence failure.
 - Exit `2`: invalid CLI syntax.
 - Exit `130`: interrupted invocation.
 
-If an agent, persistence, or output error occurs after streaming starts, stdout may contain a partial or complete assistant response.
+If an error occurs before the final model stream completes, stdout remains empty. Interactive progress disappears when lm restores the primary screen before reporting the error; redirected stderr retains any interrupted prose and unfinished-tool summaries. If persistence or cleanup fails after the final response was committed, stdout may already contain the complete response.
 
 ## Sandboxing and default tools
 

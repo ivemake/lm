@@ -13,8 +13,8 @@ use crate::{
     ui::Ui,
 };
 
-/// Drive application execution while rendering progress events. Assistant text
-/// is streamed to stdout, while tool and status progress is rendered on stderr.
+/// Drive application execution while rendering transient progress on stderr and
+/// writing the completed final response to stdout after restoring the terminal.
 pub async fn drive<F>(
     future: F,
     events: UnboundedReceiver<ProgressEvent>,
@@ -70,6 +70,7 @@ where
     O: Write,
     E: Write,
 {
+    ui.start().map_err(render_error)?;
     tokio::pin!(future);
     let await_cleanup_on_cancel = cancellation.has_other_handles();
     let mut events_open = true;
@@ -158,7 +159,7 @@ mod tests {
             application_cleaned.store(true, Ordering::SeqCst);
             Err(Error::Interrupted)
         };
-        let ui = Ui::new(FailingWriter, Vec::new(), false, 80);
+        let ui = Ui::new(Vec::new(), FailingWriter, false, 80);
 
         let error = drive_with_ui_control(future, events, ui, cancellation)
             .await
