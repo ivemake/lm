@@ -1,43 +1,40 @@
+use crate::event::{EventSink, Outcome, ProgressEvent};
 use rig::tool::ToolResult;
 use rig_agent::agent::{
     AgentHook, CompletionCallAction, CompletionCallEvent, HookContext, InvalidToolCallAction,
     InvalidToolCallContext, StepEventKind, ToolCall, ToolCallAction, ToolResultAction,
     ToolResultEvent,
 };
-use tokio::sync::mpsc::UnboundedSender;
-
-use crate::event::{Outcome, ProgressEvent};
 
 /// Copies borrowed Rig events into the progress queue. Tool implementations
 /// emit richer execution metadata directly when they own the source data.
 #[derive(Clone, Debug)]
-pub struct Progress {
-    sender: UnboundedSender<ProgressEvent>,
+pub struct ProgressHook {
+    events: EventSink,
 }
 
-impl Progress {
-    pub fn new(sender: UnboundedSender<ProgressEvent>) -> Self {
-        Self { sender }
+impl ProgressHook {
+    pub fn new(events: EventSink) -> Self {
+        Self { events }
     }
 
-    fn send(&self, event: ProgressEvent) {
-        // A closed renderer must not change the outcome of the agent run.
-        let _ = self.sender.send(event);
+    fn emit(&self, event: ProgressEvent) {
+        self.events.emit(event);
     }
 }
 
-impl AgentHook for Progress {
+impl AgentHook for ProgressHook {
     async fn on_completion_call(
         &self,
         _: &HookContext,
         _: CompletionCallEvent<'_>,
     ) -> CompletionCallAction {
-        self.send(ProgressEvent::CompletionCall);
+        self.emit(ProgressEvent::CompletionCall);
         CompletionCallAction::Continue
     }
 
     async fn on_tool_call(&self, _: &HookContext, event: ToolCall<'_>) -> ToolCallAction {
-        self.send(ProgressEvent::ToolExecutionStarted {
+        self.emit(ProgressEvent::ToolExecutionStarted {
             name: event.tool_name.to_owned(),
             internal_call_id: event.internal_call_id.to_owned(),
             args: event.args.to_owned(),
@@ -50,7 +47,7 @@ impl AgentHook for Progress {
         _: &HookContext,
         event: ToolResultEvent<'_>,
     ) -> ToolResultAction {
-        self.send(ProgressEvent::ToolResult {
+        self.emit(ProgressEvent::ToolResult {
             name: event.tool_name.to_owned(),
             internal_call_id: event.internal_call_id.to_owned(),
             args: event.args.to_owned(),
@@ -65,7 +62,7 @@ impl AgentHook for Progress {
         _: &HookContext,
         event: &InvalidToolCallContext,
     ) -> Option<InvalidToolCallAction> {
-        self.send(ProgressEvent::InvalidToolCall {
+        self.emit(ProgressEvent::InvalidToolCall {
             name: event.tool_name.clone(),
             args: event.args.clone(),
         });

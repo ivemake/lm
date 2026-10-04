@@ -32,10 +32,6 @@ impl Cancellation {
         self.inner.cancelled.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn has_other_handles(&self) -> bool {
-        Arc::strong_count(&self.inner) > 1
-    }
-
     pub async fn cancelled(&self) {
         loop {
             let notified = self.inner.notify.notified();

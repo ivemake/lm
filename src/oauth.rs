@@ -7,14 +7,13 @@ use std::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use reqwest::StatusCode;
-use serde::Deserialize;
-use serde_json::{Value, json};
-use tokio::sync::mpsc::UnboundedSender;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::{
     error::{Error, Result},
-    event::ProgressEvent,
+    event::{EventSink, ProgressEvent},
     session,
 };
 
@@ -27,6 +26,40 @@ const DEVICE_CALLBACK: &str = "https://auth.openai.com/deviceauth/callback";
 pub struct CodexAccess {
     pub access_token: String,
     pub account_id: Option<String>,
+}
+
+/// Codex CLI owns this file, so fields unknown to lm must survive refreshes and
+/// logins. Known fields are typed while flattened maps retain newer CLI data.
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct AuthDocument {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auth_mode: Option<String>,
+    #[serde(
+        default,
+        rename = "OPENAI_API_KEY",
+        skip_serializing_if = "Option::is_none"
+    )]
+    openai_api_key: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tokens: Option<TokenSet>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_refresh: Option<String>,
+    #[serde(flatten)]
+    extra: Map<String, Value>,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct TokenSet {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    access_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refresh_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account_id: Option<String>,
+    #[serde(flatten)]
+    extra: Map<String, Value>,
 }
 
 pub fn codex_home() -> Result<PathBuf> {
@@ -53,7 +86,7 @@ pub async fn access() -> Result<CodexAccess> {
             Error::io("read", &path, error)
         }
     })?;
-    let mut document: Value = serde_json::from_slice(&bytes).map_err(|error| {
+    let mut document: AuthDocument = serde_json::from_slice(&bytes).map_err(|error| {
         Error::Message(format!(
             "invalid Codex credentials {}: {error}",
             path.display()
@@ -68,7 +101,7 @@ pub async fn access() -> Result<CodexAccess> {
     extract_access(&document)
 }
 
-pub async fn login(progress: &UnboundedSender<ProgressEvent>) -> Result<()> {
+pub async fn login(events: &EventSink) -> Result<()> {
     let client = http_client()?;
     let response = client
         .post(format!("{AUTH_BASE}/api/accounts/deviceauth/usercode"))
@@ -88,11 +121,11 @@ pub async fn login(progress: &UnboundedSender<ProgressEvent>) -> Result<()> {
         .map_err(|error| Error::Message(format!("decode Codex login response: {error}")))?;
     let interval = code.interval.parse::<u64>().unwrap_or(5).clamp(1, 30);
 
-    let _ = progress.send(ProgressEvent::AuthDeviceCode {
+    events.emit(ProgressEvent::AuthDeviceCode {
         url: DEVICE_URL.to_owned(),
         code: code.user_code.clone(),
     });
-    let _ = progress.send(ProgressEvent::AuthWaiting);
+    events.emit(ProgressEvent::AuthWaiting);
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15 * 60);
     let authorization = loop {
@@ -155,18 +188,19 @@ pub async fn login(progress: &UnboundedSender<ProgressEvent>) -> Result<()> {
             response.status()
         )));
     }
-    let tokens: TokenResponse = response
+    let TokenResponse {
+        access_token,
+        refresh_token,
+        id_token,
+    } = response
         .json()
         .await
         .map_err(|error| Error::Message(format!("decode Codex tokens: {error}")))?;
-    let access_token = tokens
-        .access_token
+    let access_token = access_token
         .ok_or_else(|| Error::Message("Codex login returned no access token".into()))?;
-    let refresh_token = tokens
-        .refresh_token
+    let refresh_token = refresh_token
         .ok_or_else(|| Error::Message("Codex login returned no refresh token".into()))?;
-    let account_id = tokens
-        .id_token
+    let account_id = id_token
         .as_deref()
         .and_then(account_id_claim)
         .or_else(|| account_id_claim(&access_token));
@@ -176,27 +210,27 @@ pub async fn login(progress: &UnboundedSender<ProgressEvent>) -> Result<()> {
     let _lock = AuthLock::acquire(&home.join("auth.json.lm.lock")).await?;
     let mut document = std::fs::read(&path)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}));
-    let object = document.as_object_mut().expect("checked object");
-    object.insert("auth_mode".into(), Value::String("chatgpt".into()));
-    object.insert("OPENAI_API_KEY".into(), Value::Null);
-    object.insert(
-        "tokens".into(),
-        json!({
-            "id_token": tokens.id_token,
-            "access_token": access_token,
-            "refresh_token": refresh_token,
-            "account_id": account_id,
-        }),
-    );
-    object.insert("last_refresh".into(), Value::String(session::now()));
+        .and_then(|bytes| serde_json::from_slice::<AuthDocument>(&bytes).ok())
+        .unwrap_or_default();
+    document.auth_mode = Some("chatgpt".into());
+    document.openai_api_key = Some(Value::Null);
+    let token_extra = document
+        .tokens
+        .take()
+        .map_or_else(Map::new, |tokens| tokens.extra);
+    document.tokens = Some(TokenSet {
+        id_token,
+        access_token: Some(access_token),
+        refresh_token: Some(refresh_token),
+        account_id,
+        extra: token_extra,
+    });
+    document.last_refresh = Some(session::now());
     save_auth(&home, &path, &document)
 }
 
-fn validate_auth_mode(document: &Value) -> Result<()> {
-    if let Some(mode) = document.get("auth_mode").and_then(Value::as_str)
+fn validate_auth_mode(document: &AuthDocument) -> Result<()> {
+    if let Some(mode) = document.auth_mode.as_deref()
         && mode != "chatgpt"
     {
         return Err(Error::Message(format!(
@@ -206,27 +240,21 @@ fn validate_auth_mode(document: &Value) -> Result<()> {
     Ok(())
 }
 
-fn extract_access(document: &Value) -> Result<CodexAccess> {
+fn extract_access(document: &AuthDocument) -> Result<CodexAccess> {
     let tokens = document
-        .get("tokens")
-        .and_then(Value::as_object)
+        .tokens
+        .as_ref()
         .ok_or_else(|| Error::Message("Codex credentials contain no OAuth tokens".into()))?;
     let access_token = tokens
-        .get("access_token")
-        .and_then(Value::as_str)
+        .access_token
+        .as_deref()
         .filter(|value| !value.is_empty())
         .ok_or_else(|| Error::Message("Codex credentials contain no access token".into()))?
         .to_owned();
     let account_id = tokens
-        .get("account_id")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            tokens
-                .get("id_token")
-                .and_then(Value::as_str)
-                .and_then(account_id_claim)
-        })
+        .account_id
+        .clone()
+        .or_else(|| tokens.id_token.as_deref().and_then(account_id_claim))
         .or_else(|| account_id_claim(&access_token));
     Ok(CodexAccess {
         access_token,
@@ -234,25 +262,27 @@ fn extract_access(document: &Value) -> Result<CodexAccess> {
     })
 }
 
-fn should_refresh(document: &Value) -> bool {
+fn should_refresh(document: &AuthDocument) -> bool {
     let access = document
-        .pointer("/tokens/access_token")
-        .and_then(Value::as_str);
+        .tokens
+        .as_ref()
+        .and_then(|tokens| tokens.access_token.as_deref());
     if let Some(expiry) = access.and_then(expiry_claim) {
         return expiry <= Utc::now().timestamp() + 5 * 60;
     }
     let last_refresh = document
-        .get("last_refresh")
-        .and_then(Value::as_str)
+        .last_refresh
+        .as_deref()
         .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
         .map(|time| time.with_timezone(&Utc));
     last_refresh.is_none_or(|time| Utc::now() - time >= ChronoDuration::days(8))
 }
 
-async fn refresh(document: &mut Value) -> Result<()> {
+async fn refresh(document: &mut AuthDocument) -> Result<()> {
     let refresh_token = document
-        .pointer("/tokens/refresh_token")
-        .and_then(Value::as_str)
+        .tokens
+        .as_ref()
+        .and_then(|tokens| tokens.refresh_token.as_deref())
         .filter(|value| !value.is_empty())
         .ok_or_else(|| Error::Message("Codex OAuth token expired and no refresh token is available; run `lm auth login codex`".into()))?
         .to_owned();
@@ -277,25 +307,22 @@ async fn refresh(document: &mut Value) -> Result<()> {
         .await
         .map_err(|error| Error::Message(format!("decode refreshed Codex tokens: {error}")))?;
     let tokens = document
-        .get_mut("tokens")
-        .and_then(Value::as_object_mut)
+        .tokens
+        .as_mut()
         .ok_or_else(|| Error::Message("Codex credentials contain no OAuth tokens".into()))?;
     if let Some(value) = replacement.access_token {
-        tokens.insert("access_token".into(), Value::String(value));
+        tokens.access_token = Some(value);
     }
     if let Some(value) = replacement.refresh_token {
-        tokens.insert("refresh_token".into(), Value::String(value));
+        tokens.refresh_token = Some(value);
     }
     if let Some(value) = replacement.id_token {
         if let Some(account) = account_id_claim(&value) {
-            tokens.insert("account_id".into(), Value::String(account));
+            tokens.account_id = Some(account);
         }
-        tokens.insert("id_token".into(), Value::String(value));
+        tokens.id_token = Some(value);
     }
-    document
-        .as_object_mut()
-        .ok_or_else(|| Error::Message("Codex credentials are not a JSON object".into()))?
-        .insert("last_refresh".into(), Value::String(session::now()));
+    document.last_refresh = Some(session::now());
     Ok(())
 }
 
@@ -327,7 +354,7 @@ fn http_client() -> Result<reqwest::Client> {
         .map_err(|error| Error::Message(format!("build HTTP client: {error}")))
 }
 
-fn save_auth(home: &Path, path: &Path, document: &Value) -> Result<()> {
+fn save_auth(home: &Path, path: &Path, document: &AuthDocument) -> Result<()> {
     std::fs::create_dir_all(home).map_err(|error| Error::io("create", home, error))?;
     #[cfg(unix)]
     {
@@ -446,7 +473,27 @@ mod tests {
     #[test]
     fn refreshes_tokens_near_expiry() {
         let jwt = token(json!({ "exp": Utc::now().timestamp() + 60 }));
-        let document = json!({ "tokens": { "access_token": jwt } });
+        let document: AuthDocument = serde_json::from_value(json!({
+            "tokens": { "access_token": jwt }
+        }))
+        .unwrap();
         assert!(should_refresh(&document));
+    }
+
+    #[test]
+    fn typed_document_preserves_unknown_top_level_and_token_fields() {
+        let document: AuthDocument = serde_json::from_value(json!({
+            "auth_mode": "chatgpt",
+            "future_setting": {"enabled": true},
+            "tokens": {
+                "access_token": "access",
+                "refresh_token": "refresh",
+                "future_token_metadata": [1, 2, 3]
+            }
+        }))
+        .unwrap();
+        let encoded = serde_json::to_value(document).unwrap();
+        assert_eq!(encoded["future_setting"], json!({"enabled": true}));
+        assert_eq!(encoded["tokens"]["future_token_metadata"], json!([1, 2, 3]));
     }
 }

@@ -3,13 +3,15 @@ pub mod files;
 
 use rig::tool::{PortableTool, ToolExecutionError};
 use rig_agent::tool::ToolSet;
-use tokio::sync::mpsc::UnboundedSender;
 
 use self::{
     bash::{BashArgs, run as run_bash},
     files::{EditArgs, ReadArgs, WriteArgs},
 };
-use crate::{event::ProgressEvent, sandbox::SandboxTurn};
+use crate::{
+    event::{EventSink, ProgressEvent},
+    sandbox::SandboxTurn,
+};
 
 #[derive(Clone)]
 struct ReadTool {
@@ -66,7 +68,7 @@ impl PortableTool for WriteTool {
 #[derive(Clone)]
 struct EditTool {
     sandbox: SandboxTurn,
-    progress: UnboundedSender<ProgressEvent>,
+    events: EventSink,
 }
 
 impl PortableTool for EditTool {
@@ -87,7 +89,7 @@ impl PortableTool for EditTool {
         let (result, snapshot) = files::edit_with_snapshot(&self.sandbox, args)
             .await
             .map_err(ToolExecutionError::other)?;
-        let _ = self.progress.send(ProgressEvent::EditPreview(snapshot));
+        self.events.emit(ProgressEvent::EditPreview(snapshot));
         Ok(result)
     }
 }
@@ -95,7 +97,7 @@ impl PortableTool for EditTool {
 #[derive(Clone)]
 struct BashTool {
     sandbox: SandboxTurn,
-    progress: UnboundedSender<ProgressEvent>,
+    events: EventSink,
 }
 
 impl PortableTool for BashTool {
@@ -113,13 +115,13 @@ impl PortableTool for BashTool {
     }
 
     async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
-        run_bash(&self.sandbox, args, Some(&self.progress))
+        run_bash(&self.sandbox, args, Some(&self.events))
             .await
             .map_err(ToolExecutionError::other)
     }
 }
 
-pub fn default_tools(sandbox: SandboxTurn, progress: UnboundedSender<ProgressEvent>) -> ToolSet {
+pub fn default_tools(sandbox: SandboxTurn, events: EventSink) -> ToolSet {
     let mut tools = ToolSet::default();
     tools.add_tool(ReadTool {
         sandbox: sandbox.clone(),
@@ -129,9 +131,9 @@ pub fn default_tools(sandbox: SandboxTurn, progress: UnboundedSender<ProgressEve
     });
     tools.add_tool(EditTool {
         sandbox: sandbox.clone(),
-        progress: progress.clone(),
+        events: events.clone(),
     });
-    tools.add_tool(BashTool { sandbox, progress });
+    tools.add_tool(BashTool { sandbox, events });
     tools
 }
 
@@ -146,7 +148,7 @@ mod tests {
     fn tool_schemas_preserve_argument_contracts() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         let (progress, _) = tokio::sync::mpsc::unbounded_channel();
-        let tools = default_tools(SandboxTurn::for_test(temp.path()), progress);
+        let tools = default_tools(SandboxTurn::for_test(temp.path()), EventSink::new(progress));
         let expected = [
             ("read", vec!["path"], vec!["path", "offset", "limit"]),
             ("write", vec!["path", "content"], vec!["path", "content"]),
@@ -214,7 +216,7 @@ mod tests {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         std::fs::write(temp.path().join("file"), "original").unwrap();
         let (progress, _) = tokio::sync::mpsc::unbounded_channel();
-        let tools = default_tools(SandboxTurn::for_test(temp.path()), progress);
+        let tools = default_tools(SandboxTurn::for_test(temp.path()), EventSink::new(progress));
         let mut context = ToolContext::default();
         let result = tools
             .execute(
@@ -245,7 +247,7 @@ mod tests {
         let (progress, mut events) = tokio::sync::mpsc::unbounded_channel();
         let tools = default_tools(
             SandboxTurn::for_test_with_allow_writes(temp.path(), true),
-            progress,
+            EventSink::new(progress),
         );
         let mut context = ToolContext::default();
         assert!(

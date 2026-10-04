@@ -3,13 +3,10 @@
 
 use std::{path::Path, process::Stdio, time::Duration};
 
-use tokio::{
-    io::{AsyncRead, AsyncReadExt},
-    sync::mpsc::UnboundedSender,
-};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::{
-    event::{BashStream, ProgressEvent},
+    event::{BashStream, EventSink, ProgressEvent},
     sandbox::{CommandError, CommandOutput},
 };
 
@@ -18,7 +15,7 @@ pub(crate) async fn run_shell(
     command_text: &str,
     timeout: Duration,
     max_output_bytes: usize,
-    progress: Option<&UnboundedSender<ProgressEvent>>,
+    events: Option<&EventSink>,
 ) -> Result<CommandOutput, CommandError> {
     let mut command = tokio::process::Command::new("/bin/sh");
     command
@@ -53,8 +50,8 @@ pub(crate) async fn run_shell(
     let completed = tokio::time::timeout(timeout, async {
         let (status, stdout, stderr) = tokio::join!(
             child.wait(),
-            drain(stdout, max_output_bytes, BashStream::Stdout, progress),
-            drain(stderr, max_output_bytes, BashStream::Stderr, progress)
+            drain(stdout, max_output_bytes, BashStream::Stdout, events),
+            drain(stderr, max_output_bytes, BashStream::Stderr, events)
         );
         (status, stdout, stderr)
     })
@@ -99,7 +96,7 @@ async fn drain<R: AsyncRead + Unpin>(
     mut reader: R,
     limit: usize,
     stream: BashStream,
-    progress: Option<&UnboundedSender<ProgressEvent>>,
+    events: Option<&EventSink>,
 ) -> std::io::Result<(Vec<u8>, bool)> {
     let mut bytes = Vec::new();
     let mut buffer = [0u8; 8 * 1024];
@@ -112,9 +109,9 @@ async fn drain<R: AsyncRead + Unpin>(
         let keep = limit.saturating_sub(bytes.len()).min(count);
         bytes.extend_from_slice(&buffer[..keep]);
         if keep > 0
-            && let Some(progress) = progress
+            && let Some(events) = events
         {
-            let _ = progress.send(ProgressEvent::BashOutput {
+            events.emit(ProgressEvent::BashOutput {
                 stream,
                 bytes: buffer[..keep].to_vec(),
             });

@@ -10,16 +10,15 @@ use rig_agent::{
     agent::{AgentBuilder, MultiTurnStreamItem},
     tool::server::ToolServer,
 };
-use tokio::sync::mpsc::UnboundedSender;
 
 use crate::{
     cancellation::Cancellation,
     cli::{PortMapping, ReasoningEffort, RemotePortMapping},
     config::{EffectiveSandboxConfig, Provider},
     error::{Error, Result},
-    event::ProgressEvent,
+    event::{EventSink, ProgressEvent},
     history::StoredHistory,
-    progress::Progress,
+    progress::ProgressHook,
     sandbox::SandboxTurn,
     tools,
 };
@@ -49,7 +48,7 @@ pub struct AgentRequest<'a> {
     pub remote_ports: &'a [RemotePortMapping],
     pub history: StoredHistory,
     pub prompt: &'a str,
-    pub progress: UnboundedSender<ProgressEvent>,
+    pub events: EventSink,
     pub cancellation: Cancellation,
 }
 
@@ -66,7 +65,6 @@ pub async fn run(request: AgentRequest<'_>) -> Result<AgentOutcome> {
     let sandbox = tokio::select! {
         result = SandboxTurn::start_with_forwards(request.sandbox, request.workspace_root, request.cwd, request.allow_writes, request.ports, request.remote_ports) => result?,
         _ = request.cancellation.cancelled() => return Err(Error::Interrupted),
-        signal = tokio::signal::ctrl_c() => return interrupt_result(signal),
     };
 
     let future = run_provider(
@@ -76,7 +74,7 @@ pub async fn run(request: AgentRequest<'_>) -> Result<AgentOutcome> {
         request.effort,
         history,
         request.prompt,
-        request.progress.clone(),
+        request.events.clone(),
     );
     tokio::pin!(future);
 
@@ -86,26 +84,14 @@ pub async fn run(request: AgentRequest<'_>) -> Result<AgentOutcome> {
             sandbox.cancel_active().await;
             Err(Error::Interrupted)
         }
-        signal = tokio::signal::ctrl_c() => {
-            request.cancellation.cancel();
-            sandbox.cancel_active().await;
-            interrupt_result(signal)
-        }
     };
 
     if let Err(error) = sandbox.shutdown().await {
-        let _ = request.progress.send(ProgressEvent::Warning(format!(
+        request.events.emit(ProgressEvent::Warning(format!(
             "failed to clean up sandbox: {error}"
         )));
     }
     result
-}
-
-fn interrupt_result(signal: std::io::Result<()>) -> Result<AgentOutcome> {
-    match signal {
-        Ok(()) => Err(Error::Interrupted),
-        Err(error) => Err(Error::Message(format!("listen for interrupt: {error}"))),
-    }
 }
 
 async fn run_provider(
@@ -115,7 +101,7 @@ async fn run_provider(
     effort: Option<ReasoningEffort>,
     history: Vec<Message>,
     prompt: &str,
-    progress: UnboundedSender<ProgressEvent>,
+    events: EventSink,
 ) -> Result<AgentOutcome> {
     match provider {
         Provider::Openai => {
@@ -127,7 +113,7 @@ async fn run_provider(
                 effort,
                 history,
                 prompt,
-                progress,
+                events,
             )
             .await
         }
@@ -148,7 +134,7 @@ async fn run_provider(
                 effort,
                 history,
                 prompt,
-                progress,
+                events,
             )
             .await
         }
@@ -161,22 +147,22 @@ async fn run_with_model<M>(
     effort: Option<ReasoningEffort>,
     history: Vec<Message>,
     prompt: &str,
-    progress: UnboundedSender<ProgressEvent>,
+    events: EventSink,
 ) -> Result<AgentOutcome>
 where
     M: CompletionModel + 'static,
 {
-    let model = crate::retry::RetryingModel::new(model, progress.clone());
+    let model = crate::retry::RetryingModel::new(model, events.clone());
     let tool_server = ToolServer::new().run();
     tool_server
-        .append_toolset(tools::default_tools(sandbox.clone(), progress.clone()))
+        .append_toolset(tools::default_tools(sandbox.clone(), events.clone()))
         .await;
     let mut builder = AgentBuilder::new(model)
         .name("lm")
         .preamble(&preamble(sandbox.allow_writes()))
         .tool_server_handle(tool_server)
         .default_max_turns(MAX_TURNS)
-        .add_hook(Progress::new(progress.clone()));
+        .add_hook(ProgressHook::new(events.clone()));
     if let Some(effort) = effort {
         builder = builder.additional_params(serde_json::json!({
             "reasoning": { "effort": effort.as_str() }
@@ -194,7 +180,7 @@ where
     let response = loop {
         match stream.next().await {
             Some(Ok(MultiTurnStreamItem::FinalResponse(response))) => {
-                let _ = progress.send(ProgressEvent::FinalResponse(response.output.clone()));
+                events.emit(ProgressEvent::FinalResponse(response.output.clone()));
                 break response;
             }
             Some(Ok(_)) => {}
@@ -260,7 +246,7 @@ mod tests {
             Some(ReasoningEffort::High),
             Vec::new(),
             "Read the note",
-            progress,
+            EventSink::new(progress),
         )
         .await
         .unwrap();
@@ -348,7 +334,7 @@ mod tests {
             None,
             history.clone(),
             "Next prompt",
-            progress,
+            EventSink::new(progress),
         )
         .await
         .unwrap();
@@ -382,7 +368,7 @@ mod tests {
             None,
             Vec::new(),
             "Do it",
-            progress,
+            EventSink::new(progress),
         )
         .await
         .unwrap();

@@ -1,6 +1,7 @@
 //! Request-scoped retries. Failed streams are never exposed to the agent runner.
 use std::{collections::HashMap, time::Duration};
 
+use crate::event::{EventSink, ProgressEvent, ToolCallUpdate};
 use futures::StreamExt;
 use rig::{
     completion::{
@@ -13,19 +14,16 @@ use rig::{
         StreamingCompletionResponse, SyntheticIds, ToolCallDeltaContent, WireId,
     },
 };
-use tokio::sync::mpsc::UnboundedSender;
-
-use crate::event::{ProgressEvent, ToolCallUpdate};
 
 #[derive(Clone)]
 pub(crate) struct RetryingModel<M> {
     inner: M,
-    progress: UnboundedSender<ProgressEvent>,
+    events: EventSink,
 }
 
 impl<M> RetryingModel<M> {
-    pub(crate) fn new(inner: M, progress: UnboundedSender<ProgressEvent>) -> Self {
-        Self { inner, progress }
+    pub(crate) fn new(inner: M, events: EventSink) -> Self {
+        Self { inner, events }
     }
 }
 
@@ -35,7 +33,7 @@ struct Backoff {
 }
 
 impl Backoff {
-    async fn wait(&mut self, progress: &UnboundedSender<ProgressEvent>, error: &CompletionError) {
+    async fn wait(&mut self, events: &EventSink, error: &CompletionError) {
         let delay = Duration::from_secs((1_u64 << self.attempt.min(6)).min(60));
         self.attempt = self.attempt.saturating_add(1);
         // Do not print arbitrary provider bodies: they may contain credentials or prompts.
@@ -48,7 +46,7 @@ impl Backoff {
             CompletionError::UrlError(_) => "invalid request URL",
             _ => "provider rejected the request",
         };
-        let _ = progress.send(ProgressEvent::LlmRequestRetry {
+        events.emit(ProgressEvent::LlmRequestRetry {
             attempt: self.attempt,
             delay,
             reason: reason.to_owned(),
@@ -70,7 +68,7 @@ impl<M: CompletionModel + 'static> CompletionModel for RetryingModel<M> {
         loop {
             match self.inner.completion(request.clone()).await {
                 Ok(response) => return Ok(response),
-                Err(error) => backoff.wait(&self.progress, &error).await,
+                Err(error) => backoff.wait(&self.events, &error).await,
             }
         }
     }
@@ -83,7 +81,7 @@ impl<M: CompletionModel + 'static> CompletionModel for RetryingModel<M> {
         loop {
             match self.buffered_stream(request.clone()).await {
                 Ok(response) => return Ok(response),
-                Err(error) => backoff.wait(&self.progress, &error).await,
+                Err(error) => backoff.wait(&self.events, &error).await,
             }
         }
     }
@@ -101,7 +99,7 @@ impl<M: CompletionModel + 'static> RetryingModel<M> {
         while let Some(item) = response.next().await {
             match item? {
                 StreamedAssistantContent::Text(text) => {
-                    let _ = self.progress.send(ProgressEvent::TextDelta(text.text));
+                    self.events.emit(ProgressEvent::TextDelta(text.text));
                 }
                 StreamedAssistantContent::ToolCallDelta {
                     internal_call_id,
@@ -111,7 +109,7 @@ impl<M: CompletionModel + 'static> RetryingModel<M> {
                         ToolCallDeltaContent::Name(name) => ToolCallUpdate::Name(name),
                         ToolCallDeltaContent::Delta(delta) => ToolCallUpdate::Arguments(delta),
                     };
-                    let _ = self.progress.send(ProgressEvent::ToolCallDelta {
+                    self.events.emit(ProgressEvent::ToolCallDelta {
                         internal_call_id,
                         update,
                     });
@@ -121,7 +119,7 @@ impl<M: CompletionModel + 'static> RetryingModel<M> {
                     internal_call_id,
                 } => {
                     let args = tool_call.function.arguments.to_string();
-                    let _ = self.progress.send(ProgressEvent::ToolCall {
+                    self.events.emit(ProgressEvent::ToolCall {
                         name: tool_call.function.name.clone(),
                         internal_call_id: internal_call_id.clone(),
                         args,
@@ -239,7 +237,7 @@ mod tests {
         ]);
         let inner = MockCompletionModel::from_stream_turns(turns);
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
-        let model = RetryingModel::new(inner.clone(), sender);
+        let model = RetryingModel::new(inner.clone(), EventSink::new(sender));
         let mut response = model.stream(request()).await.unwrap();
         while let Some(item) = response.next().await {
             item.unwrap();
@@ -316,7 +314,7 @@ mod tests {
         while let Some(item) = expected.next().await {
             item.unwrap();
         }
-        let mut actual = RetryingModel::new(wrapped, sender)
+        let mut actual = RetryingModel::new(wrapped, EventSink::new(sender))
             .stream(request())
             .await
             .unwrap();
@@ -420,7 +418,7 @@ mod tests {
             item.unwrap();
         }
         let (sender, _) = tokio::sync::mpsc::unbounded_channel();
-        let wrapped = RetryingModel::new(model, sender);
+        let wrapped = RetryingModel::new(model, EventSink::new(sender));
         assert!(wrapped.capabilities().composes_native_output_with_tools);
         let mut actual = wrapped.stream(request()).await.unwrap();
         let mut seen_unknown = false;
@@ -456,7 +454,7 @@ mod tests {
         let inner =
             MockCompletionModel::from_turns([MockTurn::error("failed"), MockTurn::text("done")]);
         let (sender, _events) = tokio::sync::mpsc::unbounded_channel();
-        let model = RetryingModel::new(inner.clone(), sender);
+        let model = RetryingModel::new(inner.clone(), EventSink::new(sender));
         model.completion(request()).await.unwrap();
         assert_eq!(inner.requests().len(), 2);
     }
@@ -466,7 +464,7 @@ mod tests {
         // No scripted turn: stream creation itself fails, rather than an item.
         let inner = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
-        let model = RetryingModel::new(inner.clone(), sender);
+        let model = RetryingModel::new(inner.clone(), EventSink::new(sender));
         {
             let future = model.stream(request());
             tokio::pin!(future);
@@ -491,7 +489,7 @@ mod tests {
         ]);
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         drop(receiver);
-        RetryingModel::new(inner, sender)
+        RetryingModel::new(inner, EventSink::new(sender))
             .stream(request())
             .await
             .unwrap();

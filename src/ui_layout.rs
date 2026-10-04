@@ -1,14 +1,15 @@
 use std::io::{self, Write};
 
+use crate::{
+    event::{BashReport, BashStatus, EditSnapshot, Outcome},
+    ui_text::LineWrapper,
+};
 use crossterm::{
     queue,
     style::{Attribute, Color, SetAttribute, SetForegroundColor},
 };
 use serde_json::Value;
 use similar::{ChangeTag, TextDiff};
-use unicode_width::UnicodeWidthChar;
-
-use crate::event::{BashReport, BashStatus, EditSnapshot, Outcome};
 
 const PATH_FOREGROUND: Color = Color::Rgb {
     r: 80,
@@ -512,7 +513,7 @@ pub(crate) fn wrap_line(line: Line, width: usize) -> Vec<Line> {
         return vec![Vec::new()];
     }
     let mut output = vec![Vec::new()];
-    let mut used = 0;
+    let mut wrapper = LineWrapper::by_cells(width, 0);
     for source in line {
         let mut current = String::new();
         for character in source.text.chars() {
@@ -524,11 +525,10 @@ pub(crate) fn wrap_line(line: Line, width: usize) -> Vec<Line> {
                         .push(span(std::mem::take(&mut current), source.style));
                 }
                 output.push(Vec::new());
-                used = 0;
+                wrapper.hard_break();
                 continue;
             }
-            let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
-            if used > 0 && used + character_width > width {
+            if wrapper.advance(character) {
                 if !current.is_empty() {
                     output
                         .last_mut()
@@ -536,10 +536,8 @@ pub(crate) fn wrap_line(line: Line, width: usize) -> Vec<Line> {
                         .push(span(std::mem::take(&mut current), source.style));
                 }
                 output.push(Vec::new());
-                used = 0;
             }
             current.push(character);
-            used += character_width;
         }
         if !current.is_empty() {
             output
@@ -685,11 +683,4 @@ pub(crate) fn sanitize(value: &str) -> String {
         }
     }
     output
-}
-
-pub(crate) fn display_width(value: &str) -> usize {
-    value
-        .chars()
-        .map(|character| UnicodeWidthChar::width(character).unwrap_or(0))
-        .sum()
 }

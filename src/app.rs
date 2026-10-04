@@ -1,7 +1,5 @@
 use std::path::Path;
 
-use tokio::sync::mpsc::UnboundedSender;
-
 use crate::{
     agent::{self, AgentRequest},
     cancellation::Cancellation,
@@ -12,7 +10,7 @@ use crate::{
     config::{self, ConfigPaths},
     context::{self, Context},
     error::{Error, Result},
-    event::ProgressEvent,
+    event::EventSink,
     history::StoredHistory,
     session::{self, SessionWriteGuard, Turn},
 };
@@ -21,7 +19,7 @@ pub async fn execute(
     cli: Cli,
     cwd: &Path,
     paths: &ConfigPaths,
-    progress: UnboundedSender<ProgressEvent>,
+    events: EventSink,
     cancellation: Cancellation,
 ) -> Result<String> {
     if let Some(command) = cli.command {
@@ -38,7 +36,7 @@ pub async fn execute(
                     .into(),
             ));
         }
-        return execute_command(command, cwd, paths, &progress, &cancellation).await;
+        return execute_command(command, cwd, paths, &events, &cancellation).await;
     }
 
     validate_ports(&cli.ports).map_err(Error::Message)?;
@@ -71,7 +69,7 @@ pub async fn execute(
                 allow_writes: cli.allow_writes,
                 ports: &cli.ports,
                 remote_ports: &cli.remote_ports,
-                progress: &progress,
+                events: &events,
                 cancellation,
             })
             .await
@@ -83,7 +81,7 @@ async fn execute_command(
     command: Command,
     cwd: &Path,
     paths: &ConfigPaths,
-    progress: &UnboundedSender<ProgressEvent>,
+    events: &EventSink,
     cancellation: &Cancellation,
 ) -> Result<String> {
     match command {
@@ -128,7 +126,7 @@ async fn execute_command(
         Command::Auth(args) => match args.operation {
             AuthOperation::Login { provider } if provider == "codex" => {
                 tokio::select! {
-                    result = crate::oauth::login(progress) => result?,
+                    result = crate::oauth::login(events) => result?,
                     _ = cancellation.cancelled() => return Err(Error::Interrupted),
                 }
                 Ok("Codex login saved.\n".into())
@@ -329,7 +327,7 @@ fn history_excerpt(value: &str) -> String {
     if text.is_empty() {
         return "(empty)".into();
     }
-    if crate::ui_layout::display_width(&text) <= HISTORY_EXCERPT_WIDTH {
+    if crate::ui_text::display_width(&text) <= HISTORY_EXCERPT_WIDTH {
         return text;
     }
     let mut excerpt = String::new();
@@ -371,7 +369,7 @@ struct PromptRequest<'a> {
     allow_writes: bool,
     ports: &'a [PortMapping],
     remote_ports: &'a [RemotePortMapping],
-    progress: &'a UnboundedSender<ProgressEvent>,
+    events: &'a EventSink,
     cancellation: Cancellation,
 }
 
@@ -387,7 +385,7 @@ async fn run_prompt(request: PromptRequest<'_>) -> Result<String> {
         allow_writes,
         ports,
         remote_ports,
-        progress,
+        events,
         cancellation,
     } = request;
     if (new || btw) && context.is_none() {
@@ -411,7 +409,7 @@ async fn run_prompt(request: PromptRequest<'_>) -> Result<String> {
         remote_ports,
         history: prepared.history,
         prompt,
-        progress: progress.clone(),
+        events: events.clone(),
         cancellation,
     })
     .await?;

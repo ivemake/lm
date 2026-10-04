@@ -1,0 +1,481 @@
+use super::*;
+
+#[test]
+fn relative_paths_resolve_from_invocation_directory() {
+    let sandbox = SandboxTurn::for_test(Path::new("/tmp/project/src"));
+    assert_eq!(
+        sandbox.resolve("../Cargo.toml").unwrap(),
+        Path::new("/tmp/project/src/../Cargo.toml")
+    );
+    assert_eq!(
+        sandbox.resolve("/etc/hosts").unwrap(),
+        Path::new("/etc/hosts")
+    );
+}
+
+#[test]
+fn occupied_host_port_fails_with_mapping_context() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = listener.local_addr().unwrap().port();
+    let error = check_host_ports(&[PortMapping { host, guest: 3000 }]).unwrap_err();
+    assert!(error.to_string().contains(&format!("{host}:3000")));
+    drop(listener);
+    check_host_ports(&[PortMapping { host, guest: 3000 }]).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires the microsandbox runtime and hardware virtualization"]
+async fn real_microvm_publishes_tcp_with_no_egress_and_releases_port() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    std::fs::write(temp.path().join("index.html"), "published-port-ok").unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = listener.local_addr().unwrap().port();
+    drop(listener);
+    let config = EffectiveSandboxConfig {
+        image: "alpine".into(),
+        memory_mib: 512,
+        vcpus: 1,
+        network_allowlist: Vec::new(),
+    };
+    let sandbox = SandboxTurn::start(
+        &config,
+        temp.path(),
+        temp.path(),
+        false,
+        &[PortMapping { host, guest: 3000 }],
+    )
+    .await
+    .unwrap();
+    // Always stop the sandbox before asserting the exercise result.
+    let result: std::result::Result<(), String> = async {
+        let output = sandbox
+            .run_shell(
+                "busybox httpd -p 0.0.0.0:3000 -h /workspace",
+                Duration::from_secs(10),
+                1024,
+                None,
+            )
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        if output.code != 0 {
+            return Err(format!(
+                "httpd failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let mut last_error = String::new();
+        for _ in 0..20 {
+            match client.get(format!("http://127.0.0.1:{host}/")).send().await {
+                Ok(response) => {
+                    let body = response.text().await.map_err(|error| error.to_string())?;
+                    if body == "published-port-ok" {
+                        return Ok(());
+                    }
+                    last_error = format!("unexpected response: {body}");
+                }
+                Err(error) => last_error = error.to_string(),
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Err(last_error)
+    }
+    .await;
+    let shutdown = sandbox.shutdown().await;
+    shutdown.unwrap();
+    result.unwrap();
+    let released = std::net::TcpListener::bind(("127.0.0.1", host));
+    assert!(
+        released.is_ok(),
+        "forwarded port was not released: {released:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires hardware virtualization and LM_FORWARD_TEST_IMAGE with socat and busybox"]
+async fn real_microvm_forwards_both_directions() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    std::fs::write(temp.path().join("index.html"), "guest-response").unwrap();
+    let config = EffectiveSandboxConfig {
+        image: std::env::var("LM_FORWARD_TEST_IMAGE")
+            .expect("set an OCI image containing socat and busybox"),
+        memory_mib: 512,
+        vcpus: 1,
+        network_allowlist: Vec::new(),
+    };
+    // Keep the destination bound: reverse forwarding must not preflight
+    // or attempt to bind this host service port.
+    let service = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let remote = RemotePortMapping {
+        guest: 15432,
+        host: service.local_addr().unwrap().port(),
+    };
+    let available = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let local = PortMapping {
+        host: available.local_addr().unwrap().port(),
+        guest: 3000,
+    };
+    drop(available);
+    // Exercise reverse-only (IP NIC disabled) as well as both directions.
+    for ports in [vec![], vec![local]] {
+        let sandbox = SandboxTurn::start_with_forwards(
+            &config,
+            temp.path(),
+            temp.path(),
+            false,
+            &ports,
+            &[remote],
+        )
+        .await
+        .unwrap();
+        let exercise = async {
+            let exchange = async {
+                let (mut socket, _) = service.accept().await.unwrap();
+                let mut request = [0; 7];
+                socket.read_exact(&mut request).await.unwrap();
+                assert_eq!(&request, b"request");
+                socket.write_all(b"host-response").await.unwrap();
+                socket.shutdown().await.unwrap();
+            };
+            let guest = sandbox.run_shell(
+                "printf request | socat - TCP4:127.0.0.1:15432",
+                Duration::from_secs(10),
+                4096,
+                None,
+            );
+            let (_, output) = tokio::join!(exchange, guest);
+            let output = output.unwrap();
+            assert_eq!(
+                output.code,
+                0,
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(output.stdout, b"host-response");
+            if !ports.is_empty() {
+                let output = sandbox
+                    .run_shell(
+                        "busybox httpd -p 0.0.0.0:3000 -h /workspace",
+                        Duration::from_secs(10),
+                        4096,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(output.code, 0);
+                let client = reqwest::Client::builder()
+                    .no_proxy()
+                    .timeout(Duration::from_secs(2))
+                    .build()
+                    .unwrap();
+                let mut body = String::new();
+                for _ in 0..20 {
+                    if let Ok(response) = client
+                        .get(format!("http://127.0.0.1:{}/", local.host))
+                        .send()
+                        .await
+                    {
+                        body = response.text().await.unwrap();
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                assert_eq!(body, "guest-response");
+            }
+            // A second listener on the occupied guest port must not report
+            // readiness or connect to the service as a startup probe.
+            if let Runtime::Microsandbox(vm) = &sandbox.inner.runtime {
+                let mut duplicate =
+                    crate::sandbox_forward::ReverseForwards::prepare(&[remote]).unwrap();
+                let error = duplicate.start_guest(vm, &[remote]).await.unwrap_err();
+                assert!(error.contains("15432"));
+            }
+        };
+        // Spawn the exercise so panics still pass through VM cleanup.
+        let result =
+            std::panic::AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(30), exercise));
+        let result = futures::FutureExt::catch_unwind(result).await;
+        sandbox.shutdown().await.unwrap();
+        result.unwrap().unwrap();
+    }
+    std::net::TcpListener::bind(("127.0.0.1", local.host)).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires the microsandbox runtime and hardware virtualization"]
+async fn real_microvm_default_workspace_rejects_mutation() {
+    use clap::Parser;
+
+    use crate::tools::files::{self, EditArgs, ReadArgs, WriteArgs};
+
+    // Exercise both context-style mounts and standalone invocation roots.
+    for context in [false, true] {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        std::fs::write(temp.path().join("note.txt"), "original").unwrap();
+        std::fs::create_dir(temp.path().join("nested")).unwrap();
+        std::os::unix::fs::symlink("note.txt", temp.path().join("link")).unwrap();
+        if context {
+            std::fs::create_dir(temp.path().join(".lm")).unwrap();
+            std::fs::write(temp.path().join(".lm/secret"), "host state").unwrap();
+        }
+        let config = EffectiveSandboxConfig {
+            image: "alpine".into(),
+            memory_mib: 512,
+            vcpus: 1,
+            network_allowlist: Vec::new(),
+        };
+        let cwd = if context {
+            temp.path().join("nested")
+        } else {
+            temp.path().to_path_buf()
+        };
+        let cli = crate::cli::Cli::try_parse_from(["lm", "Review the workspace"]).unwrap();
+        let sandbox = SandboxTurn::start(&config, temp.path(), &cwd, cli.allow_writes, &[])
+            .await
+            .unwrap();
+        let expected_cwd = if context {
+            "/workspace/nested"
+        } else {
+            "/workspace"
+        };
+        let output = sandbox.run_shell(
+                &format!("test \"$(pwd)\" = {expected_cwd} && test ! -e /workspace/.lm/secret && test \"$(cat /workspace/note.txt)\" = original"),
+                Duration::from_secs(30), 1024, None,
+            ).await.unwrap();
+        assert_eq!(output.code, 0);
+
+        for command in [
+            "printf changed > /workspace/note.txt",
+            "touch /workspace/new.txt",
+            "mkdir /workspace/new-dir",
+            "mv /workspace/note.txt /workspace/renamed.txt",
+            "rm /workspace/note.txt",
+            "printf changed > /workspace/link",
+            "ln -s /workspace/note.txt /tmp/workspace-link && printf changed > /tmp/workspace-link",
+        ] {
+            let output = sandbox
+                .run_shell(command, Duration::from_secs(30), 1024, None)
+                .await
+                .unwrap();
+            assert_ne!(output.code, 0, "unexpected success: {command}");
+        }
+        let relative = if context { "../note.txt" } else { "note.txt" };
+        for path in [
+            relative,
+            "/workspace/new.txt",
+            "/workspace/link",
+            "/tmp/workspace-link",
+        ] {
+            assert!(
+                files::write(
+                    &sandbox,
+                    WriteArgs {
+                        path: path.into(),
+                        content: "changed".into()
+                    }
+                )
+                .await
+                .is_err()
+            );
+        }
+        for path in [relative, "/workspace/link", "/tmp/workspace-link"] {
+            assert!(
+                files::edit(
+                    &sandbox,
+                    EditArgs {
+                        path: path.into(),
+                        old_text: "original".into(),
+                        new_text: "changed".into()
+                    }
+                )
+                .await
+                .is_err()
+            );
+        }
+        assert_eq!(
+            files::read(
+                &sandbox,
+                ReadArgs {
+                    path: relative.into(),
+                    offset: 1,
+                    limit: 1
+                }
+            )
+            .await
+            .unwrap(),
+            "original"
+        );
+
+        files::write(
+            &sandbox,
+            WriteArgs {
+                path: "/tmp/scratch".into(),
+                content: "original".into(),
+            },
+        )
+        .await
+        .unwrap();
+        files::edit(
+            &sandbox,
+            EditArgs {
+                path: "/tmp/scratch".into(),
+                old_text: "original".into(),
+                new_text: "edited".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let output = sandbox
+            .run_shell(
+                "test \"$(cat /tmp/scratch)\" = edited && printf shell > /tmp/shell-scratch",
+                Duration::from_secs(30),
+                1024,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(output.code, 0);
+        sandbox.shutdown().await.unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("note.txt")).unwrap(),
+            "original"
+        );
+        assert!(temp.path().join("link").is_symlink());
+        assert!(!temp.path().join("new.txt").exists());
+        assert!(!temp.path().join("new-dir").exists());
+        assert!(!temp.path().join("renamed.txt").exists());
+        if context {
+            assert_eq!(
+                std::fs::read_to_string(temp.path().join(".lm/secret")).unwrap(),
+                "host state"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the microsandbox runtime and hardware virtualization"]
+async fn real_microvm_persists_workspace_and_hides_lm_state() {
+    use clap::Parser;
+
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    std::fs::create_dir(temp.path().join(".lm")).unwrap();
+    std::fs::write(temp.path().join(".lm/secret"), "host state").unwrap();
+    let config = EffectiveSandboxConfig {
+        image: "alpine".into(),
+        memory_mib: 512,
+        vcpus: 1,
+        network_allowlist: Vec::new(),
+    };
+    let invocation_dir = temp.path().join("nested");
+    std::fs::create_dir(&invocation_dir).unwrap();
+    let cli = crate::cli::Cli::try_parse_from(["lm", "--write", "Edit the workspace"]).unwrap();
+    let sandbox = SandboxTurn::start(&config, temp.path(), &invocation_dir, cli.allow_writes, &[])
+        .await
+        .unwrap();
+    let output = sandbox
+            .run_shell(
+                "test \"$(pwd)\" = /workspace/nested && test ! -e ../.lm/secret && printf isolated > ../result.txt",
+                Duration::from_secs(30),
+                1024,
+                None,
+            )
+            .await
+            .unwrap();
+    assert_eq!(output.code, 0);
+
+    // File tools share the guest filesystem with the shell, including
+    // symlinks from the workspace to ephemeral guest paths.
+    use crate::tools::files::{self, EditArgs, ReadArgs, WriteArgs};
+    files::write(
+        &sandbox,
+        WriteArgs {
+            path: "tool-file.txt".into(),
+            content: "original".into(),
+        },
+    )
+    .await
+    .unwrap();
+    files::edit(
+        &sandbox,
+        EditArgs {
+            path: "tool-file.txt".into(),
+            old_text: "original".into(),
+            new_text: "edited".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let output = sandbox
+        .run_shell(
+            "ln -s /tmp/lm-guest-file /workspace/guest-link",
+            Duration::from_secs(30),
+            1024,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(output.code, 0);
+    files::write(
+        &sandbox,
+        WriteArgs {
+            path: "../guest-link".into(),
+            content: "original".into(),
+        },
+    )
+    .await
+    .unwrap();
+    files::edit(
+        &sandbox,
+        EditArgs {
+            path: "../guest-link".into(),
+            old_text: "original".into(),
+            new_text: "edited".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        files::read(
+            &sandbox,
+            ReadArgs {
+                path: "/tmp/lm-guest-file".into(),
+                offset: 1,
+                limit: 1,
+            }
+        )
+        .await
+        .unwrap(),
+        "edited"
+    );
+    let output = sandbox
+        .run_shell(
+            "test -L /workspace/guest-link && test \"$(cat /workspace/guest-link)\" = edited",
+            Duration::from_secs(30),
+            1024,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(output.code, 0);
+    sandbox.shutdown().await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(invocation_dir.join("tool-file.txt")).unwrap(),
+        "edited"
+    );
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("result.txt")).unwrap(),
+        "isolated"
+    );
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join(".lm/secret")).unwrap(),
+        "host state"
+    );
+}

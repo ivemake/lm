@@ -1,13 +1,14 @@
 use std::io::{self, Write};
 
+use crate::{
+    ui_layout::sanitize,
+    ui_text::{LineWrapper, display_width},
+};
 use crossterm::{
     queue,
     style::{Attribute, Color, SetAttribute, SetForegroundColor},
 };
 use pulldown_cmark::{Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd};
-use unicode_width::UnicodeWidthChar;
-
-use crate::ui_layout::sanitize;
 
 /// A restrained green that remains legible beside successful tool cards.
 /// Deeper heading levels step toward the success card's dark green background.
@@ -291,14 +292,11 @@ fn wrap_line(line: Line, width: usize) -> Vec<Vec<Span>> {
 
     let continuation_width = spans_width(&line.continuation);
     let mut rows = vec![Vec::new()];
-    let mut used = 0;
-    let mut has_content = false;
+    let mut wrapper = LineWrapper::by_content(width, continuation_width);
     for span in line.spans {
         for character in span.text.chars() {
-            let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
-            if has_content && used + character_width > width {
+            if wrapper.advance(character) {
                 rows.push(line.continuation.clone());
-                used = continuation_width;
             }
             let mut encoded = [0; 4];
             push_span(
@@ -306,8 +304,6 @@ fn wrap_line(line: Line, width: usize) -> Vec<Vec<Span>> {
                 character.encode_utf8(&mut encoded),
                 span.style,
             );
-            used += character_width;
-            has_content = true;
         }
     }
     rows
@@ -315,12 +311,6 @@ fn wrap_line(line: Line, width: usize) -> Vec<Vec<Span>> {
 
 fn spans_width(spans: &[Span]) -> usize {
     spans.iter().map(|span| display_width(&span.text)).sum()
-}
-
-fn display_width(text: &str) -> usize {
-    text.chars()
-        .map(|character| UnicodeWidthChar::width(character).unwrap_or(0))
-        .sum()
 }
 
 fn parse(markdown: &str) -> Document {

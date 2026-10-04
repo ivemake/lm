@@ -176,6 +176,7 @@ pub async fn write(sandbox: &SandboxTurn, args: WriteArgs) -> std::result::Resul
     ))
 }
 
+#[cfg(test)]
 pub async fn edit(sandbox: &SandboxTurn, args: EditArgs) -> std::result::Result<String, String> {
     edit_with_snapshot(sandbox, args)
         .await

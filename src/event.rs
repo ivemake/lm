@@ -1,4 +1,21 @@
-use serde_json::Value;
+use tokio::sync::mpsc::UnboundedSender;
+
+/// Fire-and-forget progress transport. A closed renderer never changes the
+/// outcome of the operation producing an event.
+#[derive(Clone, Debug)]
+pub(crate) struct EventSink {
+    sender: UnboundedSender<ProgressEvent>,
+}
+
+impl EventSink {
+    pub(crate) fn new(sender: UnboundedSender<ProgressEvent>) -> Self {
+        Self { sender }
+    }
+
+    pub(crate) fn emit(&self, event: ProgressEvent) {
+        let _ = self.sender.send(event);
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -26,15 +43,6 @@ pub struct EditSnapshot {
 }
 
 impl EditSnapshot {
-    /// Build location and context from source captured inside the sandbox
-    /// before the edit tool mutates the file.
-    pub fn from_source(args: &str, source: &str) -> Option<Self> {
-        let value: Value = serde_json::from_str(args).ok()?;
-        let old_text = value.get("old_text")?.as_str()?;
-        let new_text = value.get("new_text")?.as_str()?;
-        Self::from_edit(source, old_text, new_text)
-    }
-
     pub fn from_edit(source: &str, old_text: &str, new_text: &str) -> Option<Self> {
         let mut matches = source.match_indices(old_text);
         let (index, _) = matches.next()?;

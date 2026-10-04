@@ -2,10 +2,9 @@ use std::time::Duration;
 
 use rig::schemars::JsonSchema;
 use serde::Deserialize;
-use tokio::sync::mpsc::UnboundedSender;
 
 use crate::{
-    event::{BashReport, BashStatus, ProgressEvent},
+    event::{BashReport, BashStatus, EventSink, ProgressEvent},
     sandbox::{CommandError, SandboxTurn},
 };
 
@@ -29,7 +28,7 @@ fn default_timeout() -> u64 {
 pub async fn run(
     sandbox: &SandboxTurn,
     args: BashArgs,
-    progress: Option<&UnboundedSender<ProgressEvent>>,
+    events: Option<&EventSink>,
 ) -> std::result::Result<String, String> {
     if args.command.trim().is_empty() {
         return Err("command cannot be empty".into());
@@ -45,7 +44,7 @@ pub async fn run(
             &args.command,
             Duration::from_secs(args.timeout_seconds),
             MAX_OUTPUT_BYTES,
-            progress,
+            events,
         )
         .await;
     let report = match output {
@@ -71,8 +70,8 @@ pub async fn run(
         },
         Err(CommandError::Message(message)) => return Err(message),
     };
-    if let Some(progress) = progress {
-        let _ = progress.send(ProgressEvent::BashFinished(report.clone()));
+    if let Some(events) = events {
+        events.emit(ProgressEvent::BashFinished(report.clone()));
     }
     format_report(&report)
 }
@@ -137,6 +136,7 @@ mod tests {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         let sandbox = SandboxTurn::for_test_with_allow_writes(temp.path(), true);
         let (progress, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let progress = EventSink::new(progress);
         let task = tokio::spawn(async move {
             run(
                 &sandbox,
