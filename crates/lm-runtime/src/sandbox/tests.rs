@@ -209,8 +209,6 @@ async fn real_microvm_forwards_both_directions() {
 #[tokio::test]
 #[ignore = "requires the microsandbox runtime and hardware virtualization"]
 async fn real_microvm_default_workspace_rejects_mutation() {
-    use clap::Parser;
-
     use crate::tools::files::{self, EditArgs, ReadArgs, WriteArgs};
 
     // Exercise both context-style mounts and standalone invocation roots.
@@ -234,8 +232,8 @@ async fn real_microvm_default_workspace_rejects_mutation() {
         } else {
             temp.path().to_path_buf()
         };
-        let cli = crate::cli::Cli::try_parse_from(["lm", "Review the workspace"]).unwrap();
-        let sandbox = SandboxTurn::start(&config, temp.path(), &cwd, cli.allow_writes, &[])
+
+        let sandbox = SandboxTurn::start(&config, temp.path(), &cwd, false, &[])
             .await
             .unwrap();
         let expected_cwd = if context {
@@ -362,8 +360,6 @@ async fn real_microvm_default_workspace_rejects_mutation() {
 #[tokio::test]
 #[ignore = "requires the microsandbox runtime and hardware virtualization"]
 async fn real_microvm_persists_workspace_and_hides_lm_state() {
-    use clap::Parser;
-
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     std::fs::create_dir(temp.path().join(".lm")).unwrap();
     std::fs::write(temp.path().join(".lm/secret"), "host state").unwrap();
@@ -375,8 +371,7 @@ async fn real_microvm_persists_workspace_and_hides_lm_state() {
     };
     let invocation_dir = temp.path().join("nested");
     std::fs::create_dir(&invocation_dir).unwrap();
-    let cli = crate::cli::Cli::try_parse_from(["lm", "--write", "Edit the workspace"]).unwrap();
-    let sandbox = SandboxTurn::start(&config, temp.path(), &invocation_dir, cli.allow_writes, &[])
+    let sandbox = SandboxTurn::start(&config, temp.path(), &invocation_dir, false, &[])
         .await
         .unwrap();
     let output = sandbox

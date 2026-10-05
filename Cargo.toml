@@ -1,38 +1,63 @@
-[package]
-name = "lm"
+[workspace]
+members = [".", "crates/lm-core", "crates/lm-state", "crates/lm-runtime", "crates/lm-terminal"]
+resolver = "2"
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
-resolver = "2"
-description = "A minimal Unix-native AI agent harness"
-license = "MIT"
 rust-version = "1.94"
+license = "MIT"
 
-[dependencies]
+[workspace.dependencies]
+lm-core = { path = "crates/lm-core" }
+lm-state = { path = "crates/lm-state" }
+lm-runtime = { path = "crates/lm-runtime" }
+lm-terminal = { path = "crates/lm-terminal" }
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 clap = { version = "4.6.7", features = ["derive"] }
+crossterm = { version = "0.29.0", default-features = false }
+futures = { version = "0.3.34", default-features = false, features = ["std"] }
 libc = "0.2.189"
+microsandbox = { version = "=0.7.2", default-features = false, features = ["local", "net", "download-binaries"] }
+pulldown-cmark = { version = "0.13.0", default-features = false }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "form"] }
-rig = { package = "rig-core", version = "=0.42.0", default-features = false, features = ["reqwest", "rustls"] }
+rig = { package = "rig-core", version = "=0.42.0", default-features = false }
 rig-agent = { version = "=0.42.0", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
-thiserror = "2.0.21"
-chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
-crossterm = { version = "0.29.0", default-features = false }
-futures = { version = "0.3.34", default-features = false, features = ["std"] }
 similar = "3.2.0"
-pulldown-cmark = { version = "0.13.0", default-features = false }
+tempfile = "3.27.0"
+thiserror = "2.0.21"
 tokio = { version = "1.53.1", features = ["net", "fs", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
 toml = "1.1.6"
 unicode-width = "0.2.2"
 uuid = { version = "1.26.1", features = ["v4"] }
-microsandbox = { version = "=0.7.2", default-features = false, features = ["local", "net", "download-binaries"] }
-tempfile = "3.27.0"
+assert_cmd = "2.2.2"
+
+[package]
+name = "lm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "A minimal Unix-native AI agent harness"
+license.workspace = true
+
+[dependencies]
+lm-core.workspace = true
+lm-state.workspace = true
+lm-runtime.workspace = true
+lm-terminal.workspace = true
+chrono.workspace = true
+clap.workspace = true
+tokio.workspace = true
+unicode-width.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
-tokio = { version = "1.53.1", features = ["test-util"] }
-assert_cmd = "2.2.2"
-rig = { package = "rig-core", version = "=0.42.0", default-features = false, features = ["test-utils"] }
+assert_cmd.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
 
 [profile.release]
 lto = "fat"

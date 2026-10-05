@@ -7,10 +7,9 @@ use std::{
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 use uuid::Uuid;
 
-use crate::{
-    context::Context,
-    error::{Error, Result},
-};
+use lm_core::error::{Error, Result};
+
+use crate::context::Context;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -408,16 +407,14 @@ fn format_string_array(values: &[String]) -> String {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct NetworkAllowRule {
+pub struct NetworkAllowRule {
     pub host: String,
     pub wildcard: bool,
     pub port: Option<u16>,
     pub is_ip: bool,
 }
 
-pub(crate) fn parse_network_allow_rule(
-    rule: &str,
-) -> std::result::Result<NetworkAllowRule, String> {
+pub fn parse_network_allow_rule(rule: &str) -> std::result::Result<NetworkAllowRule, String> {
     if rule.is_empty() {
         return Err("rule cannot be empty".into());
     }

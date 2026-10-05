@@ -1,0 +1,29 @@
+[package]
+name = "lm-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+lm-core.workspace = true
+lm-state.workspace = true
+base64.workspace = true
+chrono.workspace = true
+libc.workspace = true
+futures.workspace = true
+microsandbox.workspace = true
+reqwest.workspace = true
+rig = { workspace = true, features = ["reqwest", "rustls"] }
+rig-agent.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+rig = { workspace = true, features = ["test-utils"] }

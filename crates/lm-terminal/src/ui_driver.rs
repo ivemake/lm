@@ -16,7 +16,7 @@ use crate::{
 /// Own application cancellation and progress rendering for one invocation.
 /// The application receives the only progress sink it needs and a cancellation
 /// token; this driver is the sole owner of process signal handling.
-pub(crate) async fn drive<Start, F>(start: Start) -> Result<()>
+pub async fn drive<Start, F>(start: Start) -> Result<()>
 where
     Start: FnOnce(EventSink, Cancellation) -> F,
     F: Future<Output = Result<String>>,

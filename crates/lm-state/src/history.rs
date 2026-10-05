@@ -4,7 +4,7 @@ use rig::{completion::Message, message::keys_lost_in_round_trip};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::error::{Error, Result};
+use lm_core::error::{Error, Result};
 
 pub(crate) const SCHEMA_VERSION: u32 = 2;
 
@@ -39,7 +39,7 @@ impl StoredHistory {
         )
     }
 
-    pub(crate) fn set_version(&mut self, version: u32) {
+    pub fn set_version(&mut self, version: u32) {
         for message in &mut self.0 {
             message.version = version;
         }
@@ -62,8 +62,8 @@ impl StoredHistory {
             .map_err(|error| Error::Agent(format!("encode session history: {error}")))
     }
 
-    #[cfg(test)]
-    pub(crate) fn values(&self) -> Vec<Value> {
+    #[doc(hidden)]
+    pub fn values(&self) -> Vec<Value> {
         self.0.iter().map(|message| message.value.clone()).collect()
     }
 }
@@ -313,7 +313,9 @@ mod tests {
     }
 
     fn fixture() -> StoredHistory {
-        legacy(serde_json::from_str(include_str!("../tests/fixtures/history-v1.json")).unwrap())
+        legacy(
+            serde_json::from_str(include_str!("../../../tests/fixtures/history-v1.json")).unwrap(),
+        )
     }
 
     #[test]

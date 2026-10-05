@@ -68,7 +68,6 @@ fn render_prose(prose: &str, width: usize) -> Vec<Line> {
     }
 }
 
-pub(crate) use crate::ui_driver::drive;
 #[cfg(test)]
 use crate::ui_driver::drive_with_ui;
 

@@ -6,7 +6,7 @@ pub(crate) fn character_width(character: char) -> usize {
     character.width().unwrap_or(0)
 }
 
-pub(crate) fn display_width(value: &str) -> usize {
+pub fn display_width(value: &str) -> usize {
     value.chars().map(character_width).sum()
 }
 

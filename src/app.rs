@@ -1,16 +1,15 @@
 use std::path::Path;
 
-use crate::{
-    agent::{self, AgentRequest},
-    cancellation::Cancellation,
-    cli::{
-        AuthOperation, Cli, Command, ConfigOperation, PortMapping, ReasoningEffort,
-        RemotePortMapping, validate_ports, validate_remote_ports,
-    },
+use crate::cli::{AuthOperation, Cli, Command, ConfigOperation};
+use lm_core::{
+    Cancellation, EventSink, PortMapping, ReasoningEffort, RemotePortMapping,
+    error::{Error, Result},
+    validate_ports, validate_remote_ports,
+};
+use lm_runtime::{self as agent, AgentRequest};
+use lm_state::{
     config::{self, ConfigPaths},
     context::{self, Context},
-    error::{Error, Result},
-    event::EventSink,
     history::StoredHistory,
     session::{self, SessionWriteGuard, Turn},
 };
@@ -65,7 +64,7 @@ pub async fn execute(
                 prompt: &prompt,
                 new: cli.new,
                 btw: cli.btw,
-                effort: cli.effort,
+                effort: cli.effort.map(Into::into),
                 allow_writes: cli.allow_writes,
                 ports: &cli.ports,
                 remote_ports: &cli.remote_ports,
@@ -126,7 +125,7 @@ async fn execute_command(
         Command::Auth(args) => match args.operation {
             AuthOperation::Login { provider } if provider == "codex" => {
                 tokio::select! {
-                    result = crate::oauth::login(events) => result?,
+                    result = lm_runtime::login_codex(events) => result?,
                     _ = cancellation.cancelled() => return Err(Error::Interrupted),
                 }
                 Ok("Codex login saved.\n".into())
@@ -312,7 +311,7 @@ fn append_full_turn(output: &mut String, id: usize, turn: &Turn) {
 }
 
 fn append_full_history_body(output: &mut String, value: &str) {
-    let clean = crate::ui_layout::sanitize(value);
+    let clean = lm_terminal::sanitize(value);
     output.push_str(if clean.is_empty() { "(empty)" } else { &clean });
     if !clean.ends_with('\n') {
         output.push('\n');
@@ -322,12 +321,12 @@ fn append_full_history_body(output: &mut String, value: &str) {
 fn history_excerpt(value: &str) -> String {
     use unicode_width::UnicodeWidthChar;
 
-    let clean = crate::ui_layout::sanitize(value);
+    let clean = lm_terminal::sanitize(value);
     let text = clean.split_whitespace().collect::<Vec<_>>().join(" ");
     if text.is_empty() {
         return "(empty)".into();
     }
-    if crate::ui_text::display_width(&text) <= HISTORY_EXCERPT_WIDTH {
+    if lm_terminal::display_width(&text) <= HISTORY_EXCERPT_WIDTH {
         return text;
     }
     let mut excerpt = String::new();

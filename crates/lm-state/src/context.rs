@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use crate::error::{Error, Result};
+use lm_core::error::{Error, Result};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Context {

@@ -1,0 +1,16 @@
+[package]
+name = "lm-terminal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+lm-core.workspace = true
+crossterm.workspace = true
+pulldown-cmark.workspace = true
+serde_json.workspace = true
+similar.workspace = true
+tokio = { workspace = true, features = ["macros", "signal", "sync", "time"] }
+unicode-width.workspace = true

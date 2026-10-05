@@ -8,11 +8,14 @@ use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use lm_core::{
+    Cancellation,
+    error::{Error, Result},
+};
+
 use crate::{
-    cancellation::Cancellation,
     config::Provider,
     context::Context,
-    error::{Error, Result},
     history::{HistoryDecoder, SCHEMA_VERSION, StoredHistory},
 };
 

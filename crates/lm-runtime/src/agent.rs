@@ -318,7 +318,7 @@ mod tests {
     async fn resumes_legacy_history_without_persisting_it_twice() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         let mut stored = StoredHistory::from_values(
-            serde_json::from_str(include_str!("../tests/fixtures/history-v1.json")).unwrap(),
+            serde_json::from_str(include_str!("../../../tests/fixtures/history-v1.json")).unwrap(),
         );
         stored.set_version(1);
         let history = stored.decode().unwrap();

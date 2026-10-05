@@ -3,16 +3,16 @@ use tokio::sync::mpsc::UnboundedSender;
 /// Fire-and-forget progress transport. A closed renderer never changes the
 /// outcome of the operation producing an event.
 #[derive(Clone, Debug)]
-pub(crate) struct EventSink {
+pub struct EventSink {
     sender: UnboundedSender<ProgressEvent>,
 }
 
 impl EventSink {
-    pub(crate) fn new(sender: UnboundedSender<ProgressEvent>) -> Self {
+    pub fn new(sender: UnboundedSender<ProgressEvent>) -> Self {
         Self { sender }
     }
 
-    pub(crate) fn emit(&self, event: ProgressEvent) {
+    pub fn emit(&self, event: ProgressEvent) {
         let _ = self.sender.send(event);
     }
 }
@@ -33,13 +33,13 @@ impl Outcome {
 
 #[derive(Clone, Debug)]
 pub struct EditSnapshot {
-    pub(crate) start_line: usize,
-    pub(crate) before: Vec<(usize, String)>,
-    pub(crate) after: Vec<(usize, String)>,
-    pub(crate) old_text: String,
-    pub(crate) new_text: String,
-    pub(crate) omitted_before: bool,
-    pub(crate) omitted_after: bool,
+    pub start_line: usize,
+    pub before: Vec<(usize, String)>,
+    pub after: Vec<(usize, String)>,
+    pub old_text: String,
+    pub new_text: String,
+    pub omitted_before: bool,
+    pub omitted_after: bool,
 }
 
 impl EditSnapshot {

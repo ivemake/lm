@@ -1,31 +1,11 @@
-mod agent;
 mod app;
-mod cancellation;
 mod cli;
-mod config;
-mod context;
-mod error;
-mod event;
-mod history;
-mod oauth;
-mod progress;
-mod retry;
-mod sandbox;
-mod sandbox_forward;
-#[cfg(test)]
-mod sandbox_host;
-mod sandbox_network;
-mod session;
-mod tools;
-mod ui;
-mod ui_driver;
-mod ui_layout;
-mod ui_markdown;
-mod ui_text;
 
 use std::process::ExitCode;
 
 use clap::Parser;
+use lm_core::Error;
+use lm_state::config::ConfigPaths;
 
 /// Parse the process arguments and run one `lm` invocation.
 pub async fn run() -> ExitCode {
@@ -37,7 +17,7 @@ pub async fn run() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let paths = match config::ConfigPaths::from_env() {
+    let paths = match ConfigPaths::from_env() {
         Ok(paths) => paths,
         Err(error) => {
             eprintln!("lm: {error}");
@@ -45,11 +25,13 @@ pub async fn run() -> ExitCode {
         }
     };
 
-    match ui::drive(|events, cancellation| app::execute(cli, &cwd, &paths, events, cancellation))
-        .await
+    match lm_terminal::drive(|events, cancellation| {
+        app::execute(cli, &cwd, &paths, events, cancellation)
+    })
+    .await
     {
         Ok(()) => ExitCode::SUCCESS,
-        Err(error::Error::Interrupted) => {
+        Err(Error::Interrupted) => {
             eprintln!("lm: interrupted");
             ExitCode::from(130)
         }

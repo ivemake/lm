@@ -4,6 +4,24 @@
 
 It is written in Rust and uses [Rig](https://github.com/0xPlaygrounds/rig) for model and tool execution.
 
+### Workspace architecture
+
+The repository is a Cargo workspace split along runtime boundaries rather than
+individual features:
+
+- `lm` owns command-line parsing and application orchestration.
+- `lm-core` defines cancellation, progress events, errors, and invocation value
+  types shared across the process.
+- `lm-state` owns configuration, context discovery, session locking, and the
+  versioned on-disk history format.
+- `lm-runtime` owns providers, retries, OAuth, the agent loop, Microsandbox, and
+  the built-in tools used during one prompt.
+- `lm-terminal` owns interactive and redirected progress rendering.
+
+Dependencies point inward through these contracts: the state and terminal
+crates do not depend on the agent runtime, and the runtime does not depend on
+the CLI. The internal crates are not published independently.
+
 ## Build
 
 Rust 1.94 or newer is required.
@@ -31,11 +49,11 @@ packages are not required by this build.
 ### Development checks
 
 ```sh
-cargo fmt --check
-cargo check --locked --all-targets
-cargo test --locked --all-targets
-cargo clippy --locked --all-targets -- -D warnings
-cargo +1.94.0 test --locked --all-targets
+cargo fmt --all --check
+cargo check --locked --workspace --all-targets
+cargo test --locked --workspace --all-targets
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo +1.94.0 test --locked --workspace --all-targets
 cargo audit
 ```
 

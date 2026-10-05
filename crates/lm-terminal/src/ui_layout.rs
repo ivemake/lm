@@ -644,7 +644,7 @@ pub(crate) fn failure_summary(outcome: &Outcome, result: &str) -> String {
     }
 }
 
-pub(crate) fn sanitize(value: &str) -> String {
+pub fn sanitize(value: &str) -> String {
     let mut output = String::with_capacity(value.len());
     let mut chars = value.chars().peekable();
     while let Some(character) = chars.next() {

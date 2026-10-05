@@ -91,7 +91,7 @@ async fn upgrades_only_on_successful_append_with_private_exact_backup() {
     let session = create_current(&context, &cancellation).await.unwrap();
     let original = write_legacy_session(
         &session,
-        serde_json::from_str(include_str!("../../tests/fixtures/history-v1.json")).unwrap(),
+        serde_json::from_str(include_str!("../../../../tests/fixtures/history-v1.json")).unwrap(),
     );
     let original_turn = {
         let guard = session.lock_shared(&cancellation).await.unwrap();

@@ -2323,26 +2323,76 @@ name = "lm"
 version = "0.1.0"
 dependencies = [
  "assert_cmd",
- "base64 0.23.1",
  "chrono",
  "clap",
- "crossterm",
+ "lm-core",
+ "lm-runtime",
+ "lm-state",
+ "lm-terminal",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "unicode-width",
+ "uuid",
+]
+
+[[package]]
+name = "lm-core"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+ "tokio",
+ "toml",
+]
+
+[[package]]
+name = "lm-runtime"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "chrono",
  "futures",
  "libc",
+ "lm-core",
+ "lm-state",
  "microsandbox",
- "pulldown-cmark",
  "reqwest",
  "rig-agent",
  "rig-core",
  "serde",
  "serde_json",
- "similar",
  "tempfile",
- "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "lm-state"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "libc",
+ "lm-core",
+ "rig-core",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tokio",
  "toml",
- "unicode-width",
  "uuid",
+]
+
+[[package]]
+name = "lm-terminal"
+version = "0.1.0"
+dependencies = [
+ "crossterm",
+ "lm-core",
+ "pulldown-cmark",
+ "serde_json",
+ "similar",
+ "tokio",
+ "unicode-width",
 ]
 
 [[package]]
