@@ -165,6 +165,50 @@ fn sandbox_config_merges_project_fields_over_global_defaults() {
 }
 
 #[test]
+fn sandbox_image_conflicts_with_containerfile_in_the_same_scope() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let project = temp.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    assert!(
+        lm(&project, temp.path())
+            .arg("init")
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(project.join(".lm/Containerfile"), "FROM alpine\n").unwrap();
+    let config_path = project.join(".lm/config.toml");
+    let original = std::fs::read(&config_path).unwrap();
+
+    let output = lm(&project, temp.path())
+        .args(["config", "set", "sandbox.image", "busybox"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("cannot both be specified")
+    );
+    assert_eq!(std::fs::read(config_path).unwrap(), original);
+
+    let global_dir = temp.path().join(".config/lm");
+    std::fs::create_dir_all(&global_dir).unwrap();
+    std::fs::write(global_dir.join("Containerfile"), "FROM alpine\n").unwrap();
+    let output = lm(&project, temp.path())
+        .args(["config", "--global", "set", "sandbox.image", "busybox"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("cannot both be specified")
+    );
+}
+
+#[test]
 fn sandbox_enabled_is_not_a_configuration_key() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let output = lm(temp.path(), temp.path())

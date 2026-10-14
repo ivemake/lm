@@ -6,6 +6,7 @@ mod sandbox;
 mod sandbox_forward;
 #[cfg(test)]
 mod sandbox_host;
+mod sandbox_image;
 mod sandbox_network;
 mod tools;
 

@@ -103,7 +103,16 @@ network_allowlist = [
 ]
 ```
 
-Sandbox fields merge independently from built-in defaults to global configuration to project configuration. Project values win. `network_allowlist` is replaced as one field rather than combined, so a project can set `[]` to override a global list and deny all network access.
+Sandbox resource and network fields merge independently from built-in defaults to global configuration to project configuration. Project values win. `network_allowlist` is replaced as one field rather than combined, so a project can set `[]` to override a global list and deny all network access.
+
+As an alternative to `sandbox.image`, place a `Containerfile` beside the scope's `config.toml`: `.lm/Containerfile` for a project, or `$XDG_CONFIG_HOME/lm/Containerfile` (falling back to `$HOME/.config/lm/Containerfile`) globally. The project image source is atomic: a project `sandbox.image` or `Containerfile` replaces either kind of global image source. A single scope cannot contain both `sandbox.image` and `Containerfile`.
+
+```dockerfile
+FROM alpine:latest
+RUN apk add --no-cache git
+```
+
+`lm` builds this file on first use with Docker, or Podman when Docker is not installed, and caches it in Microsandbox under a BLAKE3 hash of the file contents. Docker receives the Containerfile on stdin via `docker build ... -`; Podman uses `podman build ... -f - .` from a fresh empty directory. No project or configuration directory is supplied as the build context, so `COPY` and `ADD` cannot read host files. Changing the Containerfile selects a new image; changing only the contents behind a mutable `FROM` tag does not, so pin base images by digest when reproducibility matters.
 
 Supported sandbox keys are `sandbox.image`, `sandbox.memory_mib`, `sandbox.vcpus`, and `sandbox.network_allowlist`. `sandbox.image` must be an OCI image reference; host rootfs paths are rejected. The keys can also be changed through the CLI:
 

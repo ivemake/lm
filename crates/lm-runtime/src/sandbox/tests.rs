@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::SandboxImageSource;
 
 #[test]
 fn relative_paths_resolve_from_invocation_directory() {
@@ -32,7 +33,7 @@ async fn real_microvm_publishes_tcp_with_no_egress_and_releases_port() {
     let host = listener.local_addr().unwrap().port();
     drop(listener);
     let config = EffectiveSandboxConfig {
-        image: "alpine".into(),
+        image: SandboxImageSource::Oci("alpine".into()),
         memory_mib: 512,
         vcpus: 1,
         network_allowlist: Vec::new(),
@@ -102,8 +103,10 @@ async fn real_microvm_forwards_both_directions() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     std::fs::write(temp.path().join("index.html"), "guest-response").unwrap();
     let config = EffectiveSandboxConfig {
-        image: std::env::var("LM_FORWARD_TEST_IMAGE")
-            .expect("set an OCI image containing socat and busybox"),
+        image: SandboxImageSource::Oci(
+            std::env::var("LM_FORWARD_TEST_IMAGE")
+                .expect("set an OCI image containing socat and busybox"),
+        ),
         memory_mib: 512,
         vcpus: 1,
         network_allowlist: Vec::new(),
@@ -222,7 +225,7 @@ async fn real_microvm_default_workspace_rejects_mutation() {
             std::fs::write(temp.path().join(".lm/secret"), "host state").unwrap();
         }
         let config = EffectiveSandboxConfig {
-            image: "alpine".into(),
+            image: SandboxImageSource::Oci("alpine".into()),
             memory_mib: 512,
             vcpus: 1,
             network_allowlist: Vec::new(),
@@ -364,7 +367,7 @@ async fn real_microvm_persists_workspace_and_hides_lm_state() {
     std::fs::create_dir(temp.path().join(".lm")).unwrap();
     std::fs::write(temp.path().join(".lm/secret"), "host state").unwrap();
     let config = EffectiveSandboxConfig {
-        image: "alpine".into(),
+        image: SandboxImageSource::Oci("alpine".into()),
         memory_mib: 512,
         vcpus: 1,
         network_allowlist: Vec::new(),

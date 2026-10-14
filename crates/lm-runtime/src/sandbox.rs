@@ -160,10 +160,13 @@ impl SandboxTurn {
         );
         let guest_root_utf8 = utf8_path(&guest_root, "guest workspace")?;
         let guest_cwd_utf8 = utf8_path(&guest_cwd, "guest invocation directory")?;
+        let image = crate::sandbox_image::resolve(&config.image)
+            .await
+            .map_err(Error::Sandbox)?;
         let name = format!("lm-{}", Uuid::new_v4().simple());
 
         let mut builder = Sandbox::builder(&name)
-            .image(config.image.clone())
+            .image(image)
             .cpus(config.vcpus)
             .memory(config.memory_mib)
             .security(microsandbox::sandbox::SecurityProfile::Restricted)

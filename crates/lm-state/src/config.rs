@@ -169,8 +169,14 @@ pub struct Config {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SandboxImageSource {
+    Oci(String),
+    Containerfile(PathBuf),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EffectiveSandboxConfig {
-    pub image: String,
+    pub image: SandboxImageSource,
     pub memory_mib: u32,
     pub vcpus: u8,
     pub network_allowlist: Vec<String>,
@@ -204,7 +210,47 @@ impl ConfigPaths {
     }
 }
 
-pub fn load(path: &Path) -> Result<Config> {
+#[derive(Debug)]
+struct ConfigScope {
+    config: Config,
+    containerfile: Option<PathBuf>,
+}
+
+fn containerfile_path(config_path: &Path) -> Result<PathBuf> {
+    config_path
+        .parent()
+        .map(|directory| directory.join("Containerfile"))
+        .ok_or_else(|| {
+            Error::Message(format!(
+                "invalid configuration path {}",
+                config_path.display()
+            ))
+        })
+}
+
+fn inspect_containerfile(config: &Config, path: &Path) -> Result<Option<PathBuf>> {
+    let containerfile = containerfile_path(path)?;
+    let containerfile = match std::fs::symlink_metadata(&containerfile) {
+        Ok(metadata) if metadata.file_type().is_file() => Some(containerfile),
+        Ok(_) => {
+            return Err(Error::InvalidSandboxConfig {
+                path: path.to_path_buf(),
+                message: format!("{} must be a real regular file", containerfile.display()),
+            });
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(Error::io("inspect", containerfile, error)),
+    };
+    if config.sandbox.image.is_some() && containerfile.is_some() {
+        return Err(Error::InvalidSandboxConfig {
+            path: path.to_path_buf(),
+            message: "sandbox.image and Containerfile cannot both be specified in the same configuration scope".into(),
+        });
+    }
+    Ok(containerfile)
+}
+
+fn load_scope(path: &Path) -> Result<ConfigScope> {
     let config = match std::fs::read_to_string(path) {
         Ok(value) if value.trim().is_empty() => Config::default(),
         Ok(value) => toml::from_str(&value).map_err(|source| Error::InvalidConfig {
@@ -215,38 +261,68 @@ pub fn load(path: &Path) -> Result<Config> {
         Err(error) => return Err(Error::io("read", path, error)),
     };
     config.sandbox.validate(path)?;
-    Ok(config)
+
+    let containerfile = inspect_containerfile(&config, path)?;
+
+    Ok(ConfigScope {
+        config,
+        containerfile,
+    })
+}
+
+pub fn load(path: &Path) -> Result<Config> {
+    Ok(load_scope(path)?.config)
+}
+
+fn scope_image(scope: &ConfigScope) -> Option<SandboxImageSource> {
+    scope
+        .config
+        .sandbox
+        .image
+        .clone()
+        .map(SandboxImageSource::Oci)
+        .or_else(|| {
+            scope
+                .containerfile
+                .clone()
+                .map(SandboxImageSource::Containerfile)
+        })
 }
 
 pub fn effective(paths: &ConfigPaths, context: Option<&Context>) -> Result<EffectiveConfig> {
-    let global = load(&paths.global)?;
+    let global = load_scope(&paths.global)?;
     let local = match context {
-        Some(context) => load(&context.config_path())?,
-        None => Config::default(),
+        Some(context) => load_scope(&context.config_path())?,
+        None => ConfigScope {
+            config: Config::default(),
+            containerfile: None,
+        },
     };
+    let image = scope_image(&local)
+        .or_else(|| scope_image(&global))
+        .unwrap_or_else(|| SandboxImageSource::Oci(DEFAULT_SANDBOX_IMAGE.into()));
 
     Ok(EffectiveConfig {
-        model: local.model.or(global.model),
+        model: local.config.model.or(global.config.model),
         sandbox: EffectiveSandboxConfig {
-            image: local
-                .sandbox
-                .image
-                .or(global.sandbox.image)
-                .unwrap_or_else(|| DEFAULT_SANDBOX_IMAGE.into()),
+            image,
             memory_mib: local
+                .config
                 .sandbox
                 .memory_mib
-                .or(global.sandbox.memory_mib)
+                .or(global.config.sandbox.memory_mib)
                 .unwrap_or(DEFAULT_SANDBOX_MEMORY_MIB),
             vcpus: local
+                .config
                 .sandbox
                 .vcpus
-                .or(global.sandbox.vcpus)
+                .or(global.config.sandbox.vcpus)
                 .unwrap_or(DEFAULT_SANDBOX_VCPUS),
             network_allowlist: local
+                .config
                 .sandbox
                 .network_allowlist
-                .or(global.sandbox.network_allowlist)
+                .or(global.config.sandbox.network_allowlist)
                 .unwrap_or_default(),
         },
     })
@@ -285,7 +361,13 @@ pub fn get(
             .model
             .map(|selection| selection.to_string())
             .ok_or(Error::ModelNotConfigured),
-        "sandbox.image" => Ok(config.sandbox.image),
+        "sandbox.image" => match config.sandbox.image {
+            SandboxImageSource::Oci(image) => Ok(image),
+            SandboxImageSource::Containerfile(path) => Err(Error::Message(format!(
+                "sandbox.image is not set; using {}",
+                path.display()
+            ))),
+        },
         "sandbox.memory_mib" => Ok(config.sandbox.memory_mib.to_string()),
         "sandbox.vcpus" => Ok(config.sandbox.vcpus.to_string()),
         "sandbox.network_allowlist" => Ok(format_string_array(&config.sandbox.network_allowlist)),
@@ -502,6 +584,8 @@ fn validate_dns_name(host: &str) -> std::result::Result<(), String> {
 }
 
 pub fn save(path: &Path, config: &Config) -> Result<()> {
+    config.sandbox.validate(path)?;
+    inspect_containerfile(config, path)?;
     let parent = path
         .parent()
         .ok_or_else(|| Error::Message(format!("invalid configuration path {}", path.display())))?;
@@ -640,11 +724,83 @@ mod tests {
         assert_eq!(
             merged.sandbox,
             EffectiveSandboxConfig {
-                image: "global-image".into(),
+                image: SandboxImageSource::Oci("global-image".into()),
                 memory_mib: 2048,
                 vcpus: 2,
                 network_allowlist: Vec::new(),
             }
+        );
+    }
+
+    #[test]
+    fn project_image_source_overrides_global_source_atomically() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let paths = ConfigPaths {
+            global: temp.path().join("global/config.toml"),
+        };
+        std::fs::create_dir_all(paths.global.parent().unwrap()).unwrap();
+        std::fs::write(
+            paths.global.parent().unwrap().join("Containerfile"),
+            "FROM alpine\n",
+        )
+        .unwrap();
+        let context = Context::at(temp.path().join("project"));
+        std::fs::create_dir_all(&context.lm_dir).unwrap();
+        std::fs::write(
+            context.config_path(),
+            "[sandbox]\nimage = \"project-image\"\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            effective(&paths, Some(&context)).unwrap().sandbox.image,
+            SandboxImageSource::Oci("project-image".into())
+        );
+
+        std::fs::remove_file(context.config_path()).unwrap();
+        std::fs::write(context.lm_dir.join("Containerfile"), "FROM busybox\n").unwrap();
+        std::fs::remove_file(paths.global.parent().unwrap().join("Containerfile")).unwrap();
+        std::fs::write(&paths.global, "[sandbox]\nimage = \"global-image\"\n").unwrap();
+        assert_eq!(
+            effective(&paths, Some(&context)).unwrap().sandbox.image,
+            SandboxImageSource::Containerfile(context.lm_dir.join("Containerfile"))
+        );
+    }
+
+    #[test]
+    fn rejects_image_and_containerfile_in_one_scope() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let path = temp.path().join("config.toml");
+        std::fs::write(&path, "[sandbox]\nimage = \"alpine\"\n").unwrap();
+        std::fs::write(temp.path().join("Containerfile"), "FROM alpine\n").unwrap();
+        let error = load(&path).unwrap_err().to_string();
+        assert!(error.contains("cannot both be specified"), "{error}");
+
+        let error = save(
+            &path,
+            &Config {
+                model: None,
+                sandbox: SandboxConfig {
+                    image: Some("busybox".into()),
+                    ..SandboxConfig::default()
+                },
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("cannot both be specified"), "{error}");
+    }
+
+    #[test]
+    fn rejects_non_regular_containerfile() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let path = temp.path().join("config.toml");
+        std::fs::create_dir(temp.path().join("Containerfile")).unwrap();
+        assert!(
+            load(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("regular file")
         );
     }
 
@@ -658,7 +814,10 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(merged.sandbox.image, "alpine");
+        assert_eq!(
+            merged.sandbox.image,
+            SandboxImageSource::Oci("alpine".into())
+        );
         assert_eq!(merged.sandbox.memory_mib, 1024);
         assert_eq!(merged.sandbox.vcpus, 1);
         assert!(merged.sandbox.network_allowlist.is_empty());
