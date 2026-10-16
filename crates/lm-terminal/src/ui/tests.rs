@@ -573,6 +573,7 @@ async fn driver_emits_the_final_response_once() {
     let ui = Ui::new(&mut stdout, &mut stderr, false, 80);
 
     drive_with_ui(
+        ScreenMode::Alternate,
         |events, _cancellation| async move {
             events.emit(UiEvent::TextDelta("streamed final".into()));
             events.emit(UiEvent::FinalResponse("streamed final\n\n".into()));
@@ -594,6 +595,7 @@ async fn driver_keeps_partial_stream_on_failure() {
     let ui = Ui::new(&mut stdout, &mut stderr, false, 80);
 
     let result = drive_with_ui(
+        ScreenMode::Alternate,
         |events, _cancellation| async move {
             events.emit(UiEvent::TextDelta("partial response".into()));
             Err(Error::Message("persistence failed".into()))

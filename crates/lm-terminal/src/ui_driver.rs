@@ -13,10 +13,19 @@ use crate::{
     ui::Ui,
 };
 
+/// Selects where interactive progress is rendered for an invocation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScreenMode {
+    /// Render on the primary screen without switching terminal buffers.
+    Primary,
+    /// Confine transient progress to the terminal's alternate screen.
+    Alternate,
+}
+
 /// Own application cancellation and progress rendering for one invocation.
 /// The application receives the only progress sink it needs and a cancellation
 /// token; this driver is the sole owner of process signal handling.
-pub async fn drive<Start, F>(start: Start) -> Result<()>
+pub async fn drive<Start, F>(screen_mode: ScreenMode, start: Start) -> Result<()>
 where
     Start: FnOnce(EventSink, Cancellation) -> F,
     F: Future<Output = Result<String>>,
@@ -37,11 +46,15 @@ where
         stdout_is_tty,
         width,
     );
-    drive_with_ui(start, ui).await
+    drive_with_ui(screen_mode, start, ui).await
 }
 
 /// Injectable variant used by tests and alternate front ends.
-pub(crate) async fn drive_with_ui<Start, F, O, E>(start: Start, ui: Ui<O, E>) -> Result<()>
+pub(crate) async fn drive_with_ui<Start, F, O, E>(
+    screen_mode: ScreenMode,
+    start: Start,
+    ui: Ui<O, E>,
+) -> Result<()>
 where
     Start: FnOnce(EventSink, Cancellation) -> F,
     F: Future<Output = Result<String>>,
@@ -51,7 +64,7 @@ where
     let (sender, events) = tokio::sync::mpsc::unbounded_channel();
     let cancellation = Cancellation::new();
     let future = start(EventSink::new(sender), cancellation.clone());
-    drive_future(future, events, ui, cancellation).await
+    drive_future(future, events, ui, cancellation, screen_mode).await
 }
 
 /// A rendering error requests cancellation and waits for application cleanup
@@ -61,13 +74,16 @@ async fn drive_future<F, O, E>(
     mut events: UnboundedReceiver<ProgressEvent>,
     mut ui: Ui<O, E>,
     cancellation: Cancellation,
+    screen_mode: ScreenMode,
 ) -> Result<()>
 where
     F: Future<Output = Result<String>>,
     O: Write,
     E: Write,
 {
-    ui.start().map_err(render_error)?;
+    if screen_mode == ScreenMode::Alternate {
+        ui.start().map_err(render_error)?;
+    }
     tokio::pin!(future);
     let mut events_open = true;
     let mut ticker = tokio::time::interval(Duration::from_millis(80));
@@ -137,12 +153,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn primary_mode_does_not_switch_terminal_buffers() {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let ui = Ui::new(&mut stdout, &mut stderr, true, 80);
+
+        drive_with_ui(
+            ScreenMode::Primary,
+            |_events, _cancellation| async { Ok("status\n".to_owned()) },
+            ui,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(stdout, b"status\n");
+        assert!(stderr.is_empty());
+    }
+
+    #[tokio::test]
+    async fn alternate_mode_switches_and_restores_terminal_buffers() {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let ui = Ui::new(&mut stdout, &mut stderr, true, 80);
+
+        drive_with_ui(
+            ScreenMode::Alternate,
+            |_events, _cancellation| async { Ok("answer\n".to_owned()) },
+            ui,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(stdout, b"answer\n");
+        assert_eq!(stderr, b"\x1b[?1049h\x1b[1;1H\x1b[?25h\x1b[?1049l");
+    }
+
+    #[tokio::test]
     async fn rendering_failure_cancels_and_awaits_cleanup() {
         let cleaned = Arc::new(AtomicBool::new(false));
         let application_cleaned = cleaned.clone();
         let ui = Ui::new(Vec::new(), FailingWriter, false, 80);
 
         let error = drive_with_ui(
+            ScreenMode::Alternate,
             move |events, cancellation| async move {
                 events.emit(ProgressEvent::TextDelta("partial".into()));
                 cancellation.cancelled().await;

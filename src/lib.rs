@@ -25,7 +25,12 @@ pub async fn run() -> ExitCode {
         }
     };
 
-    match lm_terminal::drive(|events, cancellation| {
+    let screen_mode = if cli.executes_prompt() {
+        lm_terminal::ScreenMode::Alternate
+    } else {
+        lm_terminal::ScreenMode::Primary
+    };
+    match lm_terminal::drive(screen_mode, |events, cancellation| {
         app::execute(cli, &cwd, &paths, events, cancellation)
     })
     .await

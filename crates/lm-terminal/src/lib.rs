@@ -14,6 +14,6 @@ mod event {
     pub use lm_core::event::*;
 }
 
-pub use ui_driver::drive;
+pub use ui_driver::{ScreenMode, drive};
 pub use ui_layout::sanitize;
 pub use ui_text::display_width;

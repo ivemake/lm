@@ -69,7 +69,7 @@ fn render_prose(prose: &str, width: usize) -> Vec<Line> {
 }
 
 #[cfg(test)]
-use crate::ui_driver::drive_with_ui;
+use crate::ui_driver::{ScreenMode, drive_with_ui};
 
 #[derive(Debug)]
 struct ActiveTool {

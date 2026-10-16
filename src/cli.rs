@@ -78,6 +78,13 @@ pub struct Cli {
     pub prompt: Option<String>,
 }
 
+impl Cli {
+    /// Whether this invocation runs the agent rather than a status or subcommand operation.
+    pub fn executes_prompt(&self) -> bool {
+        self.command.is_none() && self.prompt.is_some()
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Initialize an lm context in the current directory.
@@ -164,6 +171,31 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
         Cli::try_parse_from(args)
+    }
+
+    #[test]
+    fn only_prompt_invocations_are_execution() {
+        for args in [
+            vec!["lm", "hello"],
+            vec!["lm", "--new", "hello"],
+            vec!["lm", "--", "history"],
+        ] {
+            assert!(parse(&args).unwrap().executes_prompt(), "{args:?}");
+        }
+
+        let id = "550e8400-e29b-41d4-a716-446655440000";
+        for args in [
+            vec!["lm"],
+            vec!["lm", "init"],
+            vec!["lm", "history"],
+            vec!["lm", "show"],
+            vec!["lm", "sessions"],
+            vec!["lm", "switch", id],
+            vec!["lm", "config", "get", "model"],
+            vec!["lm", "auth", "login", "codex"],
+        ] {
+            assert!(!parse(&args).unwrap().executes_prompt(), "{args:?}");
+        }
     }
 
     #[test]
