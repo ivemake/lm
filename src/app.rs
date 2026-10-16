@@ -372,6 +372,15 @@ struct PromptRequest<'a> {
     cancellation: Cancellation,
 }
 
+fn load_project_prompt(workspace_root: &Path) -> Result<Option<String>> {
+    let path = workspace_root.join("AGENTS.md");
+    match std::fs::read_to_string(&path) {
+        Ok(prompt) => Ok(Some(prompt)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(Error::io("read", path, error)),
+    }
+}
+
 async fn run_prompt(request: PromptRequest<'_>) -> Result<String> {
     let PromptRequest {
         context,
@@ -393,6 +402,7 @@ async fn run_prompt(request: PromptRequest<'_>) -> Result<String> {
     let effective = config::effective(paths, context)?;
     let selection = effective.model.ok_or(Error::ModelNotConfigured)?;
     let workspace_root = context.map_or(cwd, |context| context.root.as_path());
+    let project_prompt = load_project_prompt(workspace_root)?;
     let prepared = prepare_session(context, new, btw, &cancellation).await?;
     let started_at = session::now();
 
@@ -407,6 +417,7 @@ async fn run_prompt(request: PromptRequest<'_>) -> Result<String> {
         ports,
         remote_ports,
         history: prepared.history,
+        project_prompt: project_prompt.as_deref(),
         prompt,
         events: events.clone(),
         cancellation,
@@ -491,6 +502,30 @@ mod tests {
             response: response.into(),
             messages: StoredHistory::default(),
         }
+    }
+
+    #[test]
+    fn project_prompt_is_optional_and_preserved_exactly() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        assert_eq!(load_project_prompt(temp.path()).unwrap(), None);
+
+        let contents = "  # Project rules\n\nKeep this spacing.\n";
+        std::fs::write(temp.path().join("AGENTS.md"), contents).unwrap();
+        assert_eq!(
+            load_project_prompt(temp.path()).unwrap().as_deref(),
+            Some(contents)
+        );
+    }
+
+    #[test]
+    fn invalid_project_prompt_reports_its_path() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let path = temp.path().join("AGENTS.md");
+        std::fs::write(&path, [0xff]).unwrap();
+
+        let error = load_project_prompt(temp.path()).unwrap_err().to_string();
+        assert!(error.contains("read"));
+        assert!(error.contains(path.to_str().unwrap()));
     }
 
     #[test]

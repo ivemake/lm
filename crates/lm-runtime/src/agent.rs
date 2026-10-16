@@ -47,6 +47,7 @@ pub struct AgentRequest<'a> {
     pub ports: &'a [PortMapping],
     pub remote_ports: &'a [RemotePortMapping],
     pub history: StoredHistory,
+    pub project_prompt: Option<&'a str>,
     pub prompt: &'a str,
     pub events: EventSink,
     pub cancellation: Cancellation,
@@ -56,6 +57,12 @@ pub struct AgentRequest<'a> {
 pub struct AgentOutcome {
     pub output: String,
     pub messages: StoredHistory,
+}
+
+struct InvocationPrompt<'a> {
+    history: Vec<Message>,
+    project: Option<&'a str>,
+    user: &'a str,
 }
 
 /// Own one complete agent invocation, including sandbox cancellation and
@@ -72,8 +79,11 @@ pub async fn run(request: AgentRequest<'_>) -> Result<AgentOutcome> {
         request.model,
         sandbox.clone(),
         request.effort,
-        history,
-        request.prompt,
+        InvocationPrompt {
+            history,
+            project: request.project_prompt,
+            user: request.prompt,
+        },
         request.events.clone(),
     );
     tokio::pin!(future);
@@ -99,10 +109,14 @@ async fn run_provider(
     model_name: &str,
     sandbox: SandboxTurn,
     effort: Option<ReasoningEffort>,
-    history: Vec<Message>,
-    prompt: &str,
+    prompt: InvocationPrompt<'_>,
     events: EventSink,
 ) -> Result<AgentOutcome> {
+    let InvocationPrompt {
+        history,
+        project,
+        user,
+    } = prompt;
     match provider {
         Provider::Openai => {
             let client = openai::Client::from_env()
@@ -112,7 +126,8 @@ async fn run_provider(
                 sandbox,
                 effort,
                 history,
-                prompt,
+                project,
+                user,
                 events,
             )
             .await
@@ -133,7 +148,8 @@ async fn run_provider(
                 sandbox,
                 effort,
                 history,
-                prompt,
+                project,
+                user,
                 events,
             )
             .await
@@ -146,6 +162,7 @@ async fn run_with_model<M>(
     sandbox: SandboxTurn,
     effort: Option<ReasoningEffort>,
     history: Vec<Message>,
+    project_prompt: Option<&str>,
     prompt: &str,
     events: EventSink,
 ) -> Result<AgentOutcome>
@@ -163,6 +180,9 @@ where
         .tool_server_handle(tool_server)
         .default_max_turns(MAX_TURNS)
         .add_hook(ProgressHook::new(events.clone()));
+    if let Some(project_prompt) = project_prompt {
+        builder = builder.context(project_prompt);
+    }
     if let Some(effort) = effort {
         builder = builder.additional_params(serde_json::json!({
             "reasoning": { "effort": effort.as_str() }
@@ -245,6 +265,7 @@ mod tests {
             SandboxTurn::for_test(temp.path()),
             Some(ReasoningEffort::High),
             Vec::new(),
+            Some("Follow the repository rules."),
             "Read the note",
             EventSink::new(progress),
         )
@@ -270,6 +291,12 @@ mod tests {
         assert!(request_log.requests().iter().all(|request| {
             request.chat_history.first() == Some(&Message::system(preamble(false)))
         }));
+        assert!(requests.iter().all(|request| {
+            request.documents.len() == 1
+                && request.documents[0].text == "Follow the repository rules."
+                && matches!(request.normalized_documents(), Some(Message::User { .. }))
+        }));
+        assert!(!preamble(false).contains("Follow the repository rules."));
         assert!(!outcome.messages.values().is_empty());
         let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
         assert_eq!(
@@ -307,11 +334,9 @@ mod tests {
             })
             .collect();
         assert_eq!(delays, [1, 2, 1]);
-        assert!(
-            !serde_json::to_string(&outcome.messages.values())
-                .unwrap()
-                .contains("failed-call")
-        );
+        let stored_messages = serde_json::to_string(&outcome.messages.values()).unwrap();
+        assert!(!stored_messages.contains("failed-call"));
+        assert!(!stored_messages.contains("Follow the repository rules."));
     }
 
     #[tokio::test]
@@ -333,6 +358,7 @@ mod tests {
             SandboxTurn::for_test(temp.path()),
             None,
             history.clone(),
+            None,
             "Next prompt",
             EventSink::new(progress),
         )
@@ -367,6 +393,7 @@ mod tests {
             SandboxTurn::for_test_with_allow_writes(temp.path(), true),
             None,
             Vec::new(),
+            None,
             "Do it",
             EventSink::new(progress),
         )

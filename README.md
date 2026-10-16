@@ -365,6 +365,16 @@ LM_FORWARD_TEST_IMAGE=your-forwarding-image:tag \
 
 Nested contexts are allowed. `lm` discovers the nearest `.lm` directory while walking from the invocation directory toward the filesystem root.
 
+For prompt invocations, `lm` also reads an optional UTF-8 `AGENTS.md` from the
+workspace root. Inside a context this is the directory containing the nearest
+`.lm`; outside a context it is the invocation directory. Only that exact,
+case-sensitive root file is loaded—nested files are not discovered or merged.
+Its contents are supplied as transient user context, not as part of the system
+prompt, the visible user prompt, or saved session history. The file is read
+fresh once per invocation, so edits apply to the next prompt. A missing file is
+ignored; other read errors fail the invocation before a session or sandbox is
+created. Status and administrative commands do not read it.
+
 ## Sessions
 
 A context has this shape:
