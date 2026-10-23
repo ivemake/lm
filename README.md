@@ -381,6 +381,7 @@ A context has this shape:
 
 ```text
 .lm/
+  .gitignore
   config.toml
   current -> sessions/550e8400-e29b-41d4-a716-446655440000
   sessions/
@@ -388,6 +389,11 @@ A context has this shape:
       log.jsonl
       .lock
 ```
+
+`lm init` creates `.lm/.gitignore` so session logs, the current-session pointer,
+lock files, schema-upgrade backups, and atomic temporary files stay out of version
+control. Project-owned configuration remains shareable: `.lm/config.toml` and an
+optional `.lm/Containerfile` are not ignored.
 
 Session IDs are random UUIDs. Logs contain a versioned header followed by completed turns. A turn stores the user prompt, final response, tool calls, and tool results needed to reconstruct Rig history.
 

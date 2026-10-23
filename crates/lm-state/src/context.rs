@@ -2,6 +2,8 @@ use std::path::{Path, PathBuf};
 
 use lm_core::error::{Error, Result};
 
+const GITIGNORE: &str = "# Session state\n/sessions/\n/current\n\n# Runtime lock and temporary files\n/.lock\n/.current.*.tmp\n/.config.*.tmp\n";
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Context {
     pub root: PathBuf,
@@ -81,6 +83,9 @@ pub fn initialize(root: &Path) -> Result<Context> {
 
     std::fs::write(context.config_path(), b"")
         .map_err(|error| Error::io("write", context.config_path(), error))?;
+    let gitignore_path = context.lm_dir.join(".gitignore");
+    std::fs::write(&gitignore_path, GITIGNORE)
+        .map_err(|error| Error::io("write", &gitignore_path, error))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -89,6 +94,8 @@ pub fn initialize(root: &Path) -> Result<Context> {
             std::fs::Permissions::from_mode(0o600),
         )
         .map_err(|error| Error::io("set permissions on", context.config_path(), error))?;
+        std::fs::set_permissions(&gitignore_path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|error| Error::io("set permissions on", &gitignore_path, error))?;
     }
     Ok(context)
 }
@@ -96,6 +103,19 @@ pub fn initialize(root: &Path) -> Result<Context> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initializes_version_control_metadata_and_private_state() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let context = initialize(temp.path()).unwrap();
+
+        assert!(context.sessions_dir().is_dir());
+        assert_eq!(std::fs::read_to_string(context.config_path()).unwrap(), "");
+        assert_eq!(
+            std::fs::read_to_string(context.lm_dir.join(".gitignore")).unwrap(),
+            "# Session state\n/sessions/\n/current\n\n# Runtime lock and temporary files\n/.lock\n/.current.*.tmp\n/.config.*.tmp\n"
+        );
+    }
 
     #[test]
     fn discovers_nearest_nested_context() {
