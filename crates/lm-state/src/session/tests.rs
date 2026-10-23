@@ -2,6 +2,102 @@ use super::*;
 use crate::context;
 
 #[tokio::test]
+async fn stores_deduplicates_across_sessions_and_rehydrates_attachments() {
+    use rig::message::{DocumentSourceKind, UserContent};
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let context = context::initialize(temp.path()).unwrap();
+    let source = temp.path().join("image.PNG");
+    std::fs::write(&source, b"not actually an image, but exact binary bytes").unwrap();
+    let attachment = PreparedAttachment::read(&source).unwrap();
+    let cancellation = Cancellation::new();
+    let first_session = create_current(&context, &cancellation).await.unwrap();
+    let first_guard = first_session.lock_exclusive(&cancellation).await.unwrap();
+
+    let first = first_guard
+        .store_attachments(std::slice::from_ref(&attachment))
+        .unwrap();
+    let stored_path = context.lm_dir.join(&first[0].path);
+    let modified = std::fs::metadata(&stored_path).unwrap().modified().unwrap();
+    assert!(!first_session.dir.join("attachments").exists());
+    assert_eq!(std::fs::read(&stored_path).unwrap(), attachment.bytes);
+    assert_eq!(
+        std::fs::metadata(stored_path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(&stored_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    first_guard
+        .append(Turn {
+            started_at: now(),
+            completed_at: now(),
+            provider: Provider::Openai,
+            model: "test-model".into(),
+            prompt: "describe it".into(),
+            attachments: first.clone(),
+            response: "done".into(),
+            messages: StoredHistory::encode(vec![rig::completion::Message::user("describe it")])
+                .unwrap(),
+        })
+        .unwrap();
+    let decoded = first_guard.history().unwrap().decode().unwrap();
+    let rig::completion::Message::User { content } = &decoded[0] else {
+        panic!("expected user message")
+    };
+    assert!(matches!(&content[0], UserContent::Text(text) if text.text == "describe it"));
+    assert!(matches!(
+        &content[1],
+        UserContent::Image(image)
+            if matches!(&image.data, DocumentSourceKind::Base64(value) if value == "bm90IGFjdHVhbGx5IGFuIGltYWdlLCBidXQgZXhhY3QgYmluYXJ5IGJ5dGVz")
+    ));
+    drop(first_guard);
+
+    let second_session = create_current(&context, &cancellation).await.unwrap();
+    let second_guard = second_session.lock_exclusive(&cancellation).await.unwrap();
+    let second = second_guard
+        .store_attachments(std::slice::from_ref(&attachment))
+        .unwrap();
+    assert_eq!(first, second);
+    assert_eq!(
+        std::fs::metadata(&stored_path).unwrap().modified().unwrap(),
+        modified
+    );
+    assert!(!second_session.dir.join("attachments").exists());
+    assert_eq!(
+        std::fs::read_dir(context.attachments_dir())
+            .unwrap()
+            .count(),
+        1
+    );
+
+    let log = std::fs::read_to_string(&first_session.log_path).unwrap();
+    assert!(log.contains("attachments/"));
+    assert!(!log.contains("bm90IGFjdHVhbGx5"));
+}
+
+#[test]
+fn attachment_validation_rejects_missing_and_unsupported_extensions() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    for name in ["no-extension", "notes.txt"] {
+        let path = temp.path().join(name);
+        std::fs::write(&path, b"contents").unwrap();
+        assert!(PreparedAttachment::read(&path).is_err());
+    }
+}
+
+#[tokio::test]
 async fn creates_long_current_session_id() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let context = context::initialize(temp.path()).unwrap();
@@ -28,6 +124,7 @@ async fn appends_and_roundtrips_a_complete_turn() {
             provider: Provider::Openai,
             model: "test-model".into(),
             prompt: "hello".into(),
+            attachments: Vec::new(),
             response: "world".into(),
             messages: StoredHistory::from_values(vec![serde_json::json!({"role": "user"})]),
         })
@@ -64,6 +161,7 @@ fn next_turn() -> Turn {
         provider: Provider::Openai,
         model: "test-model".into(),
         prompt: "next".into(),
+        attachments: Vec::new(),
         response: "done".into(),
         messages: StoredHistory::encode(vec![rig::completion::Message::user("next")]).unwrap(),
     }
@@ -166,7 +264,7 @@ async fn failed_history_upgrade_preserves_log_and_current_pointer() {
 }
 
 #[tokio::test]
-async fn new_sessions_use_v2_and_unknown_versions_fail() {
+async fn new_sessions_use_v3_and_unknown_versions_fail() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let context = context::initialize(temp.path()).unwrap();
     let cancellation = Cancellation::new();
@@ -177,7 +275,7 @@ async fn new_sessions_use_v2_and_unknown_versions_fail() {
     assert!(backups(&session).is_empty());
     let contents = std::fs::read_to_string(&session.log_path)
         .unwrap()
-        .replacen("\"version\":2", "\"version\":999", 1);
+        .replacen("\"version\":3", "\"version\":999", 1);
     std::fs::write(&session.log_path, contents).unwrap();
     assert!(matches!(guard.load(), Err(Error::InvalidSession { .. })));
 }

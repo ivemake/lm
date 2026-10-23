@@ -162,6 +162,10 @@ lm -n "Draft an implementation plan" # Short alias for --new
 # Use current history without appending this turn.
 lm --btw "What do you mean by that?"
 
+# Attach one or more files as native model inputs.
+lm -a design.pdf "Review this design"
+lm --attach screenshot.png -a error.gif "Compare these files"
+
 # Set reasoning effort for one invocation.
 lm --effort high "Solve this carefully"
 lm --write -e low "Make this small edit"
@@ -375,6 +379,32 @@ fresh once per invocation, so edits apply to the next prompt. A missing file is
 ignored; other read errors fail the invocation before a session or sandbox is
 created. Status and administrative commands do not read it.
 
+### File attachments
+
+`-a PATH` / `--attach PATH` attaches a file to the user message through Rig's
+native media/document representation; file contents are never concatenated into
+the text prompt. The option is repeatable. Relative paths are resolved from the
+invocation directory. Supported formats are PDF, PNG, JPEG (`.jpg` or `.jpeg`),
+GIF, and WEBP. Extensions are case-insensitive but required; unsupported and
+extensionless files fail before contacting the provider. There is no lm-specific
+size limit, so provider and model limits apply.
+
+On a successful persistent turn, lm stores the exact bytes at
+`.lm/attachments/<blake3>.<extension>` with private permissions and records a
+path relative to `.lm`, MIME type, size, and BLAKE3 digest in the turn's
+`log.jsonl` record. Reusing the same content and extension in any session in the
+context reuses the existing file. Binary/base64 data is not stored in the log;
+lm verifies and reloads referenced files when replaying history. Outside an lm
+context, using `--attach` initializes the invocation directory as a context so
+the attachment and completed turn have durable session storage. With `--btw`,
+the file is sent only for that transient request and is neither copied nor
+logged.
+
+Provider/model support can be narrower than the accepted file set and is
+reported as a provider error. Failed or interrupted turns are not appended;
+an attachment copied immediately before a failed log update may remain as an
+unreferenced content-addressed file.
+
 ## Sessions
 
 A context has this shape:
@@ -383,6 +413,8 @@ A context has this shape:
 .lm/
   .gitignore
   config.toml
+  attachments/
+    <blake3>.<extension>
   current -> sessions/550e8400-e29b-41d4-a716-446655440000
   sessions/
     550e8400-e29b-41d4-a716-446655440000/
@@ -390,10 +422,10 @@ A context has this shape:
       .lock
 ```
 
-`lm init` creates `.lm/.gitignore` so session logs, the current-session pointer,
-lock files, schema-upgrade backups, and atomic temporary files stay out of version
-control. Project-owned configuration remains shareable: `.lm/config.toml` and an
-optional `.lm/Containerfile` are not ignored.
+`lm init` creates `.lm/.gitignore` so session logs, shared attachment content,
+the current-session pointer, lock files, schema-upgrade backups, and atomic
+temporary files stay out of version control. Project-owned configuration remains
+shareable: `.lm/config.toml` and an optional `.lm/Containerfile` are not ignored.
 
 Session IDs are random UUIDs. Logs contain a versioned header followed by completed turns. A turn stores the user prompt, final response, tool calls, and tool results needed to reconstruct Rig history.
 
@@ -403,22 +435,23 @@ Session updates are locked and atomically replaced. Assistant text is displayed 
 
 ### Session format upgrades
 
-New sessions use schema version 2 (Rig 0.42 message encoding). Schema-v1 sessions
-remain readable and resumable: legacy tool identities, provider metadata, and
-reasoning are converted in memory. Status, history, show, listing, switching,
-and `--btw` never rewrite the log to upgrade it.
+New sessions use schema version 3 (Rig 0.42 message encoding plus attachment
+references). Schema-v1 and schema-v2 sessions remain readable and resumable:
+legacy v1 tool identities, provider metadata, and reasoning are converted in
+memory, while v2 already uses the current Rig encoding. Status, history, show,
+listing, switching, and `--btw` never rewrite the log to upgrade it.
 
 The first successful persisted turn upgrades an old session under its exclusive
 lock. Before atomically replacing `log.jsonl`, lm saves an exact, private
-(mode `0600`) backup named `log.v1.<UUID>.jsonl` in that session's directory.
-Session identity, timestamps, completed-turn order, prompts, and responses are
-preserved. Ambiguous history or metadata that cannot be preserved causes an
-error rather than silent data loss; the old log remains intact. Backups are not
-automatically deleted.
+(mode `0600`) backup named `log.v<version>.<UUID>.jsonl` in that session's
+directory. Session identity, timestamps, completed-turn order, prompts,
+responses, and existing attachment references are preserved. Ambiguous history
+or metadata that cannot be preserved causes an error rather than silent data
+loss; the old log remains intact. Backups are not automatically deleted.
 
-Older lm versions cannot read schema v2. To roll back, stop all invocations and
-restore the v1 backup as `log.jsonl`; this discards turns added since the upgrade,
-so save the v2 log separately first.
+Older lm versions cannot read schema v3. To roll back, stop all invocations and
+restore the applicable v1 or v2 backup as `log.jsonl`; this discards turns added
+since the upgrade, so save the v3 log separately first.
 
 ### LLM request retries
 

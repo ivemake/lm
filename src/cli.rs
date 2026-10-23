@@ -51,6 +51,10 @@ pub struct Cli {
     #[arg(short = 'w', long = "write", requires = "prompt")]
     pub allow_writes: bool,
 
+    /// Attach a file to the prompt through the model API (repeatable).
+    #[arg(short = 'a', long = "attach", value_name = "PATH", requires = "prompt")]
+    pub attachments: Vec<std::path::PathBuf>,
+
     /// Publish a TCP port on 127.0.0.1 for this invocation (repeatable).
     /// A single number uses the same host and guest port.
     #[arg(
@@ -481,6 +485,25 @@ mod tests {
         ] {
             assert!(parse(&args).is_err());
         }
+    }
+
+    #[test]
+    fn attachments_are_repeatable_and_require_a_prompt() {
+        for flag in ["--attach", "-a"] {
+            let cli = parse(&["lm", flag, "one.pdf", "--attach=two.png", "prompt"]).unwrap();
+            assert_eq!(
+                cli.attachments,
+                vec![
+                    std::path::PathBuf::from("one.pdf"),
+                    std::path::PathBuf::from("two.png")
+                ]
+            );
+            assert!(parse(&["lm", flag, "one.pdf"]).is_err());
+            assert!(parse(&["lm", "history", flag, "one.pdf"]).is_err());
+        }
+        let cli = parse(&["lm", "--", "--attach"]).unwrap();
+        assert!(cli.attachments.is_empty());
+        assert_eq!(cli.prompt.as_deref(), Some("--attach"));
     }
 
     #[test]

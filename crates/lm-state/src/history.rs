@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 
 use lm_core::error::{Error, Result};
 
-pub(crate) const SCHEMA_VERSION: u32 = 2;
+pub(crate) const SCHEMA_VERSION: u32 = 3;
 
 fn current_schema() -> u32 {
     SCHEMA_VERSION
@@ -92,7 +92,7 @@ impl HistoryDecoder {
                     let mut value = stored.value.clone();
                     match stored.version {
                         1 => self.upgrade_message(&mut value)?,
-                        SCHEMA_VERSION => {}
+                        2 | SCHEMA_VERSION => {}
                         version => return Err(format!("unsupported history schema {version}")),
                     }
                     let message: Message =
@@ -479,6 +479,14 @@ mod tests {
             .decode()
             .is_err()
         );
+    }
+
+    #[test]
+    fn v2_messages_use_the_current_rig_codec() {
+        let expected = vec![Message::user("saved before attachment support")];
+        let mut history = StoredHistory::encode(expected.clone()).unwrap();
+        history.set_version(2);
+        assert_eq!(history.decode().unwrap(), expected);
     }
 
     #[test]

@@ -5,6 +5,9 @@ use std::{
 };
 
 use chrono::{SecondsFormat, Utc};
+use rig::message::{
+    Document, DocumentMediaType, DocumentSourceKind, ImageMediaType, Message, UserContent,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -33,6 +36,109 @@ pub enum Record {
     },
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentMediaType {
+    Pdf,
+    Png,
+    Jpeg,
+    Gif,
+    Webp,
+}
+
+impl AttachmentMediaType {
+    fn mime(self) -> &'static str {
+        match self {
+            Self::Pdf => "application/pdf",
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+            Self::Gif => "image/gif",
+            Self::Webp => "image/webp",
+        }
+    }
+
+    fn image_type(self) -> Option<ImageMediaType> {
+        match self {
+            Self::Pdf => None,
+            Self::Png => Some(ImageMediaType::PNG),
+            Self::Jpeg => Some(ImageMediaType::JPEG),
+            Self::Gif => Some(ImageMediaType::GIF),
+            Self::Webp => Some(ImageMediaType::WEBP),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PreparedAttachment {
+    bytes: Vec<u8>,
+    extension: String,
+    hash: String,
+    media_type: AttachmentMediaType,
+}
+
+impl PreparedAttachment {
+    pub fn read(path: &Path) -> Result<Self> {
+        let extension = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                Error::Message(format!("attachment {} has no extension", path.display()))
+            })?
+            .to_ascii_lowercase();
+        let media_type = match extension.as_str() {
+            "pdf" => AttachmentMediaType::Pdf,
+            "png" => AttachmentMediaType::Png,
+            "jpg" | "jpeg" => AttachmentMediaType::Jpeg,
+            "gif" => AttachmentMediaType::Gif,
+            "webp" => AttachmentMediaType::Webp,
+            _ => {
+                return Err(Error::Message(format!(
+                    "unsupported attachment extension .{extension}; expected pdf, png, jpg, jpeg, gif, or webp"
+                )));
+            }
+        };
+        let metadata = std::fs::metadata(path)
+            .map_err(|error| Error::io("inspect attachment", path, error))?;
+        if !metadata.is_file() {
+            return Err(Error::Message(format!(
+                "attachment {} is not a regular file",
+                path.display()
+            )));
+        }
+        let bytes =
+            std::fs::read(path).map_err(|error| Error::io("read attachment", path, error))?;
+        let hash = blake3::hash(&bytes).to_hex().to_string();
+        Ok(Self {
+            bytes,
+            extension,
+            hash,
+            media_type,
+        })
+    }
+
+    pub fn user_content(&self) -> UserContent {
+        use base64::Engine;
+        let data = base64::engine::general_purpose::STANDARD.encode(&self.bytes);
+        match self.media_type.image_type() {
+            Some(media_type) => UserContent::image_base64(data, Some(media_type), None),
+            None => UserContent::Document(Document {
+                data: DocumentSourceKind::Base64(data),
+                media_type: Some(DocumentMediaType::PDF),
+                additional_params: None,
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AttachmentRef {
+    pub path: String,
+    pub media_type: String,
+    pub size: u64,
+    pub blake3: String,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Turn {
     pub started_at: String,
@@ -40,6 +146,8 @@ pub struct Turn {
     pub provider: Provider,
     pub model: String,
     pub prompt: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentRef>,
     pub response: String,
     pub messages: StoredHistory,
 }
@@ -49,6 +157,7 @@ pub struct Session {
     pub id: String,
     pub dir: PathBuf,
     pub log_path: PathBuf,
+    pub attachments_dir: PathBuf,
 }
 
 #[derive(Clone, Debug)]
@@ -88,11 +197,39 @@ impl SessionReadGuard {
     pub fn load(&self) -> Result<SessionLog> {
         self.0.load()
     }
+
+    pub fn history(&self) -> Result<StoredHistory> {
+        let log = self.load()?;
+        session_history(
+            &self.0.session.dir,
+            &self.0.session.attachments_dir,
+            &log.turns,
+        )
+    }
 }
 
 impl SessionWriteGuard {
     pub fn load(&self) -> Result<SessionLog> {
         self.0.load()
+    }
+
+    pub fn history(&self) -> Result<StoredHistory> {
+        let log = self.load()?;
+        session_history(
+            &self.0.session.dir,
+            &self.0.session.attachments_dir,
+            &log.turns,
+        )
+    }
+
+    pub fn store_attachments(
+        &self,
+        attachments: &[PreparedAttachment],
+    ) -> Result<Vec<AttachmentRef>> {
+        attachments
+            .iter()
+            .map(|attachment| store_attachment(&self.0.session.attachments_dir, attachment))
+            .collect()
     }
 
     pub fn append(&self, turn: Turn) -> Result<()> {
@@ -106,6 +243,189 @@ impl SessionWriteGuard {
         log.turns.push(turn);
         save_log(&self.0.session.log_path, &log)
     }
+}
+
+fn attachment_filename(attachment: &PreparedAttachment) -> String {
+    format!("{}.{}", attachment.hash, attachment.extension)
+}
+
+fn store_attachment(
+    attachments_dir: &Path,
+    attachment: &PreparedAttachment,
+) -> Result<AttachmentRef> {
+    match std::fs::create_dir(attachments_dir) {
+        Ok(()) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(attachments_dir, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|error| Error::io("set permissions on", attachments_dir, error))?;
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            require_real_directory(attachments_dir)?;
+        }
+        Err(error) => return Err(Error::io("create", attachments_dir, error)),
+    }
+
+    let filename = attachment_filename(attachment);
+    let destination = attachments_dir.join(&filename);
+    match std::fs::symlink_metadata(&destination) {
+        Ok(metadata) => {
+            if !metadata.file_type().is_file() {
+                return Err(Error::Message(format!(
+                    "attachment destination {} is not a regular file",
+                    destination.display()
+                )));
+            }
+            let existing = std::fs::read(&destination)
+                .map_err(|error| Error::io("read attachment", &destination, error))?;
+            if existing.len() != attachment.bytes.len()
+                || blake3::hash(&existing).to_hex().as_str() != attachment.hash
+            {
+                return Err(Error::Message(format!(
+                    "attachment destination {} does not match its content hash",
+                    destination.display()
+                )));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let temporary = attachments_dir.join(format!(".{filename}.{}.tmp", Uuid::new_v4()));
+            let result = (|| {
+                let mut options = OpenOptions::new();
+                options.create_new(true).write(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                let mut file = options
+                    .open(&temporary)
+                    .map_err(|error| Error::io("create", &temporary, error))?;
+                file.write_all(&attachment.bytes)
+                    .map_err(|error| Error::io("write", &temporary, error))?;
+                file.sync_all()
+                    .map_err(|error| Error::io("flush", &temporary, error))?;
+                std::fs::rename(&temporary, &destination)
+                    .map_err(|error| Error::io("save attachment to", &destination, error))?;
+                if let Ok(directory) = File::open(attachments_dir) {
+                    let _ = directory.sync_all();
+                }
+                Ok(())
+            })();
+            if result.is_err() {
+                let _ = std::fs::remove_file(&temporary);
+            }
+            result?;
+        }
+        Err(error) => return Err(Error::io("inspect attachment", &destination, error)),
+    }
+
+    Ok(AttachmentRef {
+        path: format!("attachments/{filename}"),
+        media_type: attachment.media_type.mime().into(),
+        size: attachment.bytes.len() as u64,
+        blake3: attachment.hash.clone(),
+    })
+}
+
+fn load_attachment(
+    session_dir: &Path,
+    attachments_dir: &Path,
+    reference: &AttachmentRef,
+) -> Result<UserContent> {
+    let extension = match reference.media_type.as_str() {
+        "application/pdf" => "pdf",
+        "image/png" => "png",
+        "image/jpeg" => {
+            if reference.path.ends_with(".jpeg") {
+                "jpeg"
+            } else {
+                "jpg"
+            }
+        }
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => {
+            return Err(Error::InvalidSession {
+                path: session_dir.join("log.jsonl"),
+                message: format!(
+                    "unsupported attachment media type {:?}",
+                    reference.media_type
+                ),
+            });
+        }
+    };
+    let expected = format!("attachments/{}.{}", reference.blake3, extension);
+    if reference.path != expected {
+        return Err(Error::InvalidSession {
+            path: session_dir.join("log.jsonl"),
+            message: format!("invalid attachment path {:?}", reference.path),
+        });
+    }
+    require_real_directory(attachments_dir)?;
+    let path = attachments_dir.join(format!("{}.{}", reference.blake3, extension));
+    let metadata = std::fs::symlink_metadata(&path)
+        .map_err(|error| Error::io("inspect attachment", &path, error))?;
+    if !metadata.file_type().is_file() {
+        return Err(Error::Message(format!(
+            "attachment {} is not a regular file",
+            path.display()
+        )));
+    }
+    let bytes = std::fs::read(&path).map_err(|error| Error::io("read attachment", &path, error))?;
+    if bytes.len() as u64 != reference.size
+        || blake3::hash(&bytes).to_hex().as_str() != reference.blake3
+    {
+        return Err(Error::InvalidSession {
+            path,
+            message: "attachment does not match its logged size and hash".into(),
+        });
+    }
+    let media_type = match reference.media_type.as_str() {
+        "application/pdf" => AttachmentMediaType::Pdf,
+        "image/png" => AttachmentMediaType::Png,
+        "image/jpeg" => AttachmentMediaType::Jpeg,
+        "image/gif" => AttachmentMediaType::Gif,
+        "image/webp" => AttachmentMediaType::Webp,
+        _ => unreachable!(),
+    };
+    Ok(PreparedAttachment {
+        bytes,
+        extension: extension.into(),
+        hash: reference.blake3.clone(),
+        media_type,
+    }
+    .user_content())
+}
+
+fn session_history(
+    session_dir: &Path,
+    attachments_dir: &Path,
+    turns: &[Turn],
+) -> Result<StoredHistory> {
+    let mut history = StoredHistory::default();
+    let mut decoder = HistoryDecoder::default();
+    for turn in turns {
+        let mut messages = decoder.decode(&turn.messages)?;
+        if !turn.attachments.is_empty() {
+            let user = messages
+                .iter_mut()
+                .find_map(|message| match message {
+                    Message::User { content } => Some(content),
+                    _ => None,
+                })
+                .ok_or_else(|| Error::InvalidSession {
+                    path: session_dir.join("log.jsonl"),
+                    message: "turn with attachments has no user message".into(),
+                })?;
+            for attachment in &turn.attachments {
+                user.push(load_attachment(session_dir, attachments_dir, attachment)?);
+            }
+        }
+        history.extend(&StoredHistory::encode(messages)?);
+    }
+    Ok(history)
 }
 
 pub fn now() -> String {
@@ -159,6 +479,7 @@ fn session_by_id(context: &Context, id: &str) -> Result<Session> {
     Ok(Session {
         id: id.to_owned(),
         log_path: dir.join("log.jsonl"),
+        attachments_dir: context.attachments_dir(),
         dir,
     })
 }
@@ -290,6 +611,7 @@ fn create_locked(context: &Context) -> Result<Session> {
     let session = Session {
         id: id.clone(),
         log_path: dir.join("log.jsonl"),
+        attachments_dir: context.attachments_dir(),
         dir,
     };
     let log = SessionLog {
@@ -375,7 +697,7 @@ fn load_log(path: &Path) -> Result<SessionLog> {
             });
         }
     };
-    if version != 1 && version != SCHEMA_VERSION {
+    if version != 1 && version != 2 && version != SCHEMA_VERSION {
         return Err(Error::InvalidSession {
             path: path.to_path_buf(),
             message: format!("unsupported schema version {version}"),
@@ -435,8 +757,8 @@ fn save_log(path: &Path, log: &SessionLog) -> Result<()> {
         }
         file.sync_all()
             .map_err(|error| Error::io("flush", &temporary, error))?;
-        if log.version == 1 {
-            backup_v1(path)?;
+        if log.version < SCHEMA_VERSION {
+            backup_version(path, log.version)?;
         }
         std::fs::rename(&temporary, path).map_err(|error| Error::io("replace", path, error))?;
         if let Ok(directory) = File::open(parent) {
@@ -452,9 +774,9 @@ fn save_log(path: &Path, log: &SessionLog) -> Result<()> {
 
 /// Publish a private, complete backup without ever overwriting a previous one.
 /// Called under the exclusive session lock, after the replacement is flushed.
-fn backup_v1(path: &Path) -> Result<()> {
+fn backup_version(path: &Path, version: u32) -> Result<()> {
     let parent = path.parent().expect("session log has a parent");
-    let backup = parent.join(format!("log.v1.{}.jsonl", Uuid::new_v4()));
+    let backup = parent.join(format!("log.v{version}.{}.jsonl", Uuid::new_v4()));
     let mut temporary = tempfile::Builder::new()
         .prefix(".backup.")
         .tempfile_in(parent)

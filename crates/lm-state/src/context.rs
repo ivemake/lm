@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use lm_core::error::{Error, Result};
 
-const GITIGNORE: &str = "# Session state\n/sessions/\n/current\n\n# Runtime lock and temporary files\n/.lock\n/.current.*.tmp\n/.config.*.tmp\n";
+const GITIGNORE: &str = "# Session state\n/sessions/\n/current\n\n# Attachment content\n/attachments/\n\n# Runtime lock and temporary files\n/.lock\n/.current.*.tmp\n/.config.*.tmp\n";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Context {
@@ -22,6 +22,10 @@ impl Context {
 
     pub fn sessions_dir(&self) -> PathBuf {
         self.lm_dir.join("sessions")
+    }
+
+    pub fn attachments_dir(&self) -> PathBuf {
+        self.lm_dir.join("attachments")
     }
 
     pub fn current_path(&self) -> PathBuf {
@@ -113,7 +117,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(context.config_path()).unwrap(), "");
         assert_eq!(
             std::fs::read_to_string(context.lm_dir.join(".gitignore")).unwrap(),
-            "# Session state\n/sessions/\n/current\n\n# Runtime lock and temporary files\n/.lock\n/.current.*.tmp\n/.config.*.tmp\n"
+            "# Session state\n/sessions/\n/current\n\n# Attachment content\n/attachments/\n\n# Runtime lock and temporary files\n/.lock\n/.current.*.tmp\n/.config.*.tmp\n"
         );
     }
 

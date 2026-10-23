@@ -48,6 +48,25 @@ fn prompt_without_model_fails_with_empty_stdout() {
 }
 
 #[test]
+fn invalid_attachment_fails_before_model_setup_or_implicit_context_creation() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let path = temp.path().join("notes.txt");
+    std::fs::write(&path, "contents").unwrap();
+    let output = lm(temp.path(), temp.path())
+        .args(["--attach", "notes.txt", "review it"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("unsupported attachment extension")
+    );
+    assert!(!temp.path().join(".lm").exists());
+}
+
+#[test]
 fn project_model_overrides_global_model() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let project = temp.path().join("project");

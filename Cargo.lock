@@ -2371,6 +2371,8 @@ dependencies = [
 name = "lm-state"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
+ "blake3",
  "chrono",
  "libc",
  "lm-core",

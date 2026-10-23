@@ -4,6 +4,7 @@ use futures::StreamExt;
 use rig::{
     client::{CompletionClient, ProviderClient},
     completion::{CompletionModel, Message},
+    message::UserContent,
     providers::{chatgpt, openai},
 };
 use rig_agent::{
@@ -49,6 +50,7 @@ pub struct AgentRequest<'a> {
     pub history: StoredHistory,
     pub project_prompt: Option<&'a str>,
     pub prompt: &'a str,
+    pub attachments: &'a [lm_state::session::PreparedAttachment],
     pub events: EventSink,
     pub cancellation: Cancellation,
 }
@@ -63,6 +65,7 @@ struct InvocationPrompt<'a> {
     history: Vec<Message>,
     project: Option<&'a str>,
     user: &'a str,
+    attachments: &'a [lm_state::session::PreparedAttachment],
 }
 
 /// Own one complete agent invocation, including sandbox cancellation and
@@ -83,6 +86,7 @@ pub async fn run(request: AgentRequest<'_>) -> Result<AgentOutcome> {
             history,
             project: request.project_prompt,
             user: request.prompt,
+            attachments: request.attachments,
         },
         request.events.clone(),
     );
@@ -112,11 +116,6 @@ async fn run_provider(
     prompt: InvocationPrompt<'_>,
     events: EventSink,
 ) -> Result<AgentOutcome> {
-    let InvocationPrompt {
-        history,
-        project,
-        user,
-    } = prompt;
     match provider {
         Provider::Openai => {
             let client = openai::Client::from_env()
@@ -125,9 +124,7 @@ async fn run_provider(
                 client.completion_model(model_name),
                 sandbox,
                 effort,
-                history,
-                project,
-                user,
+                prompt,
                 events,
             )
             .await
@@ -147,9 +144,7 @@ async fn run_provider(
                 client.completion_model(model_name),
                 sandbox,
                 effort,
-                history,
-                project,
-                user,
+                prompt,
                 events,
             )
             .await
@@ -161,14 +156,18 @@ async fn run_with_model<M>(
     model: M,
     sandbox: SandboxTurn,
     effort: Option<ReasoningEffort>,
-    history: Vec<Message>,
-    project_prompt: Option<&str>,
-    prompt: &str,
+    invocation: InvocationPrompt<'_>,
     events: EventSink,
 ) -> Result<AgentOutcome>
 where
     M: CompletionModel + 'static,
 {
+    let InvocationPrompt {
+        history,
+        project: project_prompt,
+        user: prompt,
+        attachments,
+    } = invocation;
     let model = crate::retry::RetryingModel::new(model, events.clone());
     let tool_server = ToolServer::new().run();
     tool_server
@@ -189,8 +188,18 @@ where
         }));
     }
     let agent = builder.build();
+    let mut prompt_content = Vec::with_capacity(attachments.len() + 1);
+    prompt_content.push(UserContent::text(prompt));
+    prompt_content.extend(
+        attachments
+            .iter()
+            .map(|attachment| attachment.user_content()),
+    );
+    let prompt_message = Message::User {
+        content: prompt_content,
+    };
     let mut stream = agent
-        .runner(prompt)
+        .runner(prompt_message)
         .history(history)
         .max_turns(MAX_TURNS)
         .tool_concurrency(1)
@@ -209,9 +218,16 @@ where
         }
     };
 
+    let mut messages = response.messages.unwrap_or_default();
+    if !attachments.is_empty() {
+        let first = messages.first_mut().ok_or_else(|| {
+            Error::Agent("completed response did not retain its user prompt".into())
+        })?;
+        *first = Message::user(prompt);
+    }
     Ok(AgentOutcome {
         output: response.output,
-        messages: StoredHistory::encode(response.messages.unwrap_or_default())?,
+        messages: StoredHistory::encode(messages)?,
     })
 }
 
@@ -264,9 +280,12 @@ mod tests {
             model,
             SandboxTurn::for_test(temp.path()),
             Some(ReasoningEffort::High),
-            Vec::new(),
-            Some("Follow the repository rules."),
-            "Read the note",
+            InvocationPrompt {
+                history: Vec::new(),
+                project: Some("Follow the repository rules."),
+                user: "Read the note",
+                attachments: &[],
+            },
             EventSink::new(progress),
         )
         .await
@@ -357,9 +376,12 @@ mod tests {
             model,
             SandboxTurn::for_test(temp.path()),
             None,
-            history.clone(),
-            None,
-            "Next prompt",
+            InvocationPrompt {
+                history: history.clone(),
+                project: None,
+                user: "Next prompt",
+                attachments: &[],
+            },
             EventSink::new(progress),
         )
         .await
@@ -380,6 +402,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sends_attachments_as_media_without_persisting_their_bytes() {
+        use rig::message::{DocumentSourceKind, UserContent};
+
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let path = temp.path().join("pixel.png");
+        std::fs::write(&path, b"binary-image-data").unwrap();
+        let attachment = lm_state::session::PreparedAttachment::read(&path).unwrap();
+        let model = MockCompletionModel::from_stream_turns([vec![
+            MockStreamEvent::text("Done."),
+            MockStreamEvent::final_response_with_total_tokens(0),
+        ]]);
+        let request_log = model.clone();
+        let (progress, _) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = run_with_model(
+            model,
+            SandboxTurn::for_test(temp.path()),
+            None,
+            InvocationPrompt {
+                history: Vec::new(),
+                project: None,
+                user: "Describe the image",
+                attachments: std::slice::from_ref(&attachment),
+            },
+            EventSink::new(progress),
+        )
+        .await
+        .unwrap();
+
+        let request = &request_log.requests()[0];
+        let Message::User { content } = request.chat_history.last().unwrap() else {
+            panic!("expected user message")
+        };
+        assert!(
+            matches!(&content[0], UserContent::Text(text) if text.text == "Describe the image")
+        );
+        assert!(matches!(
+            &content[1],
+            UserContent::Image(image)
+                if matches!(&image.data, DocumentSourceKind::Base64(value) if value == "YmluYXJ5LWltYWdlLWRhdGE=")
+        ));
+        let stored = serde_json::to_string(&outcome.messages.values()).unwrap();
+        assert!(!stored.contains("YmluYXJ5LWltYWdlLWRhdGE"));
+        assert_eq!(
+            outcome.messages.decode().unwrap()[0],
+            Message::user("Describe the image")
+        );
+    }
+
+    #[tokio::test]
     async fn omits_reasoning_params_when_effort_is_not_set() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         let model = MockCompletionModel::from_stream_turns([vec![
@@ -392,9 +463,12 @@ mod tests {
             model,
             SandboxTurn::for_test_with_allow_writes(temp.path(), true),
             None,
-            Vec::new(),
-            None,
-            "Do it",
+            InvocationPrompt {
+                history: Vec::new(),
+                project: None,
+                user: "Do it",
+                attachments: &[],
+            },
             EventSink::new(progress),
         )
         .await

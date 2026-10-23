@@ -11,7 +11,7 @@ use lm_state::{
     config::{self, ConfigPaths},
     context::{self, Context},
     history::StoredHistory,
-    session::{self, SessionWriteGuard, Turn},
+    session::{self, PreparedAttachment, SessionWriteGuard, Turn},
 };
 
 pub async fn execute(
@@ -26,12 +26,13 @@ pub async fn execute(
             || cli.btw
             || cli.effort.is_some()
             || cli.allow_writes
+            || !cli.attachments.is_empty()
             || !cli.ports.is_empty()
             || !cli.remote_ports.is_empty()
             || cli.prompt.is_some()
         {
             return Err(Error::Message(
-                "--new, --btw, --effort, --write, -L, -R, and PROMPT cannot be used with a subcommand"
+                "--new, --btw, --effort, --write, --attach, -L, -R, and PROMPT cannot be used with a subcommand"
                     .into(),
             ));
         }
@@ -40,23 +41,41 @@ pub async fn execute(
 
     validate_ports(&cli.ports).map_err(Error::Message)?;
     validate_remote_ports(&cli.remote_ports).map_err(Error::Message)?;
-    let context = context::discover(cwd)?;
+    let mut context = context::discover(cwd)?;
     match cli.prompt {
         None => {
             if cli.new
                 || cli.btw
                 || cli.effort.is_some()
                 || cli.allow_writes
+                || !cli.attachments.is_empty()
                 || !cli.ports.is_empty()
                 || !cli.remote_ports.is_empty()
             {
                 return Err(Error::Message(
-                    "--new, --btw, --effort, --write, -L, and -R require a prompt".into(),
+                    "--new, --btw, --effort, --write, --attach, -L, and -R require a prompt".into(),
                 ));
             }
             status(context.as_ref(), paths, &cancellation, false).await
         }
         Some(prompt) => {
+            let attachments = cli
+                .attachments
+                .iter()
+                .map(|path| {
+                    let path = if path.is_absolute() {
+                        path.clone()
+                    } else {
+                        cwd.join(path)
+                    };
+                    PreparedAttachment::read(&path)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            // An attachment needs a durable session directory. Outside an
+            // existing context, the invocation directory becomes a project.
+            if context.is_none() && !attachments.is_empty() && !cli.btw {
+                context = Some(context::initialize(cwd)?);
+            }
             run_prompt(PromptRequest {
                 context: context.as_ref(),
                 paths,
@@ -66,6 +85,7 @@ pub async fn execute(
                 btw: cli.btw,
                 effort: cli.effort.map(Into::into),
                 allow_writes: cli.allow_writes,
+                attachments: &attachments,
                 ports: &cli.ports,
                 remote_ports: &cli.remote_ports,
                 events: &events,
@@ -366,6 +386,7 @@ struct PromptRequest<'a> {
     btw: bool,
     effort: Option<ReasoningEffort>,
     allow_writes: bool,
+    attachments: &'a [PreparedAttachment],
     ports: &'a [PortMapping],
     remote_ports: &'a [RemotePortMapping],
     events: &'a EventSink,
@@ -391,6 +412,7 @@ async fn run_prompt(request: PromptRequest<'_>) -> Result<String> {
         btw,
         effort,
         allow_writes,
+        attachments,
         ports,
         remote_ports,
         events,
@@ -414,6 +436,7 @@ async fn run_prompt(request: PromptRequest<'_>) -> Result<String> {
         sandbox: &effective.sandbox,
         effort,
         allow_writes,
+        attachments,
         ports,
         remote_ports,
         history: prepared.history,
@@ -425,18 +448,20 @@ async fn run_prompt(request: PromptRequest<'_>) -> Result<String> {
     .await?;
 
     if prepared.mode == SessionMode::Persist {
-        prepared
+        let guard = prepared
             .guard
-            .expect("persist mode owns an exclusive session guard")
-            .append(Turn {
-                started_at,
-                completed_at: session::now(),
-                provider: selection.provider,
-                model: selection.model,
-                prompt: prompt.to_owned(),
-                response: outcome.output.clone(),
-                messages: outcome.messages,
-            })?;
+            .expect("persist mode owns an exclusive session guard");
+        let attachment_refs = guard.store_attachments(attachments)?;
+        guard.append(Turn {
+            started_at,
+            completed_at: session::now(),
+            provider: selection.provider,
+            model: selection.model,
+            prompt: prompt.to_owned(),
+            attachments: attachment_refs,
+            response: outcome.output.clone(),
+            messages: outcome.messages,
+        })?;
     }
     Ok(outcome.output)
 }
@@ -457,7 +482,7 @@ async fn prepare_session(
     if btw {
         let current = session::current(context)?.ok_or(Error::NoCurrentSession)?;
         let guard = current.lock_shared(cancellation).await?;
-        let stored = history(&guard.load()?.turns);
+        let stored = guard.history()?;
         drop(guard);
         return Ok(PreparedSession {
             mode: SessionMode::ReadOnlyHistory,
@@ -472,20 +497,12 @@ async fn prepare_session(
         session::current_or_create(context, cancellation).await?
     };
     let guard = current.lock_exclusive(cancellation).await?;
-    let stored = history(&guard.load()?.turns);
+    let stored = guard.history()?;
     Ok(PreparedSession {
         mode: SessionMode::Persist,
         guard: Some(guard),
         history: stored,
     })
-}
-
-fn history(turns: &[Turn]) -> StoredHistory {
-    let mut history = StoredHistory::default();
-    for turn in turns {
-        history.extend(&turn.messages);
-    }
-    history
 }
 
 #[cfg(test)]
@@ -499,6 +516,7 @@ mod tests {
             provider: config::Provider::Openai,
             model: "test-model".into(),
             prompt: prompt.into(),
+            attachments: Vec::new(),
             response: response.into(),
             messages: StoredHistory::default(),
         }
