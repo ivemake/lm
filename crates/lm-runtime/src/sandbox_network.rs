@@ -1,6 +1,7 @@
 use microsandbox::NetworkPolicy;
 
-use crate::{cli::PortMapping, config::parse_network_allow_rule};
+use lm_core::PortMapping;
+use lm_state::config::parse_network_allow_rule;
 
 pub(crate) fn network_policy(
     rules: &[String],

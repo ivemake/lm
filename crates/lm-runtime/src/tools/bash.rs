@@ -3,10 +3,9 @@ use std::time::Duration;
 use rig::schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::{
-    event::{BashReport, BashStatus, EventSink, ProgressEvent},
-    sandbox::{CommandError, SandboxTurn},
-};
+use lm_core::{BashReport, BashStatus, EventSink, ProgressEvent};
+
+use crate::sandbox::{CommandError, SandboxTurn};
 
 const MAX_OUTPUT_BYTES: usize = 50 * 1024;
 const DEFAULT_TIMEOUT_SECONDS: u64 = 120;
@@ -110,7 +109,7 @@ fn format_report(report: &BashReport) -> std::result::Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::BashStream;
+    use lm_core::BashStream;
 
     #[tokio::test]
     async fn background_descendants_cannot_bypass_timeout() {

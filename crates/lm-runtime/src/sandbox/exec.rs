@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use microsandbox::ExecEvent;
 
-use crate::event::{BashStream, EventSink, ProgressEvent};
+use lm_core::{BashStream, EventSink, ProgressEvent};
 
 use super::{CLEANUP_TIMEOUT, CommandError, CommandOutput, Runtime, SandboxTurn, guest_path};
 

@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::SandboxImageSource;
+use lm_state::config::SandboxImageSource;
 
 #[test]
 fn relative_paths_resolve_from_invocation_directory() {

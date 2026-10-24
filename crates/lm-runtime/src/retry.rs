@@ -1,8 +1,8 @@
 //! Request-scoped retries. Failed streams are never exposed to the agent runner.
 use std::{collections::HashMap, time::Duration};
 
-use crate::event::{EventSink, ProgressEvent, ToolCallUpdate};
 use futures::StreamExt;
+use lm_core::{EventSink, ProgressEvent, ToolCallUpdate};
 use rig::{
     completion::{
         CompletionError, CompletionModel, CompletionRequest, CompletionResponse,

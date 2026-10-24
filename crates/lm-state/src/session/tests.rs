@@ -141,19 +141,6 @@ async fn appends_and_roundtrips_a_complete_turn() {
     assert_eq!(turn["model"], "test-model");
 }
 
-fn write_legacy_session(session: &Session, messages: serde_json::Value) -> String {
-    let header = serde_json::json!({
-        "type":"session", "version":1, "id":session.id, "created_at":"2026-01-01T00:00:00Z"
-    });
-    let turn = serde_json::json!({
-        "type":"turn", "started_at":"2026-01-01T00:00:01Z", "completed_at":"2026-01-01T00:00:02Z",
-        "provider":"openai", "model":"test-model", "prompt":"Read note.txt", "response":"Done.", "messages":messages
-    });
-    let contents = format!("{header}\n{turn}\n");
-    std::fs::write(&session.log_path, &contents).unwrap();
-    contents
-}
-
 fn next_turn() -> Turn {
     Turn {
         started_at: now(),
@@ -167,117 +154,39 @@ fn next_turn() -> Turn {
     }
 }
 
-fn backups(session: &Session) -> Vec<std::path::PathBuf> {
-    std::fs::read_dir(&session.dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| {
-            path.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("log.v1.")
-        })
-        .collect()
-}
-
 #[tokio::test]
-async fn upgrades_only_on_successful_append_with_private_exact_backup() {
-    use std::os::unix::fs::PermissionsExt;
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
-    let context = context::initialize(temp.path()).unwrap();
-    let cancellation = Cancellation::new();
-    let session = create_current(&context, &cancellation).await.unwrap();
-    let original = write_legacy_session(
-        &session,
-        serde_json::from_str(include_str!("../../../../tests/fixtures/history-v1.json")).unwrap(),
-    );
-    let original_turn = {
-        let guard = session.lock_shared(&cancellation).await.unwrap();
-        let log = guard.load().unwrap();
-        assert_eq!(log.version, 1);
-        assert!(log.turns[0].messages.decode().is_ok());
-        log.turns[0].clone()
-    };
-    // Reading/decoding for --btw must neither migrate nor create a backup.
-    assert_eq!(
-        std::fs::read_to_string(&session.log_path).unwrap(),
-        original
-    );
-    assert!(backups(&session).is_empty());
-    let guard = session.lock_exclusive(&cancellation).await.unwrap();
-    guard.append(next_turn()).unwrap();
-    let loaded = guard.load().unwrap();
-    assert_eq!(loaded.version, SCHEMA_VERSION);
-    assert_eq!(loaded.id, session.id);
-    assert_eq!(loaded.created_at, "2026-01-01T00:00:00Z");
-    assert_eq!(loaded.turns.len(), 2);
-    let migrated = &loaded.turns[0];
-    assert_eq!(migrated.started_at, original_turn.started_at);
-    assert_eq!(migrated.completed_at, original_turn.completed_at);
-    assert_eq!(migrated.prompt, original_turn.prompt);
-    assert_eq!(migrated.response, original_turn.response);
-    assert_eq!(
-        migrated.messages.decode().unwrap(),
-        original_turn.messages.decode().unwrap()
-    );
-    let backups = backups(&session);
-    assert_eq!(backups.len(), 1);
-    assert_eq!(std::fs::read_to_string(&backups[0]).unwrap(), original);
-    assert_eq!(
-        std::fs::metadata(&backups[0]).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    assert_eq!(
-        std::fs::metadata(&session.log_path)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
-    guard.append(next_turn()).unwrap();
-    assert_eq!(guard.load().unwrap().turns.len(), 3);
-    assert_eq!(self::backups(&session), backups);
-}
-
-#[tokio::test]
-async fn failed_history_upgrade_preserves_log_and_current_pointer() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
-    let context = context::initialize(temp.path()).unwrap();
-    let cancellation = Cancellation::new();
-    let session = create_current(&context, &cancellation).await.unwrap();
-    let original = write_legacy_session(
-        &session,
-        serde_json::json!([
-            {"role":"assistant", "content":[{"text":"text", "function":{"name":"read","arguments":{}}}]}
-        ]),
-    );
-    let guard = session.lock_exclusive(&cancellation).await.unwrap();
-    assert!(guard.append(next_turn()).is_err());
-    assert_eq!(
-        std::fs::read_to_string(&session.log_path).unwrap(),
-        original
-    );
-    assert_eq!(current(&context).unwrap().unwrap().id, session.id);
-    assert!(backups(&session).is_empty());
-    assert_eq!(std::fs::read_dir(&session.dir).unwrap().count(), 2); // log and lock
-}
-
-#[tokio::test]
-async fn new_sessions_use_v3_and_unknown_versions_fail() {
+async fn supports_only_the_current_session_schema() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let context = context::initialize(temp.path()).unwrap();
     let cancellation = Cancellation::new();
     let session = create_current(&context, &cancellation).await.unwrap();
     let guard = session.lock_exclusive(&cancellation).await.unwrap();
-    assert_eq!(guard.load().unwrap().version, SCHEMA_VERSION);
+
     guard.append(next_turn()).unwrap();
-    assert!(backups(&session).is_empty());
-    let contents = std::fs::read_to_string(&session.log_path)
-        .unwrap()
-        .replacen("\"version\":3", "\"version\":999", 1);
-    std::fs::write(&session.log_path, contents).unwrap();
-    assert!(matches!(guard.load(), Err(Error::InvalidSession { .. })));
+    let current = std::fs::read_to_string(&session.log_path).unwrap();
+    assert!(current.contains(&format!("\"version\":{SCHEMA_VERSION}")));
+    assert_eq!(guard.load().unwrap().turns.len(), 1);
+
+    for version in [1, 2, 999] {
+        let unsupported = current.replacen(
+            &format!("\"version\":{SCHEMA_VERSION}"),
+            &format!("\"version\":{version}"),
+            1,
+        );
+        std::fs::write(&session.log_path, &unsupported).unwrap();
+        let error = guard.load().unwrap_err();
+        assert!(matches!(error, Error::InvalidSession { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("unsupported schema version {version}"))
+        );
+        assert!(guard.append(next_turn()).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&session.log_path).unwrap(),
+            unsupported
+        );
+    }
 }
 
 #[tokio::test]
@@ -320,7 +229,6 @@ async fn summaries_ignore_unrelated_entries_and_reject_bad_timestamps() {
     save_log(
         &session.log_path,
         &SessionLog {
-            version: SCHEMA_VERSION,
             id: session.id.clone(),
             created_at: "invalid".into(),
             turns: Vec::new(),

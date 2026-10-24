@@ -5,10 +5,9 @@ use std::{path::Path, process::Stdio, time::Duration};
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use crate::{
-    event::{BashStream, EventSink, ProgressEvent},
-    sandbox::{CommandError, CommandOutput},
-};
+use lm_core::{BashStream, EventSink, ProgressEvent};
+
+use crate::sandbox::{CommandError, CommandOutput};
 
 pub(crate) async fn run_shell(
     cwd: &Path,

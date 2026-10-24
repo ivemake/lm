@@ -8,10 +8,9 @@ use self::{
     bash::{BashArgs, run as run_bash},
     files::{EditArgs, ReadArgs, WriteArgs},
 };
-use crate::{
-    event::{EventSink, ProgressEvent},
-    sandbox::SandboxTurn,
-};
+use lm_core::{EventSink, ProgressEvent};
+
+use crate::sandbox::SandboxTurn;
 
 #[derive(Clone)]
 struct ReadTool {

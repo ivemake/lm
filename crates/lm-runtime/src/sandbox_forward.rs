@@ -8,7 +8,7 @@ use tokio::{
     task::JoinSet,
 };
 
-use crate::cli::RemotePortMapping;
+use lm_core::RemotePortMapping;
 
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONNECTIONS: usize = 256;

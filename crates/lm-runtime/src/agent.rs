@@ -12,17 +12,16 @@ use rig_agent::{
     tool::server::ToolServer,
 };
 
-use crate::{
-    cancellation::Cancellation,
-    cli::{PortMapping, ReasoningEffort, RemotePortMapping},
-    config::{EffectiveSandboxConfig, Provider},
-    error::{Error, Result},
-    event::{EventSink, ProgressEvent},
-    history::StoredHistory,
-    progress::ProgressHook,
-    sandbox::SandboxTurn,
-    tools,
+use lm_core::{
+    Cancellation, Error, EventSink, PortMapping, ProgressEvent, ReasoningEffort, RemotePortMapping,
+    Result,
 };
+use lm_state::{
+    config::{EffectiveSandboxConfig, Provider},
+    history::StoredHistory,
+};
+
+use crate::{progress::ProgressHook, sandbox::SandboxTurn, tools};
 
 const MAX_TURNS: usize = 512;
 const PREAMBLE: &str = r#"You are a coding agent. Work autonomously until the user's request is resolved or you are blocked. Inspect relevant files before making changes, follow repository-local instructions and conventions, and make precise edits. Do not overwrite or revert unrelated user changes. Verify your work when practical. Keep your final answer concise and state what you completed or what prevented completion."#;
@@ -356,49 +355,6 @@ mod tests {
         let stored_messages = serde_json::to_string(&outcome.messages.values()).unwrap();
         assert!(!stored_messages.contains("failed-call"));
         assert!(!stored_messages.contains("Follow the repository rules."));
-    }
-
-    #[tokio::test]
-    async fn resumes_legacy_history_without_persisting_it_twice() {
-        let temp = tempfile::tempdir_in("/tmp").unwrap();
-        let mut stored = StoredHistory::from_values(
-            serde_json::from_str(include_str!("../../../tests/fixtures/history-v1.json")).unwrap(),
-        );
-        stored.set_version(1);
-        let history = stored.decode().unwrap();
-        let model = MockCompletionModel::from_stream_turns([vec![
-            MockStreamEvent::text("Next response."),
-            MockStreamEvent::final_response_with_total_tokens(0),
-        ]]);
-        let request_log = model.clone();
-        let (progress, _) = tokio::sync::mpsc::unbounded_channel();
-        let outcome = run_with_model(
-            model,
-            SandboxTurn::for_test(temp.path()),
-            None,
-            InvocationPrompt {
-                history: history.clone(),
-                project: None,
-                user: "Next prompt",
-                attachments: &[],
-            },
-            EventSink::new(progress),
-        )
-        .await
-        .unwrap();
-        let requests = request_log.requests();
-        assert_eq!(
-            &requests[0].chat_history[1..1 + history.len()],
-            history.as_slice()
-        );
-        assert_eq!(
-            requests[0].chat_history.last(),
-            Some(&Message::user("Next prompt"))
-        );
-        let new_messages = outcome.messages.decode().unwrap();
-        assert_eq!(new_messages.len(), 2);
-        assert_eq!(new_messages[0], Message::user("Next prompt"));
-        assert_eq!(outcome.output, "Next response.");
     }
 
     #[tokio::test]

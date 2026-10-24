@@ -19,7 +19,7 @@ use lm_core::{
 use crate::{
     config::Provider,
     context::Context,
-    history::{HistoryDecoder, SCHEMA_VERSION, StoredHistory},
+    history::{SCHEMA_VERSION, StoredHistory},
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -162,7 +162,6 @@ pub struct Session {
 
 #[derive(Clone, Debug)]
 pub struct SessionLog {
-    version: u32,
     pub id: String,
     pub created_at: String,
     pub turns: Vec<Turn>,
@@ -234,12 +233,6 @@ impl SessionWriteGuard {
 
     pub fn append(&self, turn: Turn) -> Result<()> {
         let mut log = self.load()?;
-        if log.version == 1 {
-            let mut decoder = HistoryDecoder::default();
-            for previous in &mut log.turns {
-                previous.messages = StoredHistory::encode(decoder.decode(&previous.messages)?)?;
-            }
-        }
         log.turns.push(turn);
         save_log(&self.0.session.log_path, &log)
     }
@@ -405,9 +398,8 @@ fn session_history(
     turns: &[Turn],
 ) -> Result<StoredHistory> {
     let mut history = StoredHistory::default();
-    let mut decoder = HistoryDecoder::default();
     for turn in turns {
-        let mut messages = decoder.decode(&turn.messages)?;
+        let mut messages = turn.messages.decode()?;
         if !turn.attachments.is_empty() {
             let user = messages
                 .iter_mut()
@@ -615,7 +607,6 @@ fn create_locked(context: &Context) -> Result<Session> {
         dir,
     };
     let log = SessionLog {
-        version: SCHEMA_VERSION,
         id,
         created_at: now(),
         turns: Vec::new(),
@@ -697,17 +688,16 @@ fn load_log(path: &Path) -> Result<SessionLog> {
             });
         }
     };
-    if version != 1 && version != 2 && version != SCHEMA_VERSION {
+    if version != SCHEMA_VERSION {
         return Err(Error::InvalidSession {
             path: path.to_path_buf(),
-            message: format!("unsupported schema version {version}"),
+            message: format!("unsupported schema version {version}; expected {SCHEMA_VERSION}"),
         });
     }
     let mut turns = Vec::new();
     for record in records.into_iter().skip(1) {
         match record {
-            Record::Turn { mut turn } => {
-                turn.messages.set_version(version);
+            Record::Turn { turn } => {
                 turns.push(turn);
             }
             Record::Session { .. } => {
@@ -719,7 +709,6 @@ fn load_log(path: &Path) -> Result<SessionLog> {
         }
     }
     Ok(SessionLog {
-        version,
         id,
         created_at,
         turns,
@@ -757,9 +746,6 @@ fn save_log(path: &Path, log: &SessionLog) -> Result<()> {
         }
         file.sync_all()
             .map_err(|error| Error::io("flush", &temporary, error))?;
-        if log.version < SCHEMA_VERSION {
-            backup_version(path, log.version)?;
-        }
         std::fs::rename(&temporary, path).map_err(|error| Error::io("replace", path, error))?;
         if let Ok(directory) = File::open(parent) {
             let _ = directory.sync_all();
@@ -770,31 +756,6 @@ fn save_log(path: &Path, log: &SessionLog) -> Result<()> {
         let _ = std::fs::remove_file(&temporary);
     }
     result
-}
-
-/// Publish a private, complete backup without ever overwriting a previous one.
-/// Called under the exclusive session lock, after the replacement is flushed.
-fn backup_version(path: &Path, version: u32) -> Result<()> {
-    let parent = path.parent().expect("session log has a parent");
-    let backup = parent.join(format!("log.v{version}.{}.jsonl", Uuid::new_v4()));
-    let mut temporary = tempfile::Builder::new()
-        .prefix(".backup.")
-        .tempfile_in(parent)
-        .map_err(|error| Error::io("create backup of", path, error))?;
-    let mut source = File::open(path).map_err(|error| Error::io("read", path, error))?;
-    std::io::copy(&mut source, &mut temporary)
-        .map_err(|error| Error::io("back up", path, error))?;
-    temporary
-        .as_file()
-        .sync_all()
-        .map_err(|error| Error::io("flush backup of", path, error))?;
-    temporary
-        .persist_noclobber(&backup)
-        .map_err(|error| Error::io("save backup of", path, error.error))?;
-    File::open(parent)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|error| Error::io("flush backup directory", parent, error))?;
-    Ok(())
 }
 
 fn write_record(file: &mut File, record: &Record, path: &Path) -> Result<()> {

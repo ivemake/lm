@@ -11,11 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::{
-    error::{Error, Result},
-    event::{EventSink, ProgressEvent},
-    session,
-};
+use lm_core::{Error, EventSink, ProgressEvent, Result};
+use lm_state::session;
 
 const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const AUTH_BASE: &str = "https://auth.openai.com";

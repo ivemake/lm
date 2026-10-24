@@ -423,9 +423,9 @@ A context has this shape:
 ```
 
 `lm init` creates `.lm/.gitignore` so session logs, shared attachment content,
-the current-session pointer, lock files, schema-upgrade backups, and atomic
-temporary files stay out of version control. Project-owned configuration remains
-shareable: `.lm/config.toml` and an optional `.lm/Containerfile` are not ignored.
+the current-session pointer, lock files, and atomic temporary files stay out of
+version control. Project-owned configuration remains shareable:
+`.lm/config.toml` and an optional `.lm/Containerfile` are not ignored.
 
 Session IDs are random UUIDs. Logs contain a versioned header followed by completed turns. A turn stores the user prompt, final response, tool calls, and tool results needed to reconstruct Rig history.
 
@@ -433,25 +433,12 @@ The model selection is resolved from project-over-global configuration on every 
 
 Session updates are locked and atomically replaced. Assistant text is displayed after each successful model response, before required persistence completes. A newly selected session remains current if its invocation fails or is interrupted, but no failed turn is appended.
 
-### Session format upgrades
+### Session format
 
-New sessions use schema version 3 (Rig 0.42 message encoding plus attachment
-references). Schema-v1 and schema-v2 sessions remain readable and resumable:
-legacy v1 tool identities, provider metadata, and reasoning are converted in
-memory, while v2 already uses the current Rig encoding. Status, history, show,
-listing, switching, and `--btw` never rewrite the log to upgrade it.
-
-The first successful persisted turn upgrades an old session under its exclusive
-lock. Before atomically replacing `log.jsonl`, lm saves an exact, private
-(mode `0600`) backup named `log.v<version>.<UUID>.jsonl` in that session's
-directory. Session identity, timestamps, completed-turn order, prompts,
-responses, and existing attachment references are preserved. Ambiguous history
-or metadata that cannot be preserved causes an error rather than silent data
-loss; the old log remains intact. Backups are not automatically deleted.
-
-Older lm versions cannot read schema v3. To roll back, stop all invocations and
-restore the applicable v1 or v2 backup as `log.jsonl`; this discards turns added
-since the upgrade, so save the v3 log separately first.
+New and supported sessions use schema version 3 (Rig 0.42 message encoding plus
+attachment references). Other schema versions are rejected without rewriting or
+deleting their logs. Upgrade schema-v1 and schema-v2 sessions with an earlier lm
+release before installing a release that supports only schema v3.
 
 ### LLM request retries
 
@@ -497,5 +484,5 @@ Sandbox startup, image, mount, and network-policy errors fail the invocation wit
 - Unix is required for session symlinks and advisory locks.
 - Microsandbox requires its local hardware-virtualization backend: Linux with KVM or macOS on Apple Silicon. Cloud backend profiles are rejected because lm requires a local host-workspace mount. The first use may need to pull the configured OCI image.
 - Session history is unbounded and may eventually exceed a model's context window.
-- Rig message serialization is part of the log format; `rig-core` and `rig-agent` remain pinned, with explicit schema-v1-to-v2 compatibility.
+- Rig message serialization is part of the schema-v3 log format, so `rig-core` and `rig-agent` remain pinned and must be reviewed together before upgrading.
 - Codex OAuth currently supports file credentials and device login, not Codex keyring storage.

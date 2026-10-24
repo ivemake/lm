@@ -3,7 +3,9 @@ use std::path::Path;
 use rig::schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::{event::EditSnapshot, sandbox::SandboxTurn};
+use lm_core::EditSnapshot;
+
+use crate::sandbox::SandboxTurn;
 
 const MAX_READ_LINES: usize = 2_000;
 const MAX_READ_BYTES: usize = 50 * 1024;

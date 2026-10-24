@@ -14,12 +14,12 @@ use microsandbox::{ExecControl, Sandbox};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use crate::{
-    cli::{PortMapping, RemotePortMapping, validate_ports, validate_remote_ports},
-    config::EffectiveSandboxConfig,
-    error::{Error, Result},
-    sandbox_network::network_policy,
+use lm_core::{
+    Error, PortMapping, RemotePortMapping, Result, validate_ports, validate_remote_ports,
 };
+use lm_state::config::EffectiveSandboxConfig;
+
+use crate::sandbox_network::network_policy;
 
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 const GUEST_WORKSPACE_ROOT: &str = "/workspace";

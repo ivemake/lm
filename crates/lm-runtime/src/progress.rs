@@ -1,4 +1,4 @@
-use crate::event::{EventSink, Outcome, ProgressEvent};
+use lm_core::{EventSink, Outcome, ProgressEvent};
 use rig::tool::ToolResult;
 use rig_agent::agent::{
     AgentHook, CompletionCallAction, CompletionCallEvent, HookContext, InvalidToolCallAction,
