@@ -60,6 +60,7 @@ assert_cmd.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 
-[profile.release]
+[profile.distribution]
+inherits = "release"
 lto = "fat"
-strip = true
+codegen-units = 1
