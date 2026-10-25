@@ -1145,3 +1145,124 @@ fn warnings_are_written_to_stderr() {
         "warning: sandbox cleanup failed\n"
     );
 }
+
+#[test]
+fn scrollback_frames_use_absolute_rows_and_clear_unused_space() {
+    let mut ui = Ui::new(Vec::new(), Vec::new(), true, 80);
+    ui.enable_scrollback(20, 6);
+    ui.start().unwrap();
+    ui.stderr.clear();
+    ui.handle(UiEvent::TextDelta("one\ntwo\nthree".into()))
+        .unwrap();
+    assert_synchronized_frame(&ui.stderr);
+    assert!(!ui.stderr.contains(&b'\n'));
+    let rendered = String::from_utf8_lossy(&ui.stderr);
+    assert_eq!(rendered.matches("\x1b[2K").count(), 6);
+    assert!(rendered.contains("\x1b[6;1H"));
+    assert!(ui.stdout.is_empty());
+    ui.handle(UiEvent::FinalResponse("final".into())).unwrap();
+    assert!(
+        ui.stdout.is_empty(),
+        "FinalResponse must not close interactive UI"
+    );
+    assert!(ui.alternate_screen_active);
+    ui.complete(Some("final"), None).unwrap();
+    ui.finish(Some("final")).unwrap();
+    ui.finish(Some("final")).unwrap();
+    assert_eq!(ui.stdout, b"final\n");
+}
+
+#[test]
+fn scrollback_clips_wide_styled_rows_to_tiny_terminal_widths() {
+    for width in 1..12 {
+        let mut ui = Ui::new(Vec::new(), Vec::new(), true, width);
+        ui.write_screen_row(
+            &RenderedRow::Card {
+                line: line("界界界界界界"),
+                background: RUNNING_BACKGROUND,
+                foreground: CARD_FOREGROUND,
+            },
+            width,
+        )
+        .unwrap();
+        assert_eq!(display_width(&strip_ansi(&ui.stderr)), width);
+    }
+}
+
+#[test]
+fn scrollback_following_frames_clear_previous_hints_without_a_status_label() {
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    let mut ui = Ui::new(Vec::new(), Vec::new(), true, 80);
+    ui.enable_scrollback(80, 6);
+    ui.handle(UiEvent::TextDelta(
+        (0..20).map(|i| format!("line {i}\n")).collect(),
+    ))
+    .unwrap();
+    ui.input(Event::Key(KeyEvent::new(
+        KeyCode::PageUp,
+        KeyModifiers::NONE,
+    )))
+    .unwrap();
+    assert!(String::from_utf8_lossy(&ui.stderr).contains("Reviewing output"));
+    ui.stderr.clear();
+    ui.input(Event::Key(KeyEvent::new(
+        KeyCode::PageDown,
+        KeyModifiers::NONE,
+    )))
+    .unwrap();
+    assert_synchronized_frame(&ui.stderr);
+    let output = String::from_utf8_lossy(&ui.stderr);
+    assert!(!output.contains("Following output"));
+    assert!(!output.contains("Reviewing output"));
+    let status = output.split("\x1b[6;1H").nth(1).unwrap();
+    assert!(
+        status.contains("\x1b[2K"),
+        "old hint must be explicitly cleared"
+    );
+    assert!(strip_ansi(status.as_bytes()).is_empty());
+    ui.stderr.clear();
+    ui.handle(UiEvent::CompletionCall).unwrap();
+    ui.tick().unwrap();
+    ui.handle(UiEvent::TextDelta("new event".into())).unwrap();
+    assert!(!String::from_utf8_lossy(&ui.stderr).contains("Following output"));
+}
+
+#[test]
+fn scrollback_inline_spinner_is_cleared_when_the_next_event_arrives() {
+    let mut ui = Ui::new(Vec::new(), Vec::new(), true, 80);
+    ui.enable_scrollback(80, 10);
+    ui.handle(UiEvent::TextDelta("first event".into())).unwrap();
+    ui.stderr.clear();
+    ui.handle(UiEvent::CompletionCall).unwrap();
+    assert_synchronized_frame(&ui.stderr);
+    let output = String::from_utf8_lossy(&ui.stderr);
+    let spinner_row = output
+        .split("\x1b[3;1H")
+        .nth(1)
+        .unwrap()
+        .split("\x1b[4;1H")
+        .next()
+        .unwrap();
+    assert!(spinner_row.contains("Working..."));
+    assert!(
+        !output
+            .split("\x1b[10;1H")
+            .nth(1)
+            .unwrap()
+            .contains("Working...")
+    );
+    ui.stderr.clear();
+    ui.handle(UiEvent::TextDelta("next event".into())).unwrap();
+    assert_synchronized_frame(&ui.stderr);
+    let output = String::from_utf8_lossy(&ui.stderr);
+    let replacement = output
+        .split("\x1b[3;1H")
+        .nth(1)
+        .unwrap()
+        .split("\x1b[4;1H")
+        .next()
+        .unwrap();
+    assert!(replacement.contains("\x1b[2K"));
+    assert!(replacement.contains("next event"));
+    assert!(!output.contains("Working..."));
+}

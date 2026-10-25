@@ -8,7 +8,8 @@ publish = false
 
 [dependencies]
 lm-core.workspace = true
-crossterm.workspace = true
+crossterm = { workspace = true, features = ["events"] }
+futures = { workspace = true, features = ["async-await"] }
 pulldown-cmark.workspace = true
 serde_json.workspace = true
 similar.workspace = true

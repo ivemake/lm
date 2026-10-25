@@ -5,9 +5,7 @@ use std::{
 };
 
 use chrono::{SecondsFormat, Utc};
-use rig::message::{
-    Document, DocumentMediaType, DocumentSourceKind, ImageMediaType, Message, UserContent,
-};
+use rig::message::{DocumentMediaType, ImageMediaType, Message, UserContent};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -122,11 +120,7 @@ impl PreparedAttachment {
         let data = base64::engine::general_purpose::STANDARD.encode(&self.bytes);
         match self.media_type.image_type() {
             Some(media_type) => UserContent::image_base64(data, Some(media_type), None),
-            None => UserContent::Document(Document {
-                data: DocumentSourceKind::Base64(data),
-                media_type: Some(DocumentMediaType::PDF),
-                additional_params: None,
-            }),
+            None => UserContent::document_base64(data, Some(DocumentMediaType::PDF)),
         }
     }
 }

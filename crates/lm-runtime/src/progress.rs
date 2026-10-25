@@ -1,21 +1,49 @@
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+
 use lm_core::{EventSink, Outcome, ProgressEvent};
 use rig::tool::ToolResult;
 use rig_agent::agent::{
-    AgentHook, CompletionCallAction, CompletionCallEvent, HookContext, InvalidToolCallAction,
-    InvalidToolCallContext, StepEventKind, ToolCall, ToolCallAction, ToolResultAction,
-    ToolResultEvent,
+    AgentHook, CompletionCallAction, CompletionCallEvent, DispatchAction, DispatchEvent,
+    HookContext, InvalidToolCallAction, InvalidToolCallContext, OutcomeAction, OutcomeEvent,
+    StepEventKind,
 };
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ProgressCalls(Arc<Mutex<HashMap<String, String>>>);
+
+impl ProgressCalls {
+    pub(crate) fn remember(&self, call_id: impl ToString, progress_id: impl Into<String>) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(call_id.to_string(), progress_id.into());
+    }
+
+    fn progress_id(&self, call_id: impl ToString) -> String {
+        let call_id = call_id.to_string();
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&call_id)
+            .cloned()
+            .unwrap_or(call_id)
+    }
+}
 
 /// Copies borrowed Rig events into the progress queue. Tool implementations
 /// emit richer execution metadata directly when they own the source data.
 #[derive(Clone, Debug)]
 pub struct ProgressHook {
     events: EventSink,
+    calls: ProgressCalls,
 }
 
 impl ProgressHook {
-    pub fn new(events: EventSink) -> Self {
-        Self { events }
+    pub(crate) fn new(events: EventSink, calls: ProgressCalls) -> Self {
+        Self { events, calls }
     }
 
     fn emit(&self, event: ProgressEvent) {
@@ -33,28 +61,35 @@ impl AgentHook for ProgressHook {
         CompletionCallAction::Continue
     }
 
-    async fn on_tool_call(&self, _: &HookContext, event: ToolCall<'_>) -> ToolCallAction {
-        self.emit(ProgressEvent::ToolExecutionStarted {
-            name: event.tool_name.to_owned(),
-            internal_call_id: event.internal_call_id.to_owned(),
-            args: event.args.to_owned(),
-        });
-        ToolCallAction::Run
+    async fn on_dispatch(&self, _: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
+        if let (Some(name), Some(args), Some(call_id)) =
+            (event.tool_name(), event.tool_args(), event.call_id)
+        {
+            self.emit(ProgressEvent::ToolExecutionStarted {
+                name: name.to_owned(),
+                internal_call_id: self.calls.progress_id(call_id),
+                args: args.to_owned(),
+            });
+        }
+        DispatchAction::Proceed
     }
 
-    async fn on_tool_result(
-        &self,
-        _: &HookContext,
-        event: ToolResultEvent<'_>,
-    ) -> ToolResultAction {
-        self.emit(ProgressEvent::ToolResult {
-            name: event.tool_name.to_owned(),
-            internal_call_id: event.internal_call_id.to_owned(),
-            args: event.args.to_owned(),
-            result: event.presentation.render(),
-            outcome: classify(event.raw_result),
-        });
-        ToolResultAction::Keep
+    async fn on_outcome(&self, _: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
+        if let (Some(name), Some(args), Some(call_id), Some(result)) = (
+            event.tool_name(),
+            event.tool_args(),
+            event.call_id,
+            event.tool_result(),
+        ) {
+            self.emit(ProgressEvent::ToolResult {
+                name: name.to_owned(),
+                internal_call_id: self.calls.progress_id(call_id),
+                args: args.to_owned(),
+                result: result.output().render(),
+                outcome: classify(result),
+            });
+        }
+        OutcomeAction::Proceed
     }
 
     async fn on_invalid_tool_call(
@@ -73,8 +108,7 @@ impl AgentHook for ProgressHook {
         matches!(
             kind,
             StepEventKind::CompletionCall
-                | StepEventKind::ToolCall
-                | StepEventKind::ToolResult
+                | StepEventKind::ToolDispatch
                 | StepEventKind::InvalidToolCall
         )
     }

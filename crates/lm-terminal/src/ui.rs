@@ -1,5 +1,9 @@
 use std::io::{self, Write};
 
+mod screen;
+use screen::Screen;
+pub(crate) use screen::{InputAction, input_action};
+
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
     queue,
@@ -257,6 +261,7 @@ pub struct Ui<O: Write, E: Write> {
     stderr: E,
     stderr_is_tty: bool,
     alternate_screen_active: bool,
+    screen: Option<Screen>,
     /// Whether completed stdout responses use terminal Markdown.
     markdown_output: bool,
     width: usize,
@@ -307,6 +312,7 @@ impl<O: Write, E: Write> Ui<O, E> {
             stderr,
             stderr_is_tty,
             alternate_screen_active: false,
+            screen: None,
             markdown_output,
             width: width.max(12),
             spinner_visible: false,
@@ -322,6 +328,115 @@ impl<O: Write, E: Write> Ui<O, E> {
             redraw_active: false,
             redraw_restore_pending: false,
         }
+    }
+
+    /// Enable retained scrollback only when the driver also owns terminal input.
+    pub(crate) fn enable_scrollback(&mut self, width: u16, height: u16) {
+        self.width = usize::from(width).max(1);
+        self.screen = Some(Screen::new(width, height));
+    }
+
+    pub(crate) fn input(&mut self, event: crossterm::event::Event) -> io::Result<InputAction> {
+        let Some(screen) = &mut self.screen else {
+            return Ok(InputAction::None);
+        };
+        let action = input_action(event, screen.viewport_height());
+        match action {
+            InputAction::Scroll(amount) => screen.scroll(amount),
+            InputAction::Resize(width, height) => {
+                screen.resize(width, height);
+                self.width = usize::from(width).max(1);
+            }
+            _ => return Ok(action),
+        }
+        self.paint_screen()?;
+        Ok(action)
+    }
+
+    /// Finalize the transcript without releasing the terminal. The returned
+    /// dismissal requirement is latched even if subsequent scrolling reattaches.
+    pub(crate) fn complete(
+        &mut self,
+        output: Option<&str>,
+        error: Option<&str>,
+    ) -> io::Result<bool> {
+        let Some(screen) = &mut self.screen else {
+            return Ok(false);
+        };
+        screen.complete(output, error);
+        let wait = screen.awaiting_dismissal;
+        self.paint_screen()?;
+        Ok(wait)
+    }
+
+    fn paint_screen(&mut self) -> io::Result<()> {
+        let Some(screen) = &mut self.screen else {
+            return Ok(());
+        };
+        let rows = screen.frame_rows();
+        let width = screen.width;
+        self.redraw(|ui| {
+            for (index, row) in rows.iter().enumerate() {
+                queue!(
+                    ui.stderr,
+                    MoveTo(0, index as u16),
+                    ResetColor,
+                    SetAttribute(Attribute::Reset),
+                    crossterm::terminal::Clear(crossterm::terminal::ClearType::CurrentLine)
+                )?;
+                if let Some(row) = row {
+                    ui.write_screen_row(row, width)?;
+                }
+            }
+            queue!(ui.stderr, ResetColor, SetAttribute(Attribute::Reset))
+        })
+    }
+
+    /// Clip by terminal cells, including on terminals narrower than a tool card.
+    /// Absolute positioning and no newlines avoid scrolling at the lower edge.
+    fn write_screen_row(&mut self, row: &RenderedRow, width: usize) -> io::Result<()> {
+        let (spans, foreground, card) = match row {
+            RenderedRow::Plain(line) => (line.clone(), None, false),
+            RenderedRow::Card {
+                line,
+                background,
+                foreground,
+            } => {
+                queue!(
+                    self.stderr,
+                    SetBackgroundColor(*background),
+                    SetForegroundColor(*foreground)
+                )?;
+                let mut spans = vec![span("  ", SpanStyle::Normal)];
+                spans.extend(line.clone());
+                (spans, Some(*foreground), true)
+            }
+        };
+        let mut used = 0;
+        for span in spans {
+            if let Some(foreground) = foreground {
+                apply_style(&mut self.stderr, span.style, foreground)?;
+            }
+            let mut end = 0;
+            let mut clipped = false;
+            for (index, character) in span.text.char_indices() {
+                let cells = crate::ui_text::character_width(character);
+                if used + cells > width {
+                    clipped = true;
+                    break;
+                }
+                end = index + character.len_utf8();
+                used += cells;
+            }
+            self.stderr.write_all(span.text[..end].as_bytes())?;
+            if clipped {
+                break;
+            }
+        }
+        if card {
+            self.stderr.write_all(" ".repeat(width - used).as_bytes())?;
+        }
+        Ok(())
     }
 
     /// Start the transient interactive session. The active flag is set before
@@ -345,10 +460,15 @@ impl<O: Write, E: Write> Ui<O, E> {
             return redraw;
         }
 
+        let reset = if self.screen.is_some() {
+            queue!(self.stderr, ResetColor, SetAttribute(Attribute::Reset))
+        } else {
+            Ok(())
+        };
         let show = queue!(self.stderr, Show);
         let leave = queue!(self.stderr, LeaveAlternateScreen);
         let flush = self.stderr.flush();
-        let screen = show.and(leave).and(flush);
+        let screen = reset.and(show).and(leave).and(flush);
         if screen.is_ok() {
             self.alternate_screen_active = false;
             self.spinner_visible = false;
@@ -392,6 +512,10 @@ impl<O: Write, E: Write> Ui<O, E> {
     }
 
     pub fn handle(&mut self, event: UiEvent) -> io::Result<()> {
+        if let Some(screen) = &mut self.screen {
+            screen.handle(event);
+            return self.paint_screen();
+        }
         // Once other output arrives, leave the last retry notice in the transcript.
         // A later retry sequence must never overwrite intervening output.
         if !matches!(&event, UiEvent::LlmRequestRetry { .. }) {
@@ -510,6 +634,13 @@ impl<O: Write, E: Write> Ui<O, E> {
     }
 
     pub fn tick(&mut self) -> io::Result<()> {
+        if let Some(screen) = &mut self.screen {
+            return if screen.tick() {
+                self.paint_screen()
+            } else {
+                Ok(())
+            };
+        }
         if self.spinner_visible && self.stderr_is_tty {
             self.spinner_frame = (self.spinner_frame + 1) % BRAILLE.len();
             self.draw_spinner()?;
@@ -520,6 +651,15 @@ impl<O: Write, E: Write> Ui<O, E> {
     /// Clear transient UI, restore the primary screen, and emit a fallback
     /// result for commands that do not produce a `FinalResponse` event.
     pub fn finish(&mut self, output: Option<&str>) -> io::Result<()> {
+        if let Some(screen) = self.screen.take() {
+            self.leave_alternate_screen()?;
+            if let Some(text) = screen.final_response.as_deref().or(output) {
+                self.write_complete_response(text.trim_end_matches('\n'))?;
+            }
+            self.final_response_written = true;
+            self.finished = true;
+            return Ok(());
+        }
         let cleanup = (|| {
             self.restore_terminal()?;
             self.stop_spinner()?;

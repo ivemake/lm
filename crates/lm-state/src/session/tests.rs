@@ -167,7 +167,7 @@ async fn supports_only_the_current_session_schema() {
     assert!(current.contains(&format!("\"version\":{SCHEMA_VERSION}")));
     assert_eq!(guard.load().unwrap().turns.len(), 1);
 
-    for version in [1, 2, 999] {
+    for version in [1, 2, 3, 999] {
         let unsupported = current.replacen(
             &format!("\"version\":{SCHEMA_VERSION}"),
             &format!("\"version\":{version}"),

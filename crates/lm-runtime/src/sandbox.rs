@@ -118,7 +118,9 @@ impl SandboxTurn {
         validate_remote_ports(remote_ports).map_err(Error::Sandbox)?;
         validate_ports(ports).map_err(Error::Sandbox)?;
         check_host_ports(ports)?;
-        if microsandbox::default_backend_info().kind != microsandbox::BackendKind::Local {
+        let backend = microsandbox::default_backend_info()
+            .map_err(|error| Error::Sandbox(format!("detect microsandbox backend: {error}")))?;
+        if backend.kind != microsandbox::BackendKind::Local {
             return Err(Error::Sandbox(
                 "lm requires microsandbox's local microVM backend for workspace isolation".into(),
             ));

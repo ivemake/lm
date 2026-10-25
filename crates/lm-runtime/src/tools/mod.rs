@@ -1,7 +1,7 @@
 pub mod bash;
 pub mod files;
 
-use rig::tool::{PortableTool, ToolExecutionError};
+use rig::tool::{Tool, ToolContext, ToolExecutionError};
 use rig_agent::tool::ToolSet;
 
 use self::{
@@ -17,7 +17,7 @@ struct ReadTool {
     sandbox: SandboxTurn,
 }
 
-impl PortableTool for ReadTool {
+impl Tool for ReadTool {
     const NAME: &'static str = "read";
     type Error = ToolExecutionError;
     type Args = ReadArgs;
@@ -31,7 +31,11 @@ impl PortableTool for ReadTool {
         rig::schemars::schema_for!(Self::Args).into()
     }
 
-    async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
+    async fn call(
+        &self,
+        _: &mut ToolContext,
+        args: Self::Args,
+    ) -> Result<Self::Output, Self::Error> {
         files::read(&self.sandbox, args)
             .await
             .map_err(ToolExecutionError::other)
@@ -43,7 +47,7 @@ struct WriteTool {
     sandbox: SandboxTurn,
 }
 
-impl PortableTool for WriteTool {
+impl Tool for WriteTool {
     const NAME: &'static str = "write";
     type Error = ToolExecutionError;
     type Args = WriteArgs;
@@ -57,7 +61,11 @@ impl PortableTool for WriteTool {
         rig::schemars::schema_for!(Self::Args).into()
     }
 
-    async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
+    async fn call(
+        &self,
+        _: &mut ToolContext,
+        args: Self::Args,
+    ) -> Result<Self::Output, Self::Error> {
         files::write(&self.sandbox, args)
             .await
             .map_err(ToolExecutionError::other)
@@ -70,7 +78,7 @@ struct EditTool {
     events: EventSink,
 }
 
-impl PortableTool for EditTool {
+impl Tool for EditTool {
     const NAME: &'static str = "edit";
     type Error = ToolExecutionError;
     type Args = EditArgs;
@@ -84,7 +92,11 @@ impl PortableTool for EditTool {
         rig::schemars::schema_for!(Self::Args).into()
     }
 
-    async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
+    async fn call(
+        &self,
+        _: &mut ToolContext,
+        args: Self::Args,
+    ) -> Result<Self::Output, Self::Error> {
         let (result, snapshot) = files::edit_with_snapshot(&self.sandbox, args)
             .await
             .map_err(ToolExecutionError::other)?;
@@ -99,7 +111,7 @@ struct BashTool {
     events: EventSink,
 }
 
-impl PortableTool for BashTool {
+impl Tool for BashTool {
     const NAME: &'static str = "bash";
     type Error = ToolExecutionError;
     type Args = BashArgs;
@@ -113,7 +125,11 @@ impl PortableTool for BashTool {
         rig::schemars::schema_for!(Self::Args).into()
     }
 
-    async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
+    async fn call(
+        &self,
+        _: &mut ToolContext,
+        args: Self::Args,
+    ) -> Result<Self::Output, Self::Error> {
         run_bash(&self.sandbox, args, Some(&self.events))
             .await
             .map_err(ToolExecutionError::other)
@@ -158,7 +174,7 @@ mod tests {
             ),
             ("bash", vec!["command"], vec!["command", "timeout_seconds"]),
         ];
-        let definitions = tools.get_tool_definitions();
+        let definitions = tools.tool_definitions();
         assert_eq!(definitions.len(), expected.len());
         for (tool, (name, required, fields)) in definitions.iter().zip(expected) {
             assert_eq!(tool.name, name);

@@ -1,16 +1,23 @@
 use std::{
     future::Future,
     io::{self, IsTerminal, Write},
+    pin::Pin,
     time::Duration,
 };
 
+use crossterm::{
+    event::{DisableMouseCapture, EnableMouseCapture, Event, poll, read},
+    execute,
+    terminal::{disable_raw_mode, enable_raw_mode},
+};
+use futures::{Stream, StreamExt};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::{
     cancellation::Cancellation,
     error::{Error, Result},
     event::{EventSink, ProgressEvent},
-    ui::Ui,
+    ui::{InputAction, Ui},
 };
 
 /// Selects where interactive progress is rendered for an invocation.
@@ -22,34 +29,109 @@ pub enum ScreenMode {
     Alternate,
 }
 
-/// Own application cancellation and progress rendering for one invocation.
-/// The application receives the only progress sink it needs and a cancellation
-/// token; this driver is the sole owner of process signal handling.
+/// Input ownership is separate from rendering so raw mode can be released
+/// before the completed response is written to stdout. Drop handles every error
+/// path, including partial setup and unwinding.
+struct TerminalInput {
+    raw: bool,
+    mouse: bool,
+}
+
+impl TerminalInput {
+    fn start() -> io::Result<Self> {
+        let mut guard = Self {
+            raw: false,
+            mouse: false,
+        };
+        enable_raw_mode()?;
+        guard.raw = true;
+        guard.mouse = true;
+        execute!(io::stderr(), EnableMouseCapture)?;
+        Ok(guard)
+    }
+
+    fn restore(&mut self) -> io::Result<()> {
+        let mouse = if self.mouse {
+            execute!(io::stderr(), DisableMouseCapture).map(|()| self.mouse = false)
+        } else {
+            Ok(())
+        };
+        let raw = if self.raw {
+            disable_raw_mode().map(|()| self.raw = false)
+        } else {
+            Ok(())
+        };
+        mouse.and(raw)
+    }
+}
+
+impl Drop for TerminalInput {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
+}
+
+type InputStream = Pin<Box<dyn Stream<Item = io::Result<Event>> + Send>>;
+
+fn terminal_events() -> InputStream {
+    let mut timer = tokio::time::interval(Duration::from_millis(16));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    Box::pin(futures::stream::unfold(
+        (timer, 0),
+        |(mut timer, mut budget)| async move {
+            loop {
+                if budget == 0 {
+                    timer.tick().await;
+                    budget = 32;
+                }
+                // A zero-timeout poll never blocks the runtime. Crossterm guarantees
+                // that read is nonblocking after a successful poll. No reader thread
+                // can outlive the UI and consume input intended for the shell. Drain
+                // short bursts promptly, but yield even under continuous mouse input.
+                match poll(Duration::ZERO) {
+                    Ok(true) => return Some((read(), (timer, budget - 1))),
+                    Ok(false) => budget = 0,
+                    Err(error) => return Some((Err(error), (timer, 0))),
+                }
+            }
+        },
+    ))
+}
+
+/// Own application cancellation, input and progress rendering for one invocation.
 pub async fn drive<Start, F>(screen_mode: ScreenMode, start: Start) -> Result<()>
 where
     Start: FnOnce(EventSink, Cancellation) -> F,
     F: Future<Output = Result<String>>,
 {
-    let stdout_is_tty = std::io::stdout().is_terminal();
-    let stderr_is_tty = std::io::stderr().is_terminal();
-    let width = if stdout_is_tty || stderr_is_tty {
-        crossterm::terminal::size()
-            .map(|(columns, _)| usize::from(columns))
-            .unwrap_or(80)
+    let stdout_is_tty = io::stdout().is_terminal();
+    let stderr_is_tty = io::stderr().is_terminal();
+    let (width, height) = if stdout_is_tty || stderr_is_tty {
+        crossterm::terminal::size().unwrap_or((80, 24))
     } else {
-        80
+        (80, 24)
     };
-    let ui = Ui::with_markdown(
-        std::io::stdout(),
-        std::io::stderr(),
+    let mut ui = Ui::with_markdown(
+        io::stdout(),
+        io::stderr(),
         stderr_is_tty,
         stdout_is_tty,
-        width,
+        usize::from(width),
     );
-    drive_with_ui(screen_mode, start, ui).await
+    let interactive =
+        screen_mode == ScreenMode::Alternate && stderr_is_tty && io::stdin().is_terminal();
+    let (input, guard): (InputStream, _) = if interactive {
+        let guard = TerminalInput::start().map_err(input_error)?;
+        ui.enable_scrollback(width, height);
+        (terminal_events(), Some(guard))
+    } else {
+        (Box::pin(futures::stream::pending()), None)
+    };
+    drive_with_input(screen_mode, start, ui, input, guard).await
 }
 
-/// Injectable variant used by tests and alternate front ends.
+/// Injectable variant used by existing renderer tests and noninteractive front ends.
+#[cfg(test)]
 pub(crate) async fn drive_with_ui<Start, F, O, E>(
     screen_mode: ScreenMode,
     start: Start,
@@ -61,42 +143,76 @@ where
     O: Write,
     E: Write,
 {
+    drive_with_input(screen_mode, start, ui, futures::stream::pending(), None).await
+}
+
+async fn drive_with_input<Start, F, O, E, S>(
+    screen_mode: ScreenMode,
+    start: Start,
+    ui: Ui<O, E>,
+    input: S,
+    guard: Option<TerminalInput>,
+) -> Result<()>
+where
+    Start: FnOnce(EventSink, Cancellation) -> F,
+    F: Future<Output = Result<String>>,
+    O: Write,
+    E: Write,
+    S: Stream<Item = io::Result<Event>>,
+{
     let (sender, events) = tokio::sync::mpsc::unbounded_channel();
     let cancellation = Cancellation::new();
     let future = start(EventSink::new(sender), cancellation.clone());
-    drive_future(future, events, ui, cancellation, screen_mode).await
+    drive_future(future, events, ui, cancellation, screen_mode, input, guard).await
 }
 
-/// A rendering error requests cancellation and waits for application cleanup
-/// before the rendering error is returned.
-async fn drive_future<F, O, E>(
+/// Input/rendering failures cancel and await application cleanup. Normal
+/// completion may transition to review-only mode, with no agent resources held.
+async fn drive_future<F, O, E, S>(
     future: F,
     mut events: UnboundedReceiver<ProgressEvent>,
     mut ui: Ui<O, E>,
     cancellation: Cancellation,
     screen_mode: ScreenMode,
+    input: S,
+    mut guard: Option<TerminalInput>,
 ) -> Result<()>
 where
     F: Future<Output = Result<String>>,
     O: Write,
     E: Write,
+    S: Stream<Item = io::Result<Event>>,
 {
     if screen_mode == ScreenMode::Alternate {
         ui.start().map_err(render_error)?;
     }
     tokio::pin!(future);
+    let mut input = Box::pin(input);
     let mut events_open = true;
     let mut ticker = tokio::time::interval(Duration::from_millis(80));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let result = loop {
-        let render = tokio::select! {
-            biased;
+        // Fair selection prevents a hot progress stream from starving input.
+        let update = tokio::select! {
             event = events.recv(), if events_open => match event {
-                Some(event) => ui.handle(event),
+                Some(event) => ui.handle(event).map_err(render_error),
                 None => { events_open = false; Ok(()) },
             },
             result = &mut future => break result,
+            event = input.next() => match event {
+                Some(Ok(event)) => match ui.input(event).map_err(render_error) {
+                    Ok(InputAction::Interrupt) => {
+                        cancellation.cancel();
+                        let _ = (&mut future).await;
+                        break Err(Error::Interrupted);
+                    }
+                    Ok(_) => Ok(()),
+                    Err(error) => Err(error),
+                },
+                Some(Err(error)) => Err(input_error(error)),
+                None => Err(input_error(io::Error::new(io::ErrorKind::UnexpectedEof, "terminal input closed"))),
+            },
             signal = tokio::signal::ctrl_c() => {
                 let interrupted = match signal {
                     Ok(()) => Error::Interrupted,
@@ -106,13 +222,12 @@ where
                 let _ = (&mut future).await;
                 break Err(interrupted);
             },
-            _ = ticker.tick() => ui.tick(),
+            _ = ticker.tick() => ui.tick().map_err(render_error),
         };
-        if let Err(error) = render {
-            let render = render_error(error);
+        if let Err(error) = update {
             cancellation.cancel();
             let _ = (&mut future).await;
-            return Err(render);
+            return Err(error);
         }
     };
 
@@ -120,15 +235,46 @@ where
     while let Ok(event) = events.try_recv() {
         ui.handle(event).map_err(render_error)?;
     }
-    match &result {
-        Ok(output) => ui.finish(Some(output)).map_err(render_error)?,
-        Err(_) => ui.finish(None).map_err(render_error)?,
+    let output = result.as_ref().ok().map(String::as_str);
+    let error = result.as_ref().err().map(ToString::to_string);
+    let wait = ui
+        .complete(output, error.as_deref())
+        .map_err(render_error)?;
+    // Ctrl-C remains an emergency exit, including when cancellation happened
+    // while detached. Ordinary completion/errors require Enter/q when detached.
+    if wait && !matches!(&result, Err(Error::Interrupted)) {
+        loop {
+            tokio::select! {
+                event = input.next() => {
+                    let event = event.ok_or_else(|| input_error(io::Error::new(
+                        io::ErrorKind::UnexpectedEof, "terminal input closed")))?.map_err(input_error)?;
+                    match ui.input(event).map_err(render_error)? {
+                        InputAction::Dismiss | InputAction::Interrupt => break,
+                        _ => {}
+                    }
+                }
+                signal = tokio::signal::ctrl_c() => {
+                    signal.map_err(|error| Error::Message(format!("listen for interrupt: {error}")))?;
+                    break;
+                }
+            }
+        }
     }
+    // Drop the reader before changing terminal modes. In particular, do not
+    // leave a blocked input thread consuming the shell's next keystrokes.
+    drop(input);
+    if let Some(guard) = &mut guard {
+        guard.restore().map_err(input_error)?;
+    }
+    ui.finish(output).map_err(render_error)?;
     result.map(|_| ())
 }
 
 fn render_error(error: io::Error) -> Error {
     Error::Message(format!("render UI: {error}"))
+}
+fn input_error(error: io::Error) -> Error {
+    Error::Message(format!("terminal input: {error}"))
 }
 
 #[cfg(test)]
@@ -210,4 +356,209 @@ mod tests {
         assert!(error.to_string().contains("render UI"));
         assert!(cleaned.load(Ordering::SeqCst));
     }
+
+    fn keyboard(code: crossterm::event::KeyCode) -> Event {
+        Event::Key(crossterm::event::KeyEvent::new(
+            code,
+            crossterm::event::KeyModifiers::NONE,
+        ))
+    }
+
+    fn input_channel() -> (
+        tokio::sync::mpsc::UnboundedSender<io::Result<Event>>,
+        InputStream,
+    ) {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let input = futures::stream::unfold(receiver, |mut receiver| async move {
+            receiver.recv().await.map(|event| (event, receiver))
+        });
+        (sender, Box::pin(input))
+    }
+
+    fn review_ui<'a>(
+        stdout: &'a mut Vec<u8>,
+        stderr: &'a mut Vec<u8>,
+    ) -> Ui<&'a mut Vec<u8>, &'a mut Vec<u8>> {
+        let mut ui = Ui::new(stdout, stderr, true, 80);
+        ui.enable_scrollback(80, 6);
+        ui.handle(ProgressEvent::TextDelta(
+            (0..20).map(|i| format!("line {i}\n")).collect(),
+        ))
+        .unwrap();
+        ui.input(keyboard(crossterm::event::KeyCode::PageUp))
+            .unwrap();
+        ui
+    }
+
+    #[tokio::test]
+    async fn detached_completion_waits_for_enter_or_q_even_after_scrolling_to_bottom() {
+        use crossterm::event::KeyCode;
+        for dismiss in [KeyCode::Enter, KeyCode::Char('q')] {
+            let (sender, input) = input_channel();
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let ui = review_ui(&mut stdout, &mut stderr);
+            let output: String = (0..20).map(|i| format!("line {i}\n")).collect();
+            {
+                let response = output.clone();
+                let driver = drive_with_input(
+                    ScreenMode::Alternate,
+                    move |events, _| async move {
+                        events.emit(ProgressEvent::FinalResponse(response.clone()));
+                        Ok(response)
+                    },
+                    ui,
+                    input,
+                    None,
+                );
+                tokio::pin!(driver);
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(20), &mut driver)
+                        .await
+                        .is_err()
+                );
+                sender.send(Ok(keyboard(KeyCode::PageDown))).unwrap();
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(20), &mut driver)
+                        .await
+                        .is_err()
+                );
+                sender.send(Ok(keyboard(dismiss))).unwrap();
+                tokio::time::timeout(Duration::from_secs(1), &mut driver)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            assert_eq!(stdout, output.as_bytes());
+            let rendered = String::from_utf8_lossy(&stderr);
+            assert!(rendered.contains("Session finished"));
+            assert_eq!(rendered.matches("\x1b[?1049l").count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn final_response_and_dismissal_keys_do_not_end_a_running_application() {
+        use crossterm::event::KeyCode;
+        let (sender, input) = input_channel();
+        let (complete, completion) = tokio::sync::oneshot::channel();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut ui = Ui::new(&mut stdout, &mut stderr, true, 80);
+        ui.enable_scrollback(80, 6);
+        {
+            let driver = drive_with_input(
+                ScreenMode::Alternate,
+                |events, _| async move {
+                    events.emit(ProgressEvent::FinalResponse("answer".into()));
+                    completion.await.unwrap();
+                    Ok("answer".into())
+                },
+                ui,
+                input,
+                None,
+            );
+            tokio::pin!(driver);
+            sender.send(Ok(keyboard(KeyCode::Enter))).unwrap();
+            sender.send(Ok(keyboard(KeyCode::Char('q')))).unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), &mut driver)
+                    .await
+                    .is_err()
+            );
+            complete.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(1), &mut driver)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(stdout, b"answer\n");
+        assert_eq!(
+            String::from_utf8_lossy(&stderr)
+                .matches("\x1b[?1049l")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn detached_error_preserves_the_error_after_dismissal() {
+        let (sender, input) = input_channel();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let ui = review_ui(&mut stdout, &mut stderr);
+        let driver = drive_with_input(
+            ScreenMode::Alternate,
+            |_, _| async { Err(Error::Message("application failed".into())) },
+            ui,
+            input,
+            None,
+        );
+        tokio::pin!(driver);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut driver)
+                .await
+                .is_err()
+        );
+        sender
+            .send(Ok(keyboard(crossterm::event::KeyCode::Enter)))
+            .unwrap();
+        assert_eq!(driver.await.unwrap_err().to_string(), "application failed");
+    }
+
+    #[tokio::test]
+    async fn terminal_input_failure_cancels_and_awaits_cleanup() {
+        let cleaned = Arc::new(AtomicBool::new(false));
+        let application_cleaned = cleaned.clone();
+        let mut ui = Ui::new(Vec::new(), Vec::new(), true, 80);
+        ui.enable_scrollback(80, 6);
+        let input = futures::stream::iter([Err(io::Error::other("input failed"))]);
+        let error = drive_with_input(
+            ScreenMode::Alternate,
+            move |_, cancellation| async move {
+                cancellation.cancelled().await;
+                application_cleaned.store(true, Ordering::SeqCst);
+                Err(Error::Interrupted)
+            },
+            ui,
+            input,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("terminal input: input failed"));
+        assert!(cleaned.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn raw_ctrl_c_cancels_without_waiting_for_dismissal() {
+        let cleaned = Arc::new(AtomicBool::new(false));
+        let application_cleaned = cleaned.clone();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let ui = review_ui(&mut stdout, &mut stderr);
+        let input = futures::stream::iter([Ok(Event::Key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('c'),
+            crossterm::event::KeyModifiers::CONTROL,
+        )))]);
+        let error = drive_with_input(
+            ScreenMode::Alternate,
+            move |_, cancellation| async move {
+                cancellation.cancelled().await;
+                application_cleaned.store(true, Ordering::SeqCst);
+                Err(Error::Interrupted)
+            },
+            ui,
+            input,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, Error::Interrupted));
+        assert!(cleaned.load(Ordering::SeqCst));
+        assert!(stdout.is_empty());
+        assert!(String::from_utf8_lossy(&stderr).contains("\x1b[?1049l"));
+    }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod pty_tests;

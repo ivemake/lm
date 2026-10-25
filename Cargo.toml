@@ -5,7 +5,7 @@ resolver = "2"
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.97.1"
 license = "MIT"
 
 [workspace.dependencies]
@@ -19,21 +19,21 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 clap = { version = "4.6.7", features = ["derive"] }
 crossterm = { version = "0.29.0", default-features = false }
 futures = { version = "0.3.34", default-features = false, features = ["std"] }
-libc = "0.2.189"
-microsandbox = { version = "=0.7.2", default-features = false, features = ["local", "net", "download-binaries"] }
-pulldown-cmark = { version = "0.13.0", default-features = false }
+libc = "0.2.191"
+microsandbox = { version = "=0.7.10", default-features = false, features = ["local", "net", "download-binaries"] }
+pulldown-cmark = { version = "0.13.5", default-features = false }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "form"] }
-rig = { package = "rig-core", version = "=0.42.0", default-features = false }
-rig-agent = { version = "=0.42.0", default-features = false }
+rig = { package = "rig-core", version = "=0.45.0", default-features = false }
+rig-agent = { version = "=0.45.0", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
-similar = "3.2.0"
+serde_json = "1.0.154"
+similar = "3.2.1"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
-tokio = { version = "1.53.1", features = ["net", "fs", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
-toml = "1.1.6"
+tokio = { version = "1.54.1", features = ["net", "fs", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
+toml = "1.1.8"
 unicode-width = "0.2.2"
-uuid = { version = "1.26.1", features = ["v4"] }
+uuid = { version = "1.29.0", features = ["v4"] }
 assert_cmd = "2.2.2"
 
 [package]

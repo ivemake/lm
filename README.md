@@ -24,7 +24,7 @@ the CLI. The internal crates are not published independently.
 
 ## Build
 
-Rust 1.94 or newer is required.
+Rust 1.97.1 or newer is required.
 
 ```sh
 cargo build --locked --release
@@ -53,7 +53,7 @@ cargo fmt --all --check
 cargo check --locked --workspace --all-targets
 cargo test --locked --workspace --all-targets
 cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo +1.94.0 test --locked --workspace --all-targets
+cargo +1.97.1 test --locked --workspace --all-targets
 cargo audit
 ```
 
@@ -435,10 +435,10 @@ Session updates are locked and atomically replaced. Assistant text is displayed 
 
 ### Session format
 
-New and supported sessions use schema version 3 (Rig 0.42 message encoding plus
+New and supported sessions use schema version 4 (Rig 0.45 message encoding plus
 attachment references). Other schema versions are rejected without rewriting or
-deleting their logs. Upgrade schema-v1 and schema-v2 sessions with an earlier lm
-release before installing a release that supports only schema v3.
+deleting their logs. Existing schema-v3 sessions require an older lm binary;
+they are not migrated automatically.
 
 ### LLM request retries
 
@@ -452,9 +452,11 @@ Provider responses remain buffered before they reach the agent runner, so a fail
 
 For an agent invocation:
 
-- `stdout`: the completed final assistant response, written once after the final model stream succeeds. When stdout is an interactive terminal, the response is rendered as terminal Markdown (headings, emphasis, links, code, quotes, lists, and tables); redirected stdout retains the original Markdown.
+- `stdout`: the completed final assistant response, written once after the final model stream succeeds. For interactive prompt sessions, it is written after application cleanup and after closing the alternate screen; reviewing completed output delays stdout delivery until dismissal, even when stdout is redirected. When stdout is an interactive terminal, the response is rendered as terminal Markdown (headings, emphasis, links, code, quotes, lists, and tables); redirected stdout retains the original Markdown.
 - `stderr`: live provisional assistant prose, intermediate model turns, tool progress, retry notices, warnings, and errors. Interactive prompt progress is rendered in an alternate screen, which is left before the completed response is written to stdout; non-prompt commands stay on the primary screen. Provisional prompt output therefore does not remain underneath or get overlaid by the final answer. Redirected stderr retains the same progress as plain text without terminal control codes.
 - On an interactive terminal, every tool call is shown immediately as a dark gray in-progress card before the provider stream ends. A running `bash` call adds its bounded stdout and stderr to the card; all cards turn green or red when execution succeeds or fails. Redirected stderr retains concise lifecycle summaries without terminal animation.
+- With interactive stdin and stderr, the alternate screen retains the prompt's transcript for scrolling. Use Up/`k` and Down/`j` for one row, Ctrl-U/Ctrl-D for half a screen, Ctrl-B/Ctrl-F or PgUp/PgDown for a full screen, `g` to jump to the beginning, `G` to jump to the end and resume following, or the mouse wheel/trackpad for three rows per wheel event. Terminal resizing reflows the transcript. Scrolling upward pauses following; scrolling back to the last actual output row resumes following automatically.
+- If a prompt finishes while you are reviewing older output, its UI remains open after agent cleanup. Continue scrolling, then press Enter or `q` to exit and publish the final answer. Scrolling to the bottom after completion does not dismiss the UI. If you were already following output when it finished, it closes normally. Enter/`q` do not stop a running agent; Ctrl-C cancels it or exits completed review. Without interactive stdin and stderr, no keyboard/mouse capture or dismissal wait is enabled.
 - Exit `0`: success.
 - Exit `1`: configuration, provider, tool-loop, or persistence failure.
 - Exit `2`: invalid CLI syntax.
@@ -484,5 +486,5 @@ Sandbox startup, image, mount, and network-policy errors fail the invocation wit
 - Unix is required for session symlinks and advisory locks.
 - Microsandbox requires its local hardware-virtualization backend: Linux with KVM or macOS on Apple Silicon. Cloud backend profiles are rejected because lm requires a local host-workspace mount. The first use may need to pull the configured OCI image.
 - Session history is unbounded and may eventually exceed a model's context window.
-- Rig message serialization is part of the schema-v3 log format, so `rig-core` and `rig-agent` remain pinned and must be reviewed together before upgrading.
+- Rig message serialization is part of the schema-v4 log format, so `rig-core` and `rig-agent` remain pinned and must be reviewed together before upgrading.
 - Codex OAuth currently supports file credentials and device login, not Codex keyring storage.

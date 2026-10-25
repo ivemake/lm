@@ -1,10 +1,58 @@
-use rig::{completion::Message, message::keys_lost_in_round_trip};
+use rig::completion::Message;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use lm_core::error::{Error, Result};
 
-pub(crate) const SCHEMA_VERSION: u32 = 3;
+pub(crate) const SCHEMA_VERSION: u32 = 4;
+
+/// Report non-null values that decoding and re-encoding failed to preserve.
+/// Rig intentionally tolerates unknown fields, but persisted history must not
+/// silently discard provider state needed for a later request.
+fn keys_lost_in_round_trip(original: &Value, round_tripped: &Value) -> Vec<String> {
+    fn walk(original: &Value, round_tripped: &Value, path: &mut String, lost: &mut Vec<String>) {
+        match (original, round_tripped) {
+            (Value::Object(original), Value::Object(round_tripped)) => {
+                for (key, value) in original {
+                    if value.is_null() {
+                        continue;
+                    }
+                    let checkpoint = path.len();
+                    if !path.is_empty() {
+                        path.push('.');
+                    }
+                    path.push_str(key);
+                    match round_tripped.get(key) {
+                        Some(round_value) => walk(value, round_value, path, lost),
+                        None if value.as_object().is_some_and(serde_json::Map::is_empty) => {}
+                        None => lost.push(path.clone()),
+                    }
+                    path.truncate(checkpoint);
+                }
+            }
+            (Value::Array(original), Value::Array(round_tripped)) => {
+                for (index, value) in original.iter().enumerate() {
+                    let checkpoint = path.len();
+                    if !path.is_empty() {
+                        path.push('.');
+                    }
+                    path.push_str(&index.to_string());
+                    match round_tripped.get(index) {
+                        Some(round_value) => walk(value, round_value, path, lost),
+                        None => lost.push(path.clone()),
+                    }
+                    path.truncate(checkpoint);
+                }
+            }
+            (original, round_tripped) if original != round_tripped => lost.push(path.clone()),
+            _ => {}
+        }
+    }
+
+    let mut lost = Vec::new();
+    walk(original, round_tripped, &mut String::new(), &mut lost);
+    lost
+}
 
 /// Opaque provider history encoded with the current Rig message codec.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

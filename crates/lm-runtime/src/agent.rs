@@ -2,13 +2,19 @@ use std::path::Path;
 
 use futures::StreamExt;
 use rig::{
-    client::{CompletionClient, ProviderClient},
-    completion::{CompletionModel, Message},
+    completion::{Effort, Message, Reasoning},
+    driver::DynModel,
+    effect::HandlerKey,
     message::UserContent,
-    providers::{chatgpt, openai},
+    operation::Completion,
+    providers::{
+        chatgpt,
+        openai::{self, OpenAIConfig, wire::CallerIdentity},
+    },
 };
 use rig_agent::{
     agent::{AgentBuilder, MultiTurnStreamItem},
+    handlers::Handlers,
     tool::server::ToolServer,
 };
 
@@ -21,7 +27,11 @@ use lm_state::{
     history::StoredHistory,
 };
 
-use crate::{progress::ProgressHook, sandbox::SandboxTurn, tools};
+use crate::{
+    progress::{ProgressCalls, ProgressHook},
+    sandbox::SandboxTurn,
+    tools,
+};
 
 const MAX_TURNS: usize = 512;
 const PREAMBLE: &str = r#"You are a coding agent. Work autonomously until the user's request is resolved or you are blocked. Inspect relevant files before making changes, follow repository-local instructions and conventions, and make precise edits. Do not overwrite or revert unrelated user changes. Verify your work when practical. Keep your final answer concise and state what you completed or what prevented completion."#;
@@ -117,10 +127,10 @@ async fn run_provider(
 ) -> Result<AgentOutcome> {
     match provider {
         Provider::Openai => {
-            let client = openai::Client::from_env()
+            let client = openai::OpenAI::from_env()
                 .map_err(|error| Error::Agent(format!("configure OpenAI: {error}")))?;
             run_with_model(
-                client.completion_model(model_name),
+                client.completion(model_name),
                 sandbox,
                 effort,
                 prompt,
@@ -130,17 +140,14 @@ async fn run_provider(
         }
         Provider::Codex => {
             let access = crate::oauth::access().await?;
-            let client = chatgpt::Client::builder()
-                .api_key(chatgpt::ChatGPTAuth::AccessToken {
-                    access_token: access.access_token,
-                    account_id: access.account_id,
-                })
-                .originator("lm")
-                .user_agent(format!("lm/{}", env!("CARGO_PKG_VERSION")))
-                .build()
-                .map_err(|error| Error::Agent(format!("configure Codex: {error}")))?;
+            let mut config = OpenAIConfig::with_key(&chatgpt::DIALECT, access.access_token);
+            config.account_id = access.account_id;
+            config.identity = Some(CallerIdentity {
+                originator: "lm".into(),
+                user_agent: format!("lm/{}", env!("CARGO_PKG_VERSION")),
+            });
             run_with_model(
-                client.completion_model(model_name),
+                config.client().completion(model_name),
                 sandbox,
                 effort,
                 prompt,
@@ -151,40 +158,49 @@ async fn run_provider(
     }
 }
 
-async fn run_with_model<M>(
-    model: M,
+async fn run_with_model(
+    model: impl Into<DynModel<Completion>>,
     sandbox: SandboxTurn,
     effort: Option<ReasoningEffort>,
     invocation: InvocationPrompt<'_>,
     events: EventSink,
-) -> Result<AgentOutcome>
-where
-    M: CompletionModel + 'static,
-{
+) -> Result<AgentOutcome> {
     let InvocationPrompt {
         history,
         project: project_prompt,
         user: prompt,
         attachments,
     } = invocation;
-    let model = crate::retry::RetryingModel::new(model, events.clone());
+    let handlers = Handlers::default();
+    let model_key = HandlerKey::from("model");
+    let progress_calls = ProgressCalls::default();
+    handlers
+        .register(
+            model_key.clone(),
+            crate::retry::RetryingModel::new(model, events.clone(), progress_calls.clone()),
+        )
+        .map_err(|error| Error::Agent(format!("register completion model: {error}")))?;
     let tool_server = ToolServer::new().run();
-    tool_server
-        .append_toolset(tools::default_tools(sandbox.clone(), events.clone()))
-        .await;
-    let mut builder = AgentBuilder::new(model)
+    tool_server.add_tools(tools::default_tools(sandbox.clone(), events.clone()));
+    let mut builder = AgentBuilder::over_handlers(handlers, "lm", model_key)
         .name("lm")
-        .preamble(&preamble(sandbox.allow_writes()))
+        .preamble(preamble(sandbox.allow_writes()))
         .tool_server_handle(tool_server)
         .default_max_turns(MAX_TURNS)
-        .add_hook(ProgressHook::new(events.clone()));
+        .add_hook(ProgressHook::new(events.clone(), progress_calls));
     if let Some(project_prompt) = project_prompt {
         builder = builder.context(project_prompt);
     }
     if let Some(effort) = effort {
-        builder = builder.additional_params(serde_json::json!({
-            "reasoning": { "effort": effort.as_str() }
-        }));
+        let reasoning = match effort {
+            ReasoningEffort::None => Reasoning::Off,
+            ReasoningEffort::Minimal => Reasoning::Effort(Effort::Minimal),
+            ReasoningEffort::Low => Reasoning::Effort(Effort::Low),
+            ReasoningEffort::Medium => Reasoning::Effort(Effort::Medium),
+            ReasoningEffort::High => Reasoning::Effort(Effort::High),
+            ReasoningEffort::Xhigh => Reasoning::Effort(Effort::XHigh),
+        };
+        builder = builder.reasoning(reasoning);
     }
     let agent = builder.build();
     let mut prompt_content = Vec::with_capacity(attachments.len() + 1);
@@ -198,17 +214,16 @@ where
         content: prompt_content,
     };
     let mut stream = agent
-        .runner(prompt_message)
+        .prompt(prompt_message)
         .history(history)
         .max_turns(MAX_TURNS)
         .tool_concurrency(1)
-        .stream()
-        .await;
+        .stream();
 
     let response = loop {
         match stream.next().await {
             Some(Ok(MultiTurnStreamItem::FinalResponse(response))) => {
-                events.emit(ProgressEvent::FinalResponse(response.output.clone()));
+                events.emit(ProgressEvent::FinalResponse(response.output()));
                 break response;
             }
             Some(Ok(_)) => {}
@@ -217,7 +232,8 @@ where
         }
     };
 
-    let mut messages = response.messages.unwrap_or_default();
+    let output = response.output();
+    let mut messages = response.messages;
     if !attachments.is_empty() {
         let first = messages.first_mut().ok_or_else(|| {
             Error::Agent("completed response did not retain its user prompt".into())
@@ -225,7 +241,7 @@ where
         *first = Message::user(prompt);
     }
     Ok(AgentOutcome {
-        output: response.output,
+        output,
         messages: StoredHistory::encode(messages)?,
     })
 }
@@ -290,13 +306,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(outcome.output, "I read the note.");
-        assert!(
-            request_log
-                .requests()
-                .iter()
-                .all(|request| request.additional_params
-                    == Some(serde_json::json!({"reasoning": {"effort": "high"}})))
-        );
+        assert!(request_log.requests().iter().all(|request| {
+            request.options.reasoning == Some(Reasoning::Effort(Effort::High))
+                && request.additional_params.is_none()
+        }));
         let requests = request_log.requests();
         assert_eq!(requests.len(), 5);
         let serialized: Vec<_> = requests
@@ -307,12 +320,16 @@ mod tests {
         assert_eq!(serialized[1], serialized[2]);
         assert_eq!(serialized[3], serialized[4]);
         assert!(request_log.requests().iter().all(|request| {
-            request.chat_history.first() == Some(&Message::system(preamble(false)))
+            request
+                .chat_history
+                .first()
+                .is_some_and(|message| **message == Message::system(preamble(false)))
         }));
         assert!(requests.iter().all(|request| {
-            request.documents.len() == 1
-                && request.documents[0].text == "Follow the repository rules."
-                && matches!(request.normalized_documents(), Some(Message::User { .. }))
+            request.documents.is_empty()
+                && serde_json::to_string(&request.chat_history)
+                    .unwrap()
+                    .contains("Follow the repository rules.")
         }));
         assert!(!preamble(false).contains("Follow the repository rules."));
         assert!(!outcome.messages.values().is_empty());
@@ -337,6 +354,20 @@ mod tests {
                 .count(),
             1
         );
+        let execution_id = events.iter().find_map(|event| match event {
+            ProgressEvent::ToolExecutionStarted {
+                internal_call_id, ..
+            } => Some(internal_call_id),
+            _ => None,
+        });
+        let result_id = events.iter().find_map(|event| match event {
+            ProgressEvent::ToolResult {
+                internal_call_id, ..
+            } => Some(internal_call_id),
+            _ => None,
+        });
+        assert_eq!(execution_id, result_id);
+        assert!(execution_id.is_some());
         assert_eq!(
             events
                 .iter()
@@ -387,7 +418,7 @@ mod tests {
         .unwrap();
 
         let request = &request_log.requests()[0];
-        let Message::User { content } = request.chat_history.last().unwrap() else {
+        let Message::User { content } = &**request.chat_history.last().unwrap() else {
             panic!("expected user message")
         };
         assert!(
@@ -430,9 +461,11 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(request_log.requests()[0].additional_params, None);
-        assert_eq!(
-            request_log.requests()[0].chat_history.first(),
-            Some(&Message::system(PREAMBLE))
+        assert!(
+            request_log.requests()[0]
+                .chat_history
+                .first()
+                .is_some_and(|message| **message == Message::system(PREAMBLE))
         );
     }
 }
