@@ -84,7 +84,7 @@ lm init
 lm config set model codex/gpt-5.3-codex
 ```
 
-The `model` value must be `<provider>/<model>`, where the provider is `openai` or `codex`; model IDs may contain additional `/` characters. A project model selection overrides the complete global selection.
+The `model` value must be `<provider>/<model>`, where the provider is `openai` or `codex`; model IDs may contain additional `/` characters. A project model selection overrides the complete global selection. For one prompt, `--model` can override either configured selection without changing configuration.
 
 Global configuration is stored at `$XDG_CONFIG_HOME/lm/config.toml`, falling back to `$HOME/.config/lm/config.toml`. Project configuration is stored in `.lm/config.toml`. API keys are never written to either file.
 
@@ -165,6 +165,10 @@ lm --btw "What do you mean by that?"
 # Attach one or more files as native model inputs.
 lm -a design.pdf "Review this design"
 lm --attach screenshot.png -a error.gif "Compare these files"
+
+# Select a model for one invocation without changing configuration.
+lm --model openai/gpt-5.2 "Use this model"
+lm -m codex/gpt-5.3-codex "Use this model instead"
 
 # Set reasoning effort for one invocation.
 lm --effort high "Solve this carefully"
@@ -365,6 +369,8 @@ LM_FORWARD_TEST_IMAGE=your-forwarding-image:tag \
   cargo test real_microvm_forwards_both_directions -- --ignored
 ```
 
+`--model` (`-m`) accepts the same provider-qualified `<provider>/<model>` value as the `model` configuration key. It overrides the project and global model selections for that prompt only, and does not update configuration or pin the session to a model. Continuing a session with a different model replays the existing history normally. The option requires a prompt and cannot be used with administrative subcommands.
+
 `--effort` (`-e`) accepts `none`, `minimal`, `low`, `medium`, `high`, or `xhigh`. It applies only to that invocation and is sent to every model request in its tool loop. If omitted, the provider's default is preserved. Support for a particular effort level depends on the selected model; unsupported combinations are reported as provider errors.
 
 Nested contexts are allowed. `lm` discovers the nearest `.lm` directory while walking from the invocation directory toward the filesystem root.
@@ -427,9 +433,9 @@ the current-session pointer, lock files, and atomic temporary files stay out of
 version control. Project-owned configuration remains shareable:
 `.lm/config.toml` and an optional `.lm/Containerfile` are not ignored.
 
-Session IDs are random UUIDs. Logs contain a versioned header followed by completed turns. A turn stores the user prompt, final response, tool calls, and tool results needed to reconstruct Rig history.
+Session IDs are random UUIDs. Logs contain a versioned header followed by completed turns. A turn stores the user prompt, final response, tool calls, tool results needed to reconstruct Rig history, and the exact provider and model used for that turn. Failed or interrupted turns, transient `--btw` requests, and one-shot requests outside a context do not add a turn record.
 
-The model selection is resolved from project-over-global configuration on every invocation and parsed internally into separate provider and model values; it is **not pinned to a session**. History is currently replayed without truncation or summarization.
+The model selection is resolved on every prompt, with `--model` taking precedence over project configuration and project configuration taking precedence over global configuration. It is parsed internally and recorded as separate `provider` and `model` values, but is **not pinned to a session**. History is currently replayed without truncation or summarization.
 
 Session updates are locked and atomically replaced. Assistant text is displayed after each successful model response, before required persistence completes. A newly selected session remains current if its invocation fails or is interrupted, but no failed turn is appended.
 
@@ -475,7 +481,7 @@ One Alpine microVM is created per prompt and shared by all tool calls in that pr
 
 Inside a context, its root is mounted read-only by default at `/workspace` in the guest, with the `.lm` control directory hidden behind an ephemeral mount. Outside a context, the invocation directory is mounted at `/workspace`. Relative paths and shell commands still run from the corresponding directory beneath `/workspace` where `lm` was invoked. With `-w` / `--write`, workspace changes persist on the host and are immediately visible across tools. All tools may access the guest filesystem, including through symlinks; isolation from unmounted host files is enforced by the sandbox. Absolute paths outside the mounted workspace refer to the guest filesystem, are isolated from the host, and disappear when the VM stops.
 
-Pass `-w` / `--write` with a prompt to allow writes to `/workspace` for that invocation only. Without write permission, the mount rejects mutations from both shell commands and file tools, and the system prompt tells the agent to inspect rather than modify workspace files. Writable guest paths such as `/tmp` remain available for ephemeral scratch files; the hidden `.lm` mount remains separate from host control state. Workspace permissions do not affect session persistence or networking: host-side session history still persists normally unless `--btw` is used, and network policy is unchanged. `--write` can be combined with `--new`, `--btw`, `--effort`, `-L`, and `-R`, but not with subcommands or status-only invocations. Administrative subcommands such as `init`, `config set`, and `auth login` manage host-side state independently of workspace permissions.
+Pass `-w` / `--write` with a prompt to allow writes to `/workspace` for that invocation only. Without write permission, the mount rejects mutations from both shell commands and file tools, and the system prompt tells the agent to inspect rather than modify workspace files. Writable guest paths such as `/tmp` remain available for ephemeral scratch files; the hidden `.lm` mount remains separate from host control state. Workspace permissions do not affect session persistence or networking: host-side session history still persists normally unless `--btw` is used, and network policy is unchanged. `--write` can be combined with `--new`, `--btw`, `--model`, `--effort`, `-L`, and `-R`, but not with subcommands or status-only invocations. Administrative subcommands such as `init`, `config set`, and `auth login` manage host-side state independently of workspace permissions.
 
 Host environment variables, home directories, provider credentials, and global lm configuration are not forwarded or mounted. Provider API and OAuth traffic remains in the host process. Alpine uses BusyBox by default, so host-installed commands are not automatically available in `bash`. Custom images must provide `/bin/sh` and `sync`.
 

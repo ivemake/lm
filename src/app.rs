@@ -8,7 +8,7 @@ use lm_core::{
 };
 use lm_runtime::{self as agent, AgentRequest};
 use lm_state::{
-    config::{self, ConfigPaths},
+    config::{self, ConfigPaths, ModelSelection},
     context::{self, Context},
     history::StoredHistory,
     session::{self, PreparedAttachment, SessionWriteGuard, Turn},
@@ -24,6 +24,7 @@ pub async fn execute(
     if let Some(command) = cli.command {
         if cli.new
             || cli.btw
+            || cli.model.is_some()
             || cli.effort.is_some()
             || cli.allow_writes
             || !cli.attachments.is_empty()
@@ -32,7 +33,7 @@ pub async fn execute(
             || cli.prompt.is_some()
         {
             return Err(Error::Message(
-                "--new, --btw, --effort, --write, --attach, -L, -R, and PROMPT cannot be used with a subcommand"
+                "--new, --btw, --model, --effort, --write, --attach, -L, -R, and PROMPT cannot be used with a subcommand"
                     .into(),
             ));
         }
@@ -46,6 +47,7 @@ pub async fn execute(
         None => {
             if cli.new
                 || cli.btw
+                || cli.model.is_some()
                 || cli.effort.is_some()
                 || cli.allow_writes
                 || !cli.attachments.is_empty()
@@ -53,7 +55,7 @@ pub async fn execute(
                 || !cli.remote_ports.is_empty()
             {
                 return Err(Error::Message(
-                    "--new, --btw, --effort, --write, --attach, -L, and -R require a prompt".into(),
+                    "--new, --btw, --model, --effort, --write, --attach, -L, and -R require a prompt".into(),
                 ));
             }
             status(context.as_ref(), paths, &cancellation, false).await
@@ -83,6 +85,7 @@ pub async fn execute(
                 prompt: &prompt,
                 new: cli.new,
                 btw: cli.btw,
+                model: cli.model,
                 effort: cli.effort.map(Into::into),
                 allow_writes: cli.allow_writes,
                 attachments: &attachments,
@@ -384,6 +387,7 @@ struct PromptRequest<'a> {
     prompt: &'a str,
     new: bool,
     btw: bool,
+    model: Option<ModelSelection>,
     effort: Option<ReasoningEffort>,
     allow_writes: bool,
     attachments: &'a [PreparedAttachment],
@@ -402,6 +406,15 @@ fn load_project_prompt(workspace_root: &Path) -> Result<Option<String>> {
     }
 }
 
+fn resolve_model(
+    override_model: Option<ModelSelection>,
+    configured_model: Option<ModelSelection>,
+) -> Result<ModelSelection> {
+    override_model
+        .or(configured_model)
+        .ok_or(Error::ModelNotConfigured)
+}
+
 async fn run_prompt(request: PromptRequest<'_>) -> Result<String> {
     let PromptRequest {
         context,
@@ -410,6 +423,7 @@ async fn run_prompt(request: PromptRequest<'_>) -> Result<String> {
         prompt,
         new,
         btw,
+        model,
         effort,
         allow_writes,
         attachments,
@@ -422,7 +436,7 @@ async fn run_prompt(request: PromptRequest<'_>) -> Result<String> {
         return Err(Error::NoContext);
     }
     let effective = config::effective(paths, context)?;
-    let selection = effective.model.ok_or(Error::ModelNotConfigured)?;
+    let selection = resolve_model(model, effective.model)?;
     let workspace_root = context.map_or(cwd, |context| context.root.as_path());
     let project_prompt = load_project_prompt(workspace_root)?;
     let prepared = prepare_session(context, new, btw, &cancellation).await?;
@@ -520,6 +534,24 @@ mod tests {
             response: response.into(),
             messages: StoredHistory::default(),
         }
+    }
+
+    #[test]
+    fn prompt_model_override_wins_without_changing_the_configured_selection() {
+        let configured = ModelSelection::parse("openai/configured").unwrap();
+        let override_model = ModelSelection::parse("codex/override").unwrap();
+        assert_eq!(
+            resolve_model(Some(override_model.clone()), Some(configured.clone())).unwrap(),
+            override_model
+        );
+        assert_eq!(
+            resolve_model(None, Some(configured.clone())).unwrap(),
+            configured
+        );
+        assert!(matches!(
+            resolve_model(None, None),
+            Err(Error::ModelNotConfigured)
+        ));
     }
 
     #[test]

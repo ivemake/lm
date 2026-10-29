@@ -1,4 +1,5 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use lm_state::config::ModelSelection;
 
 pub use lm_core::{PortMapping, RemotePortMapping};
 #[cfg(test)]
@@ -42,6 +43,16 @@ pub struct Cli {
     /// Use current session history without appending this turn.
     #[arg(long, conflicts_with = "new", requires = "prompt")]
     pub btw: bool,
+
+    /// Use a provider-qualified model for this prompt instead of the configured model.
+    #[arg(
+        short = 'm',
+        long,
+        value_name = "PROVIDER/MODEL",
+        value_parser = parse_model,
+        requires = "prompt"
+    )]
+    pub model: Option<ModelSelection>,
 
     /// Set the model's reasoning effort for this prompt.
     #[arg(short = 'e', long, value_enum, requires = "prompt")]
@@ -124,6 +135,10 @@ pub enum Command {
     Config(ConfigArgs),
     /// Manage provider authentication.
     Auth(AuthArgs),
+}
+
+fn parse_model(value: &str) -> Result<ModelSelection, String> {
+    ModelSelection::parse(value).map_err(|error| error.to_string())
 }
 
 fn parse_session_id(value: &str) -> Result<String, String> {
@@ -504,6 +519,28 @@ mod tests {
         let cli = parse(&["lm", "--", "--attach"]).unwrap();
         assert!(cli.attachments.is_empty());
         assert_eq!(cli.prompt.as_deref(), Some("--attach"));
+    }
+
+    #[test]
+    fn model_override_spellings_validation_and_constraints() {
+        for flag in ["--model", "-m"] {
+            let cli = parse(&["lm", flag, "openai/gpt-5.2", "prompt"]).unwrap();
+            let model = cli.model.unwrap();
+            assert_eq!(model.provider, lm_state::config::Provider::Openai);
+            assert_eq!(model.model, "gpt-5.2");
+
+            assert!(parse(&["lm", flag, "openai/org/model", "prompt"]).is_ok());
+            assert!(parse(&["lm", flag, "openai/gpt-5.2"]).is_err());
+            assert!(parse(&["lm", "history", flag, "openai/gpt-5.2"]).is_err());
+        }
+        assert!(parse(&["lm", "prompt", "--model=codex/gpt-5.3-codex"]).is_ok());
+        for value in ["gpt-5.2", "/gpt-5.2", "openai/", "anthropic/claude"] {
+            assert!(parse(&["lm", "--model", value, "prompt"]).is_err());
+        }
+
+        let cli = parse(&["lm", "--", "--model"]).unwrap();
+        assert!(cli.model.is_none());
+        assert_eq!(cli.prompt.as_deref(), Some("--model"));
     }
 
     #[test]
