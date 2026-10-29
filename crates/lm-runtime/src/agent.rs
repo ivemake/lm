@@ -249,7 +249,7 @@ async fn run_with_model(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rig::test_utils::{MockCompletionModel, MockStreamEvent};
+    use rig::test_utils::{MockCompletionModel, MockError, MockStreamEvent};
 
     #[test]
     fn workspace_notice_matches_write_permission() {
@@ -386,6 +386,57 @@ mod tests {
         let stored_messages = serde_json::to_string(&outcome.messages.values()).unwrap();
         assert!(!stored_messages.contains("failed-call"));
         assert!(!stored_messages.contains("Follow the repository rules."));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn permanent_model_errors_are_not_retried() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let model = MockCompletionModel::from_stream_turns([vec![
+            MockStreamEvent::text("discarded partial response"),
+            MockStreamEvent::tool_call(
+                "discarded-call",
+                "read",
+                serde_json::json!({ "path": "note.txt" }),
+            ),
+            MockStreamEvent::Error(MockError::Request("unsupported reasoning effort".into())),
+        ]]);
+        let request_log = model.clone();
+        let (progress, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run_with_model(
+                model,
+                SandboxTurn::for_test(temp.path()),
+                Some(ReasoningEffort::Xhigh),
+                InvocationPrompt {
+                    history: Vec::new(),
+                    project: None,
+                    user: "Do it",
+                    attachments: &[],
+                },
+                EventSink::new(progress),
+            ),
+        )
+        .await
+        .expect("a permanent error should not enter backoff")
+        .unwrap_err();
+
+        assert!(result.to_string().contains("unsupported reasoning effort"));
+        assert_eq!(request_log.requests().len(), 1);
+        let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(events.iter().any(
+            |event| matches!(event, ProgressEvent::TextDelta(text) if text.contains("discarded"))
+        ));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, ProgressEvent::LlmRequestRetry { .. }))
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, ProgressEvent::ToolExecutionStarted { .. }))
+        );
     }
 
     #[tokio::test]
