@@ -86,13 +86,19 @@ lm config set model codex/gpt-5.3-codex
 
 The `model` value must be `<provider>/<model>`, where the provider is `openai` or `codex`; model IDs may contain additional `/` characters. A project model selection overrides the complete global selection. For one prompt, `--model` can override either configured selection without changing configuration.
 
-Global configuration is stored at `$XDG_CONFIG_HOME/lm/config.toml`, falling back to `$HOME/.config/lm/config.toml`. Project configuration is stored in `.lm/config.toml`. API keys are never written to either file.
+Global configuration is stored at `$XDG_CONFIG_HOME/lm/config.toml`, falling back to `$HOME/.config/lm/config.toml`, and supports both `model` and sandbox settings. Shareable project sandbox settings are stored in `.lm/config.toml`. Personal project model selection is stored in `.lm/config.local.toml`, which is gitignored and supports only `model`:
+
+```toml
+# .lm/config.local.toml
+model = "codex/gpt-5.3-codex"
+```
+
+`lm config set model …` writes the local file automatically; `lm config set sandbox.… …` writes the shared project file. Global commands still write the global file. Missing or empty local configuration falls back to the global model. The `model` key is not accepted in project `.lm/config.toml`; there is no automatic migration. API keys are never written to these files.
 
 Every agent invocation runs its tools in a [microsandbox](https://microsandbox.dev/) microVM. Sandbox configuration is optional because it has built-in defaults, but sandboxing itself is always enabled:
 
 ```toml
-model = "openai/gpt-5.2"
-
+# .lm/config.toml
 [sandbox]
 image = "alpine"
 memory_mib = 1024
@@ -419,6 +425,7 @@ A context has this shape:
 .lm/
   .gitignore
   config.toml
+  config.local.toml  # gitignored personal model selection
   attachments/
     <blake3>.<extension>
   current -> sessions/550e8400-e29b-41d4-a716-446655440000
@@ -428,14 +435,17 @@ A context has this shape:
       .lock
 ```
 
-`lm init` creates `.lm/.gitignore` so session logs, shared attachment content,
-the current-session pointer, lock files, and atomic temporary files stay out of
-version control. Project-owned configuration remains shareable:
+`lm init` creates empty `.lm/config.toml` and `.lm/config.local.toml` files and
+creates `.lm/.gitignore` so personal model configuration, session logs, shared
+attachment content, the current-session pointer, lock files, and atomic temporary
+files stay out of version control. Project-owned configuration remains shareable:
 `.lm/config.toml` and an optional `.lm/Containerfile` are not ignored.
+Existing contexts must add `/config.local.toml` to `.lm/.gitignore` themselves;
+ignore rules and old model settings are not automatically migrated.
 
 Session IDs are random UUIDs. Logs contain a versioned header followed by completed turns. A turn stores the user prompt, final response, tool calls, tool results needed to reconstruct Rig history, and the exact provider and model used for that turn. Failed or interrupted turns, transient `--btw` requests, and one-shot requests outside a context do not add a turn record.
 
-The model selection is resolved on every prompt, with `--model` taking precedence over project configuration and project configuration taking precedence over global configuration. It is parsed internally and recorded as separate `provider` and `model` values, but is **not pinned to a session**. History is currently replayed without truncation or summarization.
+The model selection is resolved on every prompt, with `--model` taking precedence over `.lm/config.local.toml` and that file taking precedence over global configuration. It is parsed internally and recorded as separate `provider` and `model` values, but is **not pinned to a session**. History is currently replayed without truncation or summarization.
 
 Session updates are locked and atomically replaced. Assistant text is displayed after each successful model response, before required persistence completes. A newly selected session remains current if its invocation fails or is interrupted, but no failed turn is appended.
 

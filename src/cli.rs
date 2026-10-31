@@ -161,9 +161,9 @@ pub struct ConfigArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum ConfigOperation {
-    /// Set a configuration value.
+    /// Set a value (project model goes to config.local.toml; sandbox to config.toml).
     Set { key: String, value: String },
-    /// Print a configuration value.
+    /// Print an effective value, or only the global value with --global.
     Get { key: String },
 }
 

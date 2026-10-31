@@ -137,10 +137,7 @@ async fn execute_command(
                     Ok(format!("{value}\n"))
                 }
                 ConfigOperation::Set { key, value } => {
-                    let (path, mut stored) =
-                        config::scope_config(paths, context.as_ref(), args.global)?;
-                    config::set(&mut stored, &key, &value)?;
-                    config::save(&path, &stored)?;
+                    config::set_value(paths, context.as_ref(), args.global, &key, &value)?;
                     Ok(String::new())
                 }
             }

@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use lm_core::error::{Error, Result};
 
-const GITIGNORE: &str = "# Session state\n/sessions/\n/current\n\n# Attachment content\n/attachments/\n\n# Runtime lock and temporary files\n/.lock\n/.current.*.tmp\n/.config.*.tmp\n";
+const GITIGNORE: &str = "# Personal configuration\n/config.local.toml\n\n# Session state\n/sessions/\n/current\n\n# Attachment content\n/attachments/\n\n# Runtime lock and temporary files\n/.lock\n/.current.*.tmp\n/.config.*.tmp\n";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Context {
@@ -18,6 +18,10 @@ impl Context {
 
     pub fn config_path(&self) -> PathBuf {
         self.lm_dir.join("config.toml")
+    }
+
+    pub fn local_config_path(&self) -> PathBuf {
+        self.lm_dir.join("config.local.toml")
     }
 
     pub fn sessions_dir(&self) -> PathBuf {
@@ -87,6 +91,8 @@ pub fn initialize(root: &Path) -> Result<Context> {
 
     std::fs::write(context.config_path(), b"")
         .map_err(|error| Error::io("write", context.config_path(), error))?;
+    std::fs::write(context.local_config_path(), b"")
+        .map_err(|error| Error::io("write", context.local_config_path(), error))?;
     let gitignore_path = context.lm_dir.join(".gitignore");
     std::fs::write(&gitignore_path, GITIGNORE)
         .map_err(|error| Error::io("write", &gitignore_path, error))?;
@@ -98,6 +104,11 @@ pub fn initialize(root: &Path) -> Result<Context> {
             std::fs::Permissions::from_mode(0o600),
         )
         .map_err(|error| Error::io("set permissions on", context.config_path(), error))?;
+        std::fs::set_permissions(
+            context.local_config_path(),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .map_err(|error| Error::io("set permissions on", context.local_config_path(), error))?;
         std::fs::set_permissions(&gitignore_path, std::fs::Permissions::from_mode(0o600))
             .map_err(|error| Error::io("set permissions on", &gitignore_path, error))?;
     }
@@ -116,8 +127,63 @@ mod tests {
         assert!(context.sessions_dir().is_dir());
         assert_eq!(std::fs::read_to_string(context.config_path()).unwrap(), "");
         assert_eq!(
+            std::fs::read_to_string(context.local_config_path()).unwrap(),
+            ""
+        );
+        assert_eq!(
             std::fs::read_to_string(context.lm_dir.join(".gitignore")).unwrap(),
-            "# Session state\n/sessions/\n/current\n\n# Attachment content\n/attachments/\n\n# Runtime lock and temporary files\n/.lock\n/.current.*.tmp\n/.config.*.tmp\n"
+            "# Personal configuration\n/config.local.toml\n\n# Session state\n/sessions/\n/current\n\n# Attachment content\n/attachments/\n\n# Runtime lock and temporary files\n/.lock\n/.current.*.tmp\n/.config.*.tmp\n"
+        );
+    }
+
+    #[test]
+    fn git_ignores_only_personal_configuration() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let context = initialize(temp.path()).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "--quiet"])
+                .current_dir(temp.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(context.lm_dir.join("Containerfile"), "FROM alpine\n").unwrap();
+        let output = std::process::Command::new("git")
+            .args([
+                "check-ignore",
+                "--no-index",
+                ".lm/config.local.toml",
+                ".lm/config.toml",
+                ".lm/Containerfile",
+            ])
+            .current_dir(temp.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            ".lm/config.local.toml\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_configuration_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let context = initialize(temp.path()).unwrap();
+        assert_eq!(
+            std::fs::metadata(context.local_config_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
         );
     }
 

@@ -110,9 +110,115 @@ fn project_model_overrides_global_model() {
         "Session: none\nModel: codex/project-model\n"
     );
 
-    let stored = std::fs::read_to_string(project.join(".lm/config.toml")).unwrap();
+    let stored = std::fs::read_to_string(project.join(".lm/config.local.toml")).unwrap();
     assert_eq!(stored, "model = \"codex/project-model\"\n");
     assert!(!stored.contains("provider"));
+    assert_eq!(
+        std::fs::read_to_string(project.join(".lm/config.toml")).unwrap(),
+        ""
+    );
+}
+
+#[test]
+fn project_writes_preserve_the_other_configuration_file() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    assert!(
+        lm(temp.path(), temp.path())
+            .arg("init")
+            .status()
+            .unwrap()
+            .success()
+    );
+    let shared = temp.path().join(".lm/config.toml");
+    let local = temp.path().join(".lm/config.local.toml");
+    std::fs::write(&shared, "# shared settings\n[sandbox]\nvcpus = 2\n").unwrap();
+    let original = std::fs::read(&shared).unwrap();
+    assert!(
+        lm(temp.path(), temp.path())
+            .args(["config", "set", "model", "codex/personal"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(std::fs::read(&shared).unwrap(), original);
+    let original_local = std::fs::read(&local).unwrap();
+    assert!(
+        lm(temp.path(), temp.path())
+            .args(["config", "set", "sandbox.memory_mib", "2048"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(std::fs::read(&local).unwrap(), original_local);
+    assert!(!std::fs::read_to_string(&shared).unwrap().contains("model"));
+    // Local model settings must not affect sandbox field resolution.
+    let output = lm(temp.path(), temp.path())
+        .args(["config", "get", "sandbox.vcpus"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"2\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(local).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}
+
+#[test]
+fn global_model_operations_ignore_invalid_project_files() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    assert!(
+        lm(temp.path(), temp.path())
+            .arg("init")
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(temp.path().join(".lm/config.toml"), "invalid toml [").unwrap();
+    std::fs::write(temp.path().join(".lm/config.local.toml"), "invalid toml [").unwrap();
+    assert!(
+        lm(temp.path(), temp.path())
+            .args(["config", "--global", "set", "model", "openai/global"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let output = lm(temp.path(), temp.path())
+        .args(["config", "--global", "get", "model"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"openai/global\n");
+}
+
+#[test]
+fn project_model_in_shared_config_is_rejected() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    assert!(
+        lm(temp.path(), temp.path())
+            .arg("init")
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(
+        temp.path().join(".lm/config.toml"),
+        "model = \"openai/old\"\n",
+    )
+    .unwrap();
+    let output = lm(temp.path(), temp.path())
+        .args(["config", "get", "model"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("config.toml"), "{error}");
+    assert!(error.contains("unknown field `model`"), "{error}");
+    assert!(output.stdout.is_empty());
 }
 
 #[test]

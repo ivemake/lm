@@ -159,6 +159,7 @@ impl SandboxConfig {
     }
 }
 
+/// User-wide configuration; project files use the narrower schemas below.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -166,6 +167,21 @@ pub struct Config {
     pub model: Option<ModelSelection>,
     #[serde(default, skip_serializing_if = "SandboxConfig::is_empty")]
     pub sandbox: SandboxConfig,
+}
+
+/// Shareable project settings; personal model selection belongs in LocalConfig.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectConfig {
+    #[serde(default, skip_serializing_if = "SandboxConfig::is_empty")]
+    pub sandbox: SandboxConfig,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelSelection>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -250,15 +266,27 @@ fn inspect_containerfile(config: &Config, path: &Path) -> Result<Option<PathBuf>
     Ok(containerfile)
 }
 
-fn load_scope(path: &Path) -> Result<ConfigScope> {
-    let config = match std::fs::read_to_string(path) {
-        Ok(value) if value.trim().is_empty() => Config::default(),
+fn read_config<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> {
+    match std::fs::read_to_string(path) {
+        Ok(value) if value.trim().is_empty() => Ok(T::default()),
         Ok(value) => toml::from_str(&value).map_err(|source| Error::InvalidConfig {
             path: path.to_path_buf(),
             source,
-        })?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Config::default(),
-        Err(error) => return Err(Error::io("read", path, error)),
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(error) => Err(Error::io("read", path, error)),
+    }
+}
+
+fn load_scope(path: &Path, project: bool) -> Result<ConfigScope> {
+    let config = if project {
+        let project: ProjectConfig = read_config(path)?;
+        Config {
+            model: None,
+            sandbox: project.sandbox,
+        }
+    } else {
+        read_config(path)?
     };
     config.sandbox.validate(path)?;
 
@@ -271,7 +299,7 @@ fn load_scope(path: &Path) -> Result<ConfigScope> {
 }
 
 pub fn load(path: &Path) -> Result<Config> {
-    Ok(load_scope(path)?.config)
+    Ok(load_scope(path, false)?.config)
 }
 
 fn scope_image(scope: &ConfigScope) -> Option<SandboxImageSource> {
@@ -290,20 +318,24 @@ fn scope_image(scope: &ConfigScope) -> Option<SandboxImageSource> {
 }
 
 pub fn effective(paths: &ConfigPaths, context: Option<&Context>) -> Result<EffectiveConfig> {
-    let global = load_scope(&paths.global)?;
+    let global = load_scope(&paths.global, false)?;
     let local = match context {
-        Some(context) => load_scope(&context.config_path())?,
+        Some(context) => load_scope(&context.config_path(), true)?,
         None => ConfigScope {
             config: Config::default(),
             containerfile: None,
         },
+    };
+    let personal: LocalConfig = match context {
+        Some(context) => read_config(&context.local_config_path())?,
+        None => LocalConfig::default(),
     };
     let image = scope_image(&local)
         .or_else(|| scope_image(&global))
         .unwrap_or_else(|| SandboxImageSource::Oci(DEFAULT_SANDBOX_IMAGE.into()));
 
     Ok(EffectiveConfig {
-        model: local.config.model.or(global.config.model),
+        model: personal.model.or(global.config.model),
         sandbox: EffectiveSandboxConfig {
             image,
             memory_mib: local
@@ -328,18 +360,41 @@ pub fn effective(paths: &ConfigPaths, context: Option<&Context>) -> Result<Effec
     })
 }
 
-pub fn scope_config(
+/// Route writes by scope and key so personal settings never enter shared config.
+pub fn set_value(
     paths: &ConfigPaths,
     context: Option<&Context>,
     global: bool,
-) -> Result<(PathBuf, Config)> {
-    let path = if global {
-        paths.global.clone()
+    key: &str,
+    raw_value: &str,
+) -> Result<()> {
+    if global {
+        let mut config = load(&paths.global)?;
+        set(&mut config, key, raw_value)?;
+        return save(&paths.global, &config);
+    }
+
+    let context = context.ok_or(Error::NoContext)?;
+    if key == "model" {
+        let path = context.local_config_path();
+        let mut local: LocalConfig = read_config(&path)?;
+        let mut config = Config::default();
+        set(&mut config, key, raw_value)?;
+        local.model = config.model;
+        save_encoded(&path, &local)
     } else {
-        context.ok_or(Error::NoContext)?.config_path()
-    };
-    let config = load(&path)?;
-    Ok((path, config))
+        let path = context.config_path();
+        let mut config = load_scope(&path, true)?.config;
+        set(&mut config, key, raw_value)?;
+        config.sandbox.validate(&path)?;
+        inspect_containerfile(&config, &path)?;
+        save_encoded(
+            &path,
+            &ProjectConfig {
+                sandbox: config.sandbox,
+            },
+        )
+    }
 }
 
 pub fn get(
@@ -586,6 +641,10 @@ fn validate_dns_name(host: &str) -> std::result::Result<(), String> {
 pub fn save(path: &Path, config: &Config) -> Result<()> {
     config.sandbox.validate(path)?;
     inspect_containerfile(config, path)?;
+    save_encoded(path, config)
+}
+
+fn save_encoded(path: &Path, config: &impl Serialize) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| Error::Message(format!("invalid configuration path {}", path.display())))?;
@@ -682,11 +741,10 @@ mod tests {
         .unwrap();
         let context = Context::at(temp.path().join("project"));
         std::fs::create_dir_all(&context.lm_dir).unwrap();
-        save(
-            &context.config_path(),
-            &Config {
+        save_encoded(
+            &context.local_config_path(),
+            &LocalConfig {
                 model: Some(ModelSelection::parse("codex/local-model").unwrap()),
-                sandbox: SandboxConfig::default(),
             },
         )
         .unwrap();
@@ -699,6 +757,87 @@ mod tests {
                 model: "local-model".into(),
             })
         );
+    }
+
+    #[test]
+    fn project_schemas_separate_personal_and_shared_settings() {
+        assert!(toml::from_str::<ProjectConfig>("model = \"openai/test\"\n").is_err());
+        assert!(toml::from_str::<LocalConfig>("[sandbox]\nvcpus = 2\n").is_err());
+        assert!(toml::from_str::<LocalConfig>("model = \"unqualified\"\n").is_err());
+        let local: LocalConfig = toml::from_str("model = \"codex/test\"\n").unwrap();
+        assert_eq!(
+            toml::to_string_pretty(&local).unwrap(),
+            "model = \"codex/test\"\n"
+        );
+    }
+
+    #[test]
+    fn missing_and_empty_local_model_fall_back_to_global() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let paths = ConfigPaths {
+            global: temp.path().join("global.toml"),
+        };
+        std::fs::write(&paths.global, "model = \"openai/global\"\n").unwrap();
+        let context = Context::at(temp.path().join("project"));
+        std::fs::create_dir_all(&context.lm_dir).unwrap();
+        for content in [None, Some(""), Some("# no personal model\n")] {
+            if let Some(content) = content {
+                std::fs::write(context.local_config_path(), content).unwrap();
+            }
+            assert_eq!(
+                effective(&paths, Some(&context))
+                    .unwrap()
+                    .model
+                    .unwrap()
+                    .to_string(),
+                "openai/global"
+            );
+        }
+        assert_eq!(
+            effective(&paths, None).unwrap().model.unwrap().to_string(),
+            "openai/global"
+        );
+    }
+
+    #[test]
+    fn invalid_project_files_report_their_paths() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let paths = ConfigPaths {
+            global: temp.path().join("global.toml"),
+        };
+        let context = crate::context::initialize(temp.path()).unwrap();
+        for content in [
+            "invalid toml [",
+            "[sandbox]\nvcpus = 2\n",
+            "model = \"bad\"\n",
+        ] {
+            std::fs::write(context.local_config_path(), content).unwrap();
+            let error = effective(&paths, Some(&context)).unwrap_err();
+            assert!(
+                matches!(error, Error::InvalidConfig { path, .. } if path == context.local_config_path())
+            );
+        }
+        std::fs::write(context.local_config_path(), "").unwrap();
+        std::fs::write(context.config_path(), "model = \"openai/legacy\"\n").unwrap();
+        let error = effective(&paths, Some(&context)).unwrap_err();
+        assert!(
+            matches!(error, Error::InvalidConfig { path, .. } if path == context.config_path())
+        );
+    }
+
+    #[test]
+    fn personal_model_writes_do_not_inspect_containerfile() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let paths = ConfigPaths {
+            global: temp.path().join("global.toml"),
+        };
+        let context = crate::context::initialize(temp.path()).unwrap();
+        // A conflicting sandbox is unrelated to setting a personal model.
+        std::fs::write(context.config_path(), "[sandbox]\nimage = \"alpine\"\n").unwrap();
+        std::fs::write(context.lm_dir.join("Containerfile"), "FROM alpine\n").unwrap();
+        set_value(&paths, Some(&context), false, "model", "codex/personal").unwrap();
+        let local: LocalConfig = read_config(&context.local_config_path()).unwrap();
+        assert_eq!(local.model.unwrap().to_string(), "codex/personal");
     }
 
     #[test]
