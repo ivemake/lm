@@ -76,8 +76,8 @@ pub(super) struct Screen {
     pub(super) following: bool,
     pub(super) awaiting_dismissal: bool,
     completed: bool,
-    working: bool,
     frame: usize,
+    started_at: Instant,
     pub(super) final_response: Option<String>,
     offsets: Vec<usize>,
     row_count: usize,
@@ -97,8 +97,8 @@ impl Screen {
             following: true,
             awaiting_dismissal: false,
             completed: false,
-            working: false,
             frame: 0,
+            started_at: Instant::now(),
             final_response: None,
             offsets: Vec::new(),
             row_count: 0,
@@ -164,7 +164,6 @@ impl Screen {
         }
         self.tools.clear();
         self.prose = None;
-        self.working = false;
     }
 
     pub(super) fn handle(&mut self, event: UiEvent) {
@@ -175,13 +174,11 @@ impl Screen {
             UiEvent::CompletionCall => {
                 self.tools.clear();
                 self.prose = None;
-                self.working = true;
             }
             UiEvent::TextDelta(delta) => {
                 if delta.is_empty() {
                     return;
                 }
-                self.working = false;
                 let index = match self.prose {
                     Some(index) => index,
                     None => {
@@ -201,7 +198,6 @@ impl Screen {
                 internal_call_id,
                 update,
             } => {
-                self.working = false;
                 let tool = self.tool(internal_call_id);
                 match update {
                     ToolCallUpdate::Name(name) if !name.is_empty() => tool.name = name,
@@ -217,7 +213,6 @@ impl Screen {
                 internal_call_id,
                 args,
             } => {
-                self.working = false;
                 let tool = self.tool(internal_call_id);
                 tool.name = name;
                 tool.args = args;
@@ -227,7 +222,6 @@ impl Screen {
                 internal_call_id,
                 args,
             } => {
-                self.working = false;
                 let tool = self.tool(internal_call_id);
                 tool.name = name;
                 tool.args = args;
@@ -245,7 +239,6 @@ impl Screen {
                 tool.args = args;
                 tool.preserve_timed_out_output();
                 tool.state = ActiveToolState::Finished { result, outcome };
-                self.working = true;
             }
             UiEvent::EditPreview(snapshot) => {
                 if let Some(tool) = self.executing("edit") {
@@ -298,7 +291,6 @@ impl Screen {
                     },
                 };
                 entry.dirty = true;
-                self.working = true;
             }
             UiEvent::LlmRequestRetry {
                 attempt,
@@ -339,7 +331,6 @@ impl Screen {
         if self.final_response.is_some() {
             return;
         }
-        self.working = false;
         // Replace the provisional final prose rather than displaying it twice.
         if let Some(index) = self.prose {
             self.entries[index].item = ActiveItem::Prose(output.clone());
@@ -361,7 +352,6 @@ impl Screen {
         if let Some(error) = error {
             self.notice(format!("Session ended: {}", sanitize(error)));
         }
-        self.working = false;
         self.completed = true;
     }
 
@@ -448,17 +438,8 @@ impl Screen {
         self.row_count = count.saturating_sub(1);
     }
 
-    /// The spinner occupies transient document space, not a fixed screen row.
-    /// It is separated from the latest event just like the next event would be.
-    fn spinner_row(&self) -> Option<usize> {
-        (self.working && !self.completed)
-            .then_some(self.row_count + usize::from(self.row_count > 0))
-    }
-
     fn display_bottom(&self) -> usize {
-        self.spinner_row()
-            .map_or(self.row_count, |row| row + 1)
-            .saturating_sub(self.viewport_height())
+        self.row_count.saturating_sub(self.viewport_height())
     }
 
     fn layout(&mut self) {
@@ -473,8 +454,6 @@ impl Screen {
             {
                 self.top = start + offset.min(self.entries[entry].rows.len());
             }
-            // A transient spinner appearing/disappearing must not move a
-            // detached viewport or reattach it. Clamp only on content changes.
             if previous_count != self.row_count {
                 self.top = self.top.min(bottom);
                 self.following = self.top == bottom;
@@ -497,10 +476,7 @@ impl Screen {
         self.layout();
         let bottom = self.display_bottom();
         self.top = self.top.saturating_add_signed(amount).min(bottom);
-        // Downward navigation to the end of the actual event reattaches; the
-        // user need not scroll through transient separator/spinner rows first.
-        let transcript_bottom = self.row_count.saturating_sub(self.viewport_height());
-        self.following = self.top == bottom || (amount > 0 && self.top >= transcript_bottom);
+        self.following = self.top == bottom;
         if self.following {
             self.top = bottom;
         }
@@ -508,10 +484,9 @@ impl Screen {
     }
 
     pub(super) fn tick(&mut self) -> bool {
-        if let Some(row) = self.spinner_row() {
+        if !self.completed && self.following && self.height > 1 {
             self.frame = (self.frame + 1) % BRAILLE.len();
-            // There is nothing to repaint when the inline spinner is offscreen.
-            (self.top..self.top + self.viewport_height()).contains(&row)
+            true
         } else {
             false
         }
@@ -521,12 +496,6 @@ impl Screen {
         self.layout();
         (self.top..self.top + self.viewport_height())
             .map(|row| {
-                if self.spinner_row() == Some(row) {
-                    return Some(RenderedRow::Plain(line(format!(
-                        "{} Working...",
-                        BRAILLE[self.frame]
-                    ))));
-                }
                 if row >= self.row_count {
                     return None;
                 }
@@ -551,13 +520,17 @@ impl Screen {
         } else if !self.following {
             Some("Reviewing output — scroll to bottom to follow · Ctrl-C to cancel".into())
         } else {
-            None
+            Some(format!(
+                "{} {}",
+                BRAILLE[self.frame],
+                format_elapsed(self.started_at.elapsed())
+            ))
         }
     }
 
     /// Compose a complete frame before painting. The status row stays allocated
-    /// but blank while following, so hint transitions cannot resize the viewport
-    /// and every removed hint is explicitly cleared by the painter.
+    /// so progress and hint transitions cannot resize the viewport, and every
+    /// replaced status is explicitly cleared by the painter.
     pub(super) fn frame_rows(&mut self) -> Vec<Option<RenderedRow>> {
         let mut rows = self.visible_rows();
         if self.height > 1 {
@@ -598,6 +571,15 @@ mod tests {
                 None => String::new(),
             })
             .collect()
+    }
+
+    #[test]
+    fn elapsed_time_is_compact() {
+        assert_eq!(format_elapsed(Duration::ZERO), "0s");
+        assert_eq!(format_elapsed(Duration::from_secs(59)), "59s");
+        assert_eq!(format_elapsed(Duration::from_secs(60)), "1m0s");
+        assert_eq!(format_elapsed(Duration::from_secs(97)), "1m37s");
+        assert_eq!(format_elapsed(Duration::from_secs(3723)), "1h2m3s");
     }
 
     #[test]
@@ -857,75 +839,61 @@ mod tests {
     }
 
     #[test]
-    fn short_transcript_spinner_is_inline_and_not_retained() {
+    fn progress_is_in_the_footer_and_not_the_transcript() {
         let mut screen = screen(2);
+        screen.started_at = Instant::now() - Duration::from_secs(97);
         screen.handle(UiEvent::CompletionCall);
         let rows = visible(&mut screen);
-        assert_eq!(&rows[..3], &["line 0", "line 1", ""]);
-        assert!(rows[3].ends_with("Working..."));
-        assert_eq!(rows[4], "");
+        assert_eq!(&rows[..2], &["line 0", "line 1"]);
+        assert!(rows[2..].iter().all(String::is_empty));
         assert_eq!(screen.top, 0);
         assert_eq!(screen.entries.len(), 1);
         assert_eq!(screen.row_count, 2);
-        assert!(screen.frame_rows().last().unwrap().is_none());
+        let footer = screen.footer().unwrap();
+        assert!(BRAILLE.contains(&footer.chars().next().unwrap()));
+        assert!(footer.contains("1m37s"));
+        assert!(footer.ends_with('s'));
+        assert!(!footer.contains("Working"));
         assert!(screen.tick());
-        let next = visible(&mut screen);
-        assert_ne!(rows[3], next[3]);
-        for index in [0, 1, 2, 4] {
-            assert_eq!(rows[index], next[index]);
-        }
-        assert_eq!(screen.top, 0);
+        assert_ne!(footer, screen.footer().unwrap());
+        assert_eq!(visible(&mut screen), rows);
         screen.handle(UiEvent::TextDelta("next event".into()));
-        let rows = visible(&mut screen);
-        assert_eq!(rows[3], "next event");
-        assert!(!rows.iter().any(|row| row.contains("Working...")));
+        assert_eq!(visible(&mut screen)[3], "next event");
         assert_eq!(screen.entries.len(), 2);
     }
 
     #[test]
-    fn initial_spinner_and_single_row_terminal_render_at_the_document_start() {
+    fn empty_and_single_row_terminals_keep_progress_out_of_content() {
         for height in [1, 10] {
             let mut screen = Screen::new(40, height);
             screen.handle(UiEvent::CompletionCall);
-            let rows = visible(&mut screen);
-            assert!(rows[0].ends_with("Working..."));
-            assert!(rows[1..].iter().all(String::is_empty));
+            assert!(visible(&mut screen).iter().all(String::is_empty));
             assert_eq!(screen.row_count, 0);
             assert_eq!(screen.top, 0);
+            assert_eq!(screen.footer().is_some(), height > 1);
+            assert_eq!(screen.tick(), height > 1);
             screen.scroll(-1);
             assert!(screen.following);
         }
     }
 
     #[test]
-    fn overflowing_spinner_scrolls_with_content_and_ticks_do_not_move_the_viewport() {
+    fn footer_ticks_do_not_move_the_viewport_and_pause_while_reviewing() {
         let mut screen = screen(20);
-        screen.handle(UiEvent::CompletionCall);
-        let rows = visible(&mut screen);
-        assert!(rows.last().unwrap().ends_with("Working..."));
-        assert!(screen.top > 0);
-        assert!(screen.following);
         let top = screen.top;
+        assert!(screen.following);
+        assert!(screen.tick());
+        assert_eq!(screen.top, top);
         screen.scroll(-1);
         assert_eq!(screen.top, top - 1);
         assert!(!screen.following);
         let before = visible(&mut screen);
-        assert!(!before.iter().any(|row| row.contains("Working...")));
-        assert!(
-            !screen.tick(),
-            "offscreen spinner must not trigger a repaint"
-        );
+        assert!(!screen.tick(), "hidden progress must not trigger a repaint");
         assert_eq!(visible(&mut screen), before);
-        assert_eq!(screen.top, top - 1);
+        assert!(screen.footer().unwrap().contains("Reviewing output"));
         screen.scroll(1);
         assert!(screen.following);
-        assert!(visible(&mut screen).last().unwrap().ends_with("Working..."));
-        // Reattach at the actual transcript end, without having to navigate
-        // through the transient separator and spinner below it.
-        screen.scroll(-3);
-        assert!(!screen.following);
-        screen.scroll(1);
-        assert!(screen.following);
+        assert!(screen.tick());
     }
 
     #[test]
@@ -973,13 +941,11 @@ mod tests {
                 assert!(matches!(&rows[padding], Some(RenderedRow::Card {
                     line, background: SUCCESS_BACKGROUND, ..
                 }) if line.iter().all(|span| span.text.trim().is_empty())));
-                if !completed {
+                if padding + 1 < rows.len() {
                     assert!(
                         rows[padding + 1].is_none(),
-                        "normal separator after styled padding"
+                        "progress must not occupy transcript space"
                     );
-                    assert!(matches!(&rows[padding + 2], Some(RenderedRow::Plain(line))
-                        if line.iter().any(|span| span.text.contains("Working..."))));
                 }
                 screen.scroll(isize::MAX);
                 assert!(screen.following);
@@ -988,19 +954,22 @@ mod tests {
     }
 
     #[test]
-    fn status_row_stays_allocated_but_blank_while_following() {
+    fn status_row_stays_allocated_and_shows_progress_while_following() {
         let mut screen = screen(20);
         assert_eq!(screen.frame_rows().len(), 6);
-        assert!(screen.frame_rows()[5].is_none());
+        assert!(
+            matches!(&screen.frame_rows()[5], Some(RenderedRow::Plain(line))
+            if line.iter().any(|span| BRAILLE.iter().any(|frame| span.text.starts_with(*frame))))
+        );
         screen.scroll(-5);
         assert!(
             matches!(&screen.frame_rows()[5], Some(RenderedRow::Plain(line))
             if line.iter().any(|span| span.text.contains("Reviewing output")))
         );
         screen.scroll(isize::MAX);
-        assert!(screen.frame_rows()[5].is_none());
+        assert!(screen.frame_rows()[5].is_some());
         screen.handle(UiEvent::CompletionCall);
-        assert!(screen.frame_rows()[5].is_none());
+        assert!(screen.frame_rows()[5].is_some());
         screen.complete(Some(&text_rows(20)), None);
         assert!(
             matches!(&screen.frame_rows()[5], Some(RenderedRow::Plain(line))

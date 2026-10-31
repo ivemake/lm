@@ -1,4 +1,7 @@
-use std::io::{self, Write};
+use std::{
+    io::{self, Write},
+    time::{Duration, Instant},
+};
 
 mod screen;
 use screen::Screen;
@@ -50,6 +53,20 @@ const CARD_FOREGROUND: Color = Color::Rgb {
 };
 
 const BRAILLE: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+fn format_elapsed(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    let hours = seconds / 3600;
+    let minutes = seconds % 3600 / 60;
+    let seconds = seconds % 60;
+    if hours > 0 {
+        format!("{hours}h{minutes}m{seconds}s")
+    } else if minutes > 0 {
+        format!("{minutes}m{seconds}s")
+    } else {
+        format!("{seconds}s")
+    }
+}
 
 fn common_prefix_len<T: PartialEq>(old: &[T], new: &[T]) -> usize {
     old.iter()
@@ -267,6 +284,7 @@ pub struct Ui<O: Write, E: Write> {
     width: usize,
     spinner_visible: bool,
     spinner_frame: usize,
+    prompt_started: Instant,
     /// Rows occupied by the current retry notice; zero for redirected output.
     retry_rows: Option<usize>,
     /// The cursor row can be reused without inserting another separator.
@@ -317,6 +335,7 @@ impl<O: Write, E: Write> Ui<O, E> {
             width: width.max(12),
             spinner_visible: false,
             spinner_frame: 0,
+            prompt_started: Instant::now(),
             retry_rows: None,
             event_row_ready: false,
             has_visible_event: false,
@@ -1145,8 +1164,9 @@ impl<O: Write, E: Write> Ui<O, E> {
         self.redraw(|ui| {
             write!(
                 ui.stderr,
-                "\r\x1b[2K{} Working...",
-                BRAILLE[ui.spinner_frame]
+                "\r\x1b[2K{} {}",
+                BRAILLE[ui.spinner_frame],
+                format_elapsed(ui.prompt_started.elapsed())
             )?;
             Ok(())
         })

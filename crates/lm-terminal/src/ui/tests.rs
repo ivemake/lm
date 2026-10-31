@@ -76,8 +76,14 @@ fn synchronized_frames_initial_cards_and_growing_and_shrinking_replacements() {
 #[test]
 fn synchronized_frames_spinner_start_tick_and_clear() {
     let mut ui = Ui::new(Vec::new(), Vec::new(), true, 80);
+    ui.prompt_started = Instant::now() - Duration::from_secs(97);
     ui.start_spinner().unwrap();
     assert_synchronized_frame(&ui.stderr);
+    let progress = strip_ansi(&ui.stderr);
+    assert!(BRAILLE.iter().any(|frame| progress.contains(*frame)));
+    assert!(progress.contains("1m37s"));
+    assert!(progress.ends_with('s'));
+    assert!(!progress.contains("Working"));
     ui.stderr.clear();
     ui.tick().unwrap();
     assert_synchronized_frame(&ui.stderr);
@@ -1190,7 +1196,7 @@ fn scrollback_clips_wide_styled_rows_to_tiny_terminal_widths() {
 }
 
 #[test]
-fn scrollback_following_frames_clear_previous_hints_without_a_status_label() {
+fn scrollback_following_frames_replace_previous_hints_with_progress() {
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     let mut ui = Ui::new(Vec::new(), Vec::new(), true, 80);
     ui.enable_scrollback(80, 6);
@@ -1219,7 +1225,10 @@ fn scrollback_following_frames_clear_previous_hints_without_a_status_label() {
         status.contains("\x1b[2K"),
         "old hint must be explicitly cleared"
     );
-    assert!(strip_ansi(status.as_bytes()).is_empty());
+    let status = strip_ansi(status.as_bytes());
+    assert!(BRAILLE.iter().any(|frame| status.starts_with(*frame)));
+    assert!(status.ends_with('s'));
+    assert!(!status.contains("Working"));
     ui.stderr.clear();
     ui.handle(UiEvent::CompletionCall).unwrap();
     ui.tick().unwrap();
@@ -1228,7 +1237,7 @@ fn scrollback_following_frames_clear_previous_hints_without_a_status_label() {
 }
 
 #[test]
-fn scrollback_inline_spinner_is_cleared_when_the_next_event_arrives() {
+fn scrollback_progress_remains_in_the_footer_when_the_next_event_arrives() {
     let mut ui = Ui::new(Vec::new(), Vec::new(), true, 80);
     ui.enable_scrollback(80, 10);
     ui.handle(UiEvent::TextDelta("first event".into())).unwrap();
@@ -1236,21 +1245,18 @@ fn scrollback_inline_spinner_is_cleared_when_the_next_event_arrives() {
     ui.handle(UiEvent::CompletionCall).unwrap();
     assert_synchronized_frame(&ui.stderr);
     let output = String::from_utf8_lossy(&ui.stderr);
-    let spinner_row = output
+    let transcript_row = output
         .split("\x1b[3;1H")
         .nth(1)
         .unwrap()
         .split("\x1b[4;1H")
         .next()
         .unwrap();
-    assert!(spinner_row.contains("Working..."));
-    assert!(
-        !output
-            .split("\x1b[10;1H")
-            .nth(1)
-            .unwrap()
-            .contains("Working...")
-    );
+    assert!(!BRAILLE.iter().any(|frame| transcript_row.contains(*frame)));
+    let footer = output.split("\x1b[10;1H").nth(1).unwrap();
+    assert!(BRAILLE.iter().any(|frame| footer.contains(*frame)));
+    assert!(!output.contains("Working..."));
+
     ui.stderr.clear();
     ui.handle(UiEvent::TextDelta("next event".into())).unwrap();
     assert_synchronized_frame(&ui.stderr);
