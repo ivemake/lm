@@ -24,7 +24,7 @@ the CLI. The internal crates are not published independently.
 
 ## Build
 
-Rust 1.97.1 or newer is required.
+Rust 1.100.0 or newer is required.
 
 ```sh
 cargo build --locked --release
@@ -53,7 +53,7 @@ cargo fmt --all --check
 cargo check --locked --workspace --all-targets
 cargo test --locked --workspace --all-targets
 cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo +1.97.1 test --locked --workspace --all-targets
+cargo +1.100.0 test --locked --workspace --all-targets
 cargo audit
 ```
 

@@ -211,10 +211,7 @@ pub async fn login(events: &EventSink) -> Result<()> {
         .unwrap_or_default();
     document.auth_mode = Some("chatgpt".into());
     document.openai_api_key = Some(Value::Null);
-    let token_extra = document
-        .tokens
-        .take()
-        .map_or_else(Map::new, |tokens| tokens.extra);
+    let token_extra = document.tokens.take().map_or_default(|tokens| tokens.extra);
     document.tokens = Some(TokenSet {
         id_token,
         access_token: Some(access_token),

@@ -1,5 +1,6 @@
 use std::{
     io::{self, Write},
+    mem::DropGuard,
     time::{Duration, Instant},
 };
 
@@ -299,18 +300,6 @@ pub struct Ui<O: Write, E: Write> {
     redraw_restore_pending: bool,
 }
 
-/// Ends the synchronized update and restores visibility, including during unwinding.
-struct Redraw<'a, O: Write, E: Write> {
-    ui: &'a mut Ui<O, E>,
-}
-
-impl<O: Write, E: Write> Drop for Redraw<'_, O, E> {
-    fn drop(&mut self) {
-        self.ui.redraw_active = false;
-        let _ = self.ui.restore_terminal();
-    }
-}
-
 impl<O: Write, E: Write> Ui<O, E> {
     #[cfg(test)]
     pub fn new(stdout: O, stderr: E, stderr_is_tty: bool, width: usize) -> Self {
@@ -447,7 +436,7 @@ impl<O: Write, E: Write> Ui<O, E> {
                 end = index + character.len_utf8();
                 used += cells;
             }
-            self.stderr.write_all(span.text[..end].as_bytes())?;
+            self.stderr.write_all(&span.text.as_bytes()[..end])?;
             if clipped {
                 break;
             }
@@ -509,10 +498,13 @@ impl<O: Write, E: Write> Ui<O, E> {
         }
         self.redraw_active = true;
         self.redraw_restore_pending = true;
-        let guard = Redraw { ui: self };
+        let mut guard = DropGuard::new(self, |ui| {
+            ui.redraw_active = false;
+            let _ = ui.restore_terminal();
+        });
         let result =
-            queue!(guard.ui.stderr, BeginSynchronizedUpdate, Hide).and_then(|()| draw(guard.ui));
-        let restored = guard.ui.restore_terminal();
+            queue!(guard.stderr, BeginSynchronizedUpdate, Hide).and_then(|()| draw(&mut guard));
+        let restored = guard.restore_terminal();
         // Prefer the drawing error, but report restoration failures on success.
         result.and(restored)
     }

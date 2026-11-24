@@ -197,7 +197,7 @@ fn read_bounded(file: &mut std::fs::File) -> String {
     }
     let mut bytes = Vec::new();
     let _ = file.take(OUTPUT_LIMIT).read_to_end(&mut bytes);
-    let mut output = String::from_utf8_lossy(&bytes).into_owned();
+    let mut output = String::from_utf8_lossy_owned(bytes);
     if file
         .metadata()
         .is_ok_and(|metadata| metadata.len() > OUTPUT_LIMIT)

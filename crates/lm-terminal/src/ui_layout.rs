@@ -403,13 +403,11 @@ pub(crate) fn edit_body(
         let old_text = value
             .and_then(|value| value.get("old_text"))
             .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
+            .map_or_default(ToOwned::to_owned);
         let new_text = value
             .and_then(|value| value.get("new_text"))
             .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
+            .map_or_default(ToOwned::to_owned);
         owned = EditSnapshot {
             start_line: 1,
             before: Vec::new(),
@@ -477,7 +475,7 @@ pub(crate) fn diff_line(
     vec![span(
         format!(
             "{marker}{:>5}  {content}",
-            number.map_or_else(String::new, |number| number.to_string())
+            number.map_or_default(|number| number.to_string())
         ),
         style,
     )]
