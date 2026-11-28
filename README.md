@@ -163,7 +163,6 @@ lm -w "Implement feature X"
 
 # Switch to a new session.
 lm --new "Draft an implementation plan"
-lm -n "Draft an implementation plan" # Short alias for --new
 
 # Use current history without appending this turn.
 lm --btw "What do you mean by that?"

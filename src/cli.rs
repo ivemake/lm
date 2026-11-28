@@ -37,7 +37,7 @@ impl From<ReasoningEffort> for lm_core::ReasoningEffort {
 )]
 pub struct Cli {
     /// Start a new session before sending the prompt.
-    #[arg(short = 'n', long, conflicts_with = "btw", requires = "prompt")]
+    #[arg(long, conflicts_with = "btw", requires = "prompt")]
     pub new: bool,
 
     /// Use current session history without appending this turn.
@@ -267,17 +267,19 @@ mod tests {
     }
 
     #[test]
-    fn new_flag_spellings_and_constraints() {
-        for flag in ["--new", "-n"] {
-            let cli = parse(&["lm", flag, "hello"]).unwrap();
-            assert!(cli.new);
-            assert_eq!(cli.prompt.as_deref(), Some("hello"));
-            assert!(parse(&["lm", flag]).is_err());
-            assert!(parse(&["lm", flag, "--btw", "hello"]).is_err());
-            assert!(parse(&["lm", "show", flag]).is_err());
-            assert!(parse(&["lm", "history", flag]).is_err());
-            assert!(parse(&["lm", flag, "hello", "show"]).is_err());
-        }
+    fn new_flag_and_constraints() {
+        let cli = parse(&["lm", "--new", "hello"]).unwrap();
+        assert!(cli.new);
+        assert_eq!(cli.prompt.as_deref(), Some("hello"));
+        assert!(parse(&["lm", "--new"]).is_err());
+        assert!(parse(&["lm", "--new", "--btw", "hello"]).is_err());
+        assert!(parse(&["lm", "show", "--new"]).is_err());
+        assert!(parse(&["lm", "history", "--new"]).is_err());
+        assert!(parse(&["lm", "--new", "hello", "show"]).is_err());
+
+        let error = parse(&["lm", "-n", "hello"]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::UnknownArgument);
+
         let cli = parse(&["lm", "--", "-n"]).unwrap();
         assert!(!cli.new);
         assert_eq!(cli.prompt.as_deref(), Some("-n"));
