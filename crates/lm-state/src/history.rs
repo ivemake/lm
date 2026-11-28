@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use lm_core::error::{Error, Result};
 
-pub(crate) const SCHEMA_VERSION: u32 = 4;
+pub(crate) const SCHEMA_VERSION: u32 = 5;
 
 /// Report non-null values that decoding and re-encoding failed to preserve.
 /// Rig intentionally tolerates unknown fields, but persisted history must not

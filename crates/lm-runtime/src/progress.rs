@@ -107,9 +107,7 @@ impl AgentHook for ProgressHook {
     fn observes(&self, kind: StepEventKind) -> bool {
         matches!(
             kind,
-            StepEventKind::CompletionCall
-                | StepEventKind::ToolDispatch
-                | StepEventKind::InvalidToolCall
+            StepEventKind::CompletionDispatch | StepEventKind::ToolDispatch
         )
     }
 }

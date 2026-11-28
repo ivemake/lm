@@ -6,10 +6,19 @@ use std::{
 };
 
 use lm_state::config::SandboxImageSource;
-use microsandbox::{Image, MicrosandboxError};
+use microsandbox::{Image, LocalContext, MicrosandboxError};
 use tokio::io::AsyncWriteExt;
 
 const OUTPUT_LIMIT: u64 = 64 * 1024;
+// Microsandbox 0.8 records archive provenance in its image cache. References
+// imported by older versions remain visible in the catalog but are not valid
+// offline cache hits, so keep the importer/cache format in the key.
+const CONTAINERFILE_CACHE_VERSION: u8 = 2;
+
+pub(crate) struct ResolvedImage {
+    pub reference: String,
+    pub cached_only: bool,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum EngineKind {
@@ -23,23 +32,38 @@ struct Engine {
     executable: PathBuf,
 }
 
-pub async fn resolve(source: &SandboxImageSource) -> Result<String, String> {
+pub async fn resolve(
+    local: &LocalContext,
+    source: &SandboxImageSource,
+) -> Result<ResolvedImage, String> {
     match source {
-        SandboxImageSource::Oci(reference) => Ok(reference.clone()),
-        SandboxImageSource::Containerfile(path) => build(path).await,
+        SandboxImageSource::Oci(reference) => Ok(ResolvedImage {
+            reference: reference.clone(),
+            cached_only: false,
+        }),
+        SandboxImageSource::Containerfile(path) => {
+            build(local, path).await.map(|reference| ResolvedImage {
+                reference,
+                cached_only: true,
+            })
+        }
     }
 }
 
-async fn build(path: &Path) -> Result<String, String> {
+fn containerfile_reference(contents: &[u8]) -> String {
+    format!(
+        "localhost/lm-containerfile:cache-v{CONTAINERFILE_CACHE_VERSION}-blake3-{}",
+        blake3::hash(contents)
+    )
+}
+
+async fn build(local: &LocalContext, path: &Path) -> Result<String, String> {
     let contents = tokio::fs::read(path)
         .await
         .map_err(|error| format!("read {}: {error}", path.display()))?;
-    let reference = format!(
-        "localhost/lm-containerfile:blake3-{}",
-        blake3::hash(&contents)
-    );
+    let reference = containerfile_reference(&contents);
 
-    match Image::get(&reference).await {
+    match Image::get_local(local, &reference).await {
         Ok(_) => return Ok(reference),
         Err(MicrosandboxError::ImageNotFound(_)) => {}
         Err(error) => return Err(format!("inspect cached Containerfile image: {error}")),
@@ -72,10 +96,10 @@ async fn build(path: &Path) -> Result<String, String> {
     )
     .await?;
 
-    Image::load(&archive, vec![reference.clone()])
+    Image::load_local(local, &archive, vec![reference.clone()])
         .await
         .map_err(|error| format!("load Containerfile image into microsandbox: {error}"))?;
-    Image::get(&reference)
+    Image::get_local(local, &reference)
         .await
         .map_err(|error| format!("verify loaded Containerfile image: {error}"))?;
     Ok(reference)
@@ -231,15 +255,11 @@ mod tests {
     }
 
     #[test]
-    fn containerfile_hash_is_content_addressed() {
-        assert_eq!(
-            blake3::hash(b"FROM alpine\n"),
-            blake3::hash(b"FROM alpine\n")
-        );
-        assert_ne!(
-            blake3::hash(b"FROM alpine\n"),
-            blake3::hash(b"FROM busybox\n")
-        );
+    fn containerfile_reference_is_versioned_and_content_addressed() {
+        let alpine = containerfile_reference(b"FROM alpine\n");
+        assert_eq!(alpine, containerfile_reference(b"FROM alpine\n"));
+        assert_ne!(alpine, containerfile_reference(b"FROM busybox\n"));
+        assert!(alpine.starts_with("localhost/lm-containerfile:cache-v2-blake3-"));
     }
 
     #[cfg(unix)]

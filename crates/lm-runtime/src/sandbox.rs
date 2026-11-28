@@ -129,9 +129,11 @@ impl SandboxTurn {
         validate_remote_ports(remote_ports).map_err(Error::Sandbox)?;
         validate_ports(ports).map_err(Error::Sandbox)?;
         check_host_ports(ports)?;
-        let backend = microsandbox::default_backend_info()
+        let backend = microsandbox::configured_context();
+        let backend_info = backend
+            .info()
             .map_err(|error| Error::Sandbox(format!("detect microsandbox backend: {error}")))?;
-        if backend.kind != microsandbox::BackendKind::Local {
+        if backend_info.kind != microsandbox::ContextKind::Local {
             return Err(Error::Sandbox(
                 "lm requires microsandbox's local microVM backend for workspace isolation".into(),
             ));
@@ -173,17 +175,29 @@ impl SandboxTurn {
         );
         let guest_root_utf8 = utf8_path(&guest_root, "guest workspace")?;
         let guest_cwd_utf8 = utf8_path(&guest_cwd, "guest invocation directory")?;
-        let image = crate::sandbox_image::resolve(&config.image)
+        let local_backend = backend.as_local().ok_or_else(|| {
+            Error::Sandbox("selected local microsandbox context is unavailable".into())
+        })?;
+        let image = crate::sandbox_image::resolve(local_backend, &config.image)
             .await
             .map_err(Error::Sandbox)?;
         let name = format!("lm-{}", Uuid::new_v4().simple());
 
-        let mut builder = Sandbox::builder(&name)
-            .image(image)
+        // Retain the checked destination so backend selection cannot change
+        // between validation and creation.
+        let mut builder = Sandbox::ctx(backend.as_ref())
+            .builder(&name)
+            .image(image.reference)
             .cpus(config.vcpus)
             .memory(config.memory_mib)
             .security(microsandbox::sandbox::SecurityProfile::Restricted)
             .workdir(guest_cwd_utf8)
+            .network(|config| {
+                // FIXME: remove after fixing host issues
+                config
+                    .strict(false)
+                    .dns(|config| config.rebind_protection(false))
+            })
             .volume(guest_root_utf8, |mount| {
                 let mount = mount
                     .bind(&workspace_root)
@@ -195,6 +209,11 @@ impl SandboxTurn {
                 }
             })
             .ephemeral(true);
+        if image.cached_only {
+            // Containerfile images are loaded into Microsandbox directly and
+            // have no registry to fall back to.
+            builder = builder.pull_policy(microsandbox::sandbox::PullPolicy::Never);
+        }
         if let Some(skills) = &skills {
             builder = builder.volume(GUEST_ROOT, |mount| {
                 mount
@@ -214,12 +233,9 @@ impl SandboxTurn {
             let policy = network_policy(&config.network_allowlist, ports).map_err(|message| {
                 Error::Sandbox(format!("configure network policy: {message}"))
             })?;
-            builder = builder.network(|network| {
-                network
-                    .policy(policy)
-                    .strict(false) // FIXME: remove
-                    .dns(|dns| dns.rebind_protection(false)) // FIXME: remove
-            });
+            // Microsandbox 0.8 supports hostname allowlists in strict mode;
+            // retain its strict and DNS rebinding-protection defaults.
+            builder = builder.network(|network| network.policy(policy));
         }
 
         for port in ports {

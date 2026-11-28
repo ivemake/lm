@@ -504,9 +504,9 @@ Session updates are locked and atomically replaced. Assistant text is displayed 
 
 ### Session format
 
-New and supported sessions use schema version 4 (Rig 0.45 message encoding plus
+New and supported sessions use schema version 5 (Rig 0.47 message encoding plus
 attachment references). Other schema versions are rejected without rewriting or
-deleting their logs. Existing schema-v3 sessions require an older lm binary;
+deleting their logs. Existing schema-v4 sessions require an older lm binary;
 they are not migrated automatically.
 
 ### LLM request retries
@@ -555,5 +555,5 @@ Sandbox startup, image, mount, and network-policy errors fail the invocation wit
 - Unix is required for session symlinks and advisory locks.
 - Microsandbox requires its local hardware-virtualization backend: Linux with KVM or macOS on Apple Silicon. Cloud backend profiles are rejected because lm requires a local host-workspace mount. The first use may need to pull the configured OCI image.
 - Session history is unbounded and may eventually exceed a model's context window.
-- Rig message serialization is part of the schema-v4 log format, so `rig-core` and `rig-agent` remain pinned and must be reviewed together before upgrading.
+- Rig message serialization is part of the schema-v5 log format, so `rig-core` and `rig-agent` remain pinned and must be reviewed together before upgrading.
 - Codex OAuth currently supports file credentials and device login, not Codex keyring storage.

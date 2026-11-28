@@ -165,7 +165,7 @@ impl SandboxTurn {
                     let mut offset = 0u64;
                     loop {
                         let bytes = fs
-                            .read_handle(handle, offset, Some(CHUNK_SIZE))
+                            .read_handle(&handle, offset, Some(CHUNK_SIZE))
                             .await
                             .map_err(|error| error.to_string())?;
                         if bytes.is_empty() {

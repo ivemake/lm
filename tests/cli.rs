@@ -456,7 +456,7 @@ fn seed_status_session(root: &Path, turns: &[(&str, &str)]) -> (std::path::PathB
     std::fs::create_dir_all(&dir).unwrap();
     std::os::unix::fs::symlink(format!("sessions/{id}"), root.join(".lm/current")).unwrap();
     let mut log = serde_json::json!({
-        "type": "session", "version": 4, "id": id,
+        "type": "session", "version": 5, "id": id,
         "created_at": "2026-01-01T00:00:00Z"
     })
     .to_string();
@@ -759,7 +759,7 @@ fn seed_named_session(root: &Path, number: u128, created: &str, updated: Option<
     let dir = root.join(".lm/sessions").join(&id);
     std::fs::create_dir_all(&dir).unwrap();
     let mut log = serde_json::json!({
-        "type": "session", "version": 4, "id": id, "created_at": created
+        "type": "session", "version": 5, "id": id, "created_at": created
     })
     .to_string();
     log.push('\n');

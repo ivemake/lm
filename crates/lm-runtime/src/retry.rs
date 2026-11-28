@@ -41,9 +41,6 @@ impl RetryingModel {
         for scope in dispatch.scopes() {
             attempt = attempt.with_scope(scope);
         }
-        if let Some(context) = dispatch.adapter_context() {
-            attempt = attempt.with_adapter_context(context);
-        }
         attempt
     }
 
