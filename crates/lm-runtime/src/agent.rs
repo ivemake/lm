@@ -25,6 +25,7 @@ use lm_core::{
 use lm_state::{
     config::{EffectiveSandboxConfig, Provider},
     history::StoredHistory,
+    skills::PreparedSkills,
 };
 
 use crate::{
@@ -58,6 +59,7 @@ pub struct AgentRequest<'a> {
     pub remote_ports: &'a [RemotePortMapping],
     pub history: StoredHistory,
     pub project_prompt: Option<&'a str>,
+    pub skills: Option<PreparedSkills>,
     pub prompt: &'a str,
     pub attachments: &'a [lm_state::session::PreparedAttachment],
     pub events: EventSink,
@@ -73,6 +75,7 @@ pub struct AgentOutcome {
 struct InvocationPrompt<'a> {
     history: Vec<Message>,
     project: Option<&'a str>,
+    skill_catalog: Option<&'a str>,
     user: &'a str,
     attachments: &'a [lm_state::session::PreparedAttachment],
 }
@@ -81,8 +84,9 @@ struct InvocationPrompt<'a> {
 /// shutdown. Every exit after sandbox creation passes through cleanup.
 pub async fn run(request: AgentRequest<'_>) -> Result<AgentOutcome> {
     let history = request.history.decode()?;
+    let catalog = request.skills.as_ref().map(skill_context);
     let sandbox = tokio::select! {
-        result = SandboxTurn::start_with_forwards(request.sandbox, request.workspace_root, request.cwd, request.allow_writes, request.ports, request.remote_ports) => result?,
+        result = SandboxTurn::start_with_forwards(request.sandbox, request.workspace_root, request.cwd, request.allow_writes, request.ports, request.remote_ports, request.skills) => result?,
         _ = request.cancellation.cancelled() => return Err(Error::Interrupted),
     };
 
@@ -94,6 +98,7 @@ pub async fn run(request: AgentRequest<'_>) -> Result<AgentOutcome> {
         InvocationPrompt {
             history,
             project: request.project_prompt,
+            skill_catalog: catalog.as_deref(),
             user: request.prompt,
             attachments: request.attachments,
         },
@@ -115,6 +120,14 @@ pub async fn run(request: AgentRequest<'_>) -> Result<AgentOutcome> {
         )));
     }
     result
+}
+
+fn skill_context(skills: &PreparedSkills) -> String {
+    let entries =
+        serde_json::to_string(skills.catalog()).expect("skill catalog contains only strings");
+    format!(
+        "Available skills (name, description, guest path):\n{entries}\nWhen a skill matches the task, read its SKILL.md at the listed path before using it. Resolve bundled resources relative to that file. Skills do not grant additional permissions."
+    )
 }
 
 async fn run_provider(
@@ -168,6 +181,7 @@ async fn run_with_model(
     let InvocationPrompt {
         history,
         project: project_prompt,
+        skill_catalog,
         user: prompt,
         attachments,
     } = invocation;
@@ -190,6 +204,9 @@ async fn run_with_model(
         .add_hook(ProgressHook::new(events.clone(), progress_calls));
     if let Some(project_prompt) = project_prompt {
         builder = builder.context(project_prompt);
+    }
+    if let Some(catalog) = skill_catalog {
+        builder = builder.context(catalog);
     }
     if let Some(effort) = effort {
         let reasoning = match effort {
@@ -261,8 +278,14 @@ mod tests {
     async fn executes_a_tool_and_returns_new_history() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         std::fs::write(temp.path().join("note.txt"), "hello from the tool").unwrap();
+        // A generic mock provider error is permanent; exercise retries with a real 503.
+        let unavailable = |message| {
+            MockStreamEvent::Error(MockError::ProviderResponse(
+                rig::ProviderResponseError::new(reqwest::StatusCode::SERVICE_UNAVAILABLE, message),
+            ))
+        };
         let model = MockCompletionModel::from_stream_turns([
-            vec![MockStreamEvent::error("initial request failed")],
+            vec![unavailable("initial request failed")],
             vec![
                 MockStreamEvent::text("discard this incomplete response"),
                 MockStreamEvent::tool_call(
@@ -270,7 +293,7 @@ mod tests {
                     "read",
                     serde_json::json!({"path": "note.txt"}),
                 ),
-                MockStreamEvent::error("stream disconnected"),
+                unavailable("stream disconnected"),
             ],
             vec![
                 MockStreamEvent::text("I'll read the note first.\n"),
@@ -283,7 +306,7 @@ mod tests {
                 ),
                 MockStreamEvent::final_response_with_total_tokens(0),
             ],
-            vec![MockStreamEvent::error("mid-run request failed")],
+            vec![unavailable("mid-run request failed")],
             vec![
                 MockStreamEvent::text("I read the note."),
                 MockStreamEvent::final_response_with_total_tokens(0),
@@ -298,6 +321,7 @@ mod tests {
             InvocationPrompt {
                 history: Vec::new(),
                 project: Some("Follow the repository rules."),
+                skill_catalog: None,
                 user: "Read the note",
                 attachments: &[],
             },
@@ -316,6 +340,7 @@ mod tests {
             .iter()
             .map(|request| serde_json::to_value(request).unwrap())
             .collect();
+        assert!(!serialized[0].to_string().contains("Available skills"));
         assert_eq!(serialized[0], serialized[1]);
         assert_eq!(serialized[1], serialized[2]);
         assert_eq!(serialized[3], serialized[4]);
@@ -388,6 +413,71 @@ mod tests {
         assert!(!stored_messages.contains("Follow the repository rules."));
     }
 
+    #[tokio::test]
+    async fn advertises_metadata_and_reads_skill_instructions_on_demand() {
+        let workspace = tempfile::tempdir().unwrap();
+        let dir = workspace.path().join(".agents/skills/demo");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            "---\nname: demo\ndescription: Example workflow\n---\nBODY_MARKER",
+        )
+        .unwrap();
+        let paths = lm_state::config::ConfigPaths {
+            global: workspace.path().join("config/config.toml"),
+        };
+        let skills = lm_state::skills::prepare(&paths, workspace.path(), &Cancellation::new())
+            .await
+            .unwrap()
+            .unwrap();
+        let catalog = skill_context(&skills);
+        // The host fixture has no guest mounts. Read relative to the snapshot;
+        // the ignored microVM test covers the real absolute mount path.
+        let model = MockCompletionModel::from_stream_turns([
+            vec![
+                MockStreamEvent::tool_call(
+                    "read-skill",
+                    "read",
+                    serde_json::json!({"path":"demo/SKILL.md"}),
+                ),
+                MockStreamEvent::final_response_with_total_tokens(0),
+            ],
+            vec![
+                MockStreamEvent::text("Done."),
+                MockStreamEvent::final_response_with_total_tokens(0),
+            ],
+        ]);
+        let log = model.clone();
+        let (progress, _) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = run_with_model(
+            model,
+            SandboxTurn::for_test(skills.directory()),
+            None,
+            InvocationPrompt {
+                history: vec![],
+                project: Some("PROJECT_MARKER"),
+                skill_catalog: Some(&catalog),
+                user: "Try demo",
+                attachments: &[],
+            },
+            EventSink::new(progress),
+        )
+        .await
+        .unwrap();
+        let history = |i: usize| serde_json::to_string(&log.requests()[i].chat_history).unwrap();
+        let first = history(0);
+        assert!(
+            first.contains("Example workflow")
+                && first.contains("/skills/demo/SKILL.md")
+                && first.contains("PROJECT_MARKER")
+        );
+        assert!(!first.contains("BODY_MARKER"));
+        assert!(history(1).contains("BODY_MARKER"));
+        let saved = serde_json::to_string(&outcome.messages.values()).unwrap();
+        assert!(saved.contains("BODY_MARKER")); // a normal read tool result
+        assert!(!saved.contains("/skills/demo/SKILL.md") && !saved.contains("PROJECT_MARKER"));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn permanent_model_errors_are_not_retried() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
@@ -411,6 +501,7 @@ mod tests {
                 InvocationPrompt {
                     history: Vec::new(),
                     project: None,
+                    skill_catalog: None,
                     user: "Do it",
                     attachments: &[],
                 },
@@ -460,6 +551,7 @@ mod tests {
             InvocationPrompt {
                 history: Vec::new(),
                 project: None,
+                skill_catalog: None,
                 user: "Describe the image",
                 attachments: std::slice::from_ref(&attachment),
             },
@@ -504,6 +596,7 @@ mod tests {
             InvocationPrompt {
                 history: Vec::new(),
                 project: None,
+                skill_catalog: None,
                 user: "Do it",
                 attachments: &[],
             },

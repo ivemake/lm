@@ -1046,3 +1046,84 @@ fn switch_failures_preserve_current_and_listing_reports_corruption() {
     );
     assert_eq!(std::fs::read_link(&pointer).unwrap(), target);
 }
+
+#[test]
+fn skill_error_prints_a_sanitized_path() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let skill = temp.path().join(".agents/skills/bad\x1b[31mname");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(skill.join("SKILL.md"), "").unwrap();
+    let output = lm(temp.path(), temp.path())
+        .args(["--model", "openai/test", "hello"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!stderr.contains('\x1b'));
+    assert!(
+        stderr.contains("/badname: invalid skill directory name"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn broken_skills_fail_prompts_before_session_setup_but_do_not_affect_status() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let project = temp.path().join("project");
+    let nested = project.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    assert!(
+        lm(&project, temp.path())
+            .arg("init")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    for root in [
+        project.join(".agents/skills"),
+        temp.path().join(".config/lm/skills"),
+        temp.path().join("xdg/lm/skills"),
+    ] {
+        let demo = root.join("example");
+        std::fs::create_dir_all(&demo).unwrap();
+        let path = demo.join("SKILL.md");
+        std::fs::write(&path, "not a skill").unwrap();
+        let mut command = lm(&nested, temp.path());
+        if root.starts_with(temp.path().join("xdg")) {
+            command.env("XDG_CONFIG_HOME", temp.path().join("xdg"));
+        }
+        let output = command
+            .args(["--model", "openai/test", "hello"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(path.to_str().unwrap()),
+            "{output:?}"
+        );
+        assert!(!project.join(".lm/current").exists());
+        assert!(
+            lm(&nested, temp.path())
+                .arg("history")
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        std::fs::remove_dir_all(demo).unwrap();
+    }
+    // One-shot prompts look only at their invocation directory, without creating a context.
+    let outside = temp.path().join("one-shot");
+    let demo = outside.join(".agents/skills/demo");
+    std::fs::create_dir_all(&demo).unwrap();
+    std::fs::write(demo.join("SKILL.md"), "not a skill").unwrap();
+    let output = lm(&outside, temp.path())
+        .args(["--model", "openai/test", "hello"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&output.stderr).contains("SKILL.md"));
+    assert!(!outside.join(".lm").exists());
+}

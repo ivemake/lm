@@ -133,6 +133,7 @@ async fn real_microvm_forwards_both_directions() {
             false,
             &ports,
             &[remote],
+            None,
         )
         .await
         .unwrap();
@@ -476,4 +477,63 @@ async fn real_microvm_persists_workspace_and_hides_lm_state() {
         std::fs::read_to_string(temp.path().join(".lm/secret")).unwrap(),
         "host state"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires the microsandbox runtime and hardware virtualization"]
+async fn real_microvm_skill_snapshot_is_executable_and_read_only_with_write_enabled() {
+    use std::os::unix::fs::PermissionsExt;
+    let workspace = tempfile::tempdir().unwrap();
+    let global = tempfile::tempdir().unwrap();
+    let paths = lm_state::config::ConfigPaths {
+        global: global.path().join("config.toml"),
+    };
+    let dir = global.path().join("skills/demo");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(global.path().join("not-mounted"), "private").unwrap();
+    std::fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: demo\ndescription: Demo\n---\nUse the script",
+    )
+    .unwrap();
+    std::fs::write(dir.join("reference"), "ok").unwrap();
+    std::fs::write(dir.join("run"), "#!/bin/sh\ncat /skills/demo/reference").unwrap();
+    std::fs::set_permissions(dir.join("run"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let skills = lm_state::skills::prepare(&paths, workspace.path(), &lm_core::Cancellation::new())
+        .await
+        .unwrap();
+    let config = EffectiveSandboxConfig {
+        image: SandboxImageSource::Oci("alpine".into()),
+        memory_mib: 512,
+        vcpus: 1,
+        network_allowlist: vec![],
+    };
+    let sandbox = SandboxTurn::start_with_forwards(
+        &config,
+        workspace.path(),
+        workspace.path(),
+        true,
+        &[],
+        &[],
+        skills,
+    )
+    .await
+    .unwrap();
+    let output = sandbox.run_shell(
+        r#"set -e
+touch /workspace/allowed
+test ! -e /skills/not-mounted
+if touch /skills/demo/new; then exit 1; fi
+cd /tmp
+su -s /bin/sh -c 'test "$(id -u)" != 0 && cat /skills/demo/SKILL.md >/dev/null && /skills/demo/run' nobody"#,
+        Duration::from_secs(10), 1024, None).await;
+    sandbox.shutdown().await.unwrap();
+    let output = output.unwrap();
+    assert_eq!(
+        output.code,
+        0,
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"ok");
 }

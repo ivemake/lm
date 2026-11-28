@@ -41,7 +41,7 @@ pub async fn run() -> ExitCode {
             ExitCode::from(130)
         }
         Err(error) => {
-            eprintln!("lm: {error}");
+            eprintln!("lm: {}", lm_terminal::sanitize(&error.to_string()));
             ExitCode::from(1)
         }
     }

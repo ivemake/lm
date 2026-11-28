@@ -17,7 +17,10 @@ use uuid::Uuid;
 use lm_core::{
     Error, PortMapping, RemotePortMapping, Result, validate_ports, validate_remote_ports,
 };
-use lm_state::config::EffectiveSandboxConfig;
+use lm_state::{
+    config::EffectiveSandboxConfig,
+    skills::{GUEST_ROOT, PreparedSkills},
+};
 
 use crate::sandbox_network::network_policy;
 
@@ -40,6 +43,8 @@ impl std::fmt::Debug for SandboxTurn {
 }
 
 struct Inner {
+    // Own the host snapshot for the lifetime of its guest mount.
+    _skills: Option<PreparedSkills>,
     runtime: Runtime,
     cwd: PathBuf,
     active_exec: Mutex<Option<ExecControl>>,
@@ -51,15 +56,20 @@ struct Inner {
 
 // Startup can be cancelled while reverse listeners are awaiting readiness.
 // The SDK does not stop a VM merely because its Sandbox handle is dropped.
-struct StartupSandbox(Option<Sandbox>);
+struct StartupSandbox {
+    sandbox: Option<Sandbox>,
+    skills: Option<PreparedSkills>,
+}
 
 impl Drop for StartupSandbox {
     fn drop(&mut self) {
-        if let Some(sandbox) = self.0.take() {
+        if let Some(sandbox) = self.sandbox.take() {
+            let skills = self.skills.take();
             tokio::spawn(async move {
                 if let Err(error) = sandbox.stop_with_timeout(CLEANUP_TIMEOUT).await {
                     eprintln!("warning: stop cancelled sandbox startup: {error}");
                 }
+                drop(skills);
             });
         }
     }
@@ -104,7 +114,7 @@ impl SandboxTurn {
         allow_writes: bool,
         ports: &[PortMapping],
     ) -> Result<Self> {
-        Self::start_with_forwards(config, workspace_root, cwd, allow_writes, ports, &[]).await
+        Self::start_with_forwards(config, workspace_root, cwd, allow_writes, ports, &[], None).await
     }
 
     pub async fn start_with_forwards(
@@ -114,6 +124,7 @@ impl SandboxTurn {
         allow_writes: bool,
         ports: &[PortMapping],
         remote_ports: &[RemotePortMapping],
+        skills: Option<PreparedSkills>,
     ) -> Result<Self> {
         validate_remote_ports(remote_ports).map_err(Error::Sandbox)?;
         validate_ports(ports).map_err(Error::Sandbox)?;
@@ -184,6 +195,14 @@ impl SandboxTurn {
                 }
             })
             .ephemeral(true);
+        if let Some(skills) = &skills {
+            builder = builder.volume(GUEST_ROOT, |mount| {
+                mount
+                    .bind(skills.directory())
+                    .stat_virtualization(microsandbox::sandbox::StatVirtualization::Off)
+                    .readonly()
+            });
+        }
         if lm_dir.is_dir() {
             let guest_lm_dir = utf8_path(&guest_root.join(".lm"), "guest .lm control directory")?;
             builder = builder.volume(guest_lm_dir, |mount| mount.tmpfs());
@@ -198,6 +217,7 @@ impl SandboxTurn {
             builder = builder.network(|network| {
                 network
                     .policy(policy)
+                    .strict(false) // FIXME: remove
                     .dns(|dns| dns.rebind_protection(false)) // FIXME: remove
             });
         }
@@ -224,8 +244,11 @@ impl SandboxTurn {
                 "start microVM (published ports {ports:?}): {error}"
             ))
         })?;
-        let mut startup = StartupSandbox(Some(sandbox));
-        let sandbox = startup.0.as_ref().expect("startup owns sandbox");
+        let mut startup = StartupSandbox {
+            sandbox: Some(sandbox),
+            skills,
+        };
+        let sandbox = startup.sandbox.as_ref().expect("startup owns sandbox");
         if let Some(forwards) = &mut forwards
             && let Err(error) = forwards.start_guest(sandbox, remote_ports).await
         {
@@ -233,13 +256,14 @@ impl SandboxTurn {
             if let Err(cleanup) = sandbox.stop_with_timeout(CLEANUP_TIMEOUT).await {
                 eprintln!("warning: stop sandbox after forwarding failure: {cleanup}");
             }
-            startup.0.take();
+            startup.sandbox.take();
             return Err(Error::Sandbox(error));
         }
-        let sandbox = startup.0.take().expect("startup owns sandbox");
+        let sandbox = startup.sandbox.take().expect("startup owns sandbox");
         Ok(Self {
             inner: Arc::new(Inner {
                 forwards: Mutex::new(forwards),
+                _skills: startup.skills.take(),
                 runtime: Runtime::Microsandbox(Box::new(sandbox)),
                 cwd: guest_cwd,
                 active_exec: Mutex::new(None),
@@ -261,6 +285,7 @@ impl SandboxTurn {
         Self {
             inner: Arc::new(Inner {
                 runtime: Runtime::Host,
+                _skills: None,
                 forwards: Mutex::new(None),
                 cwd: cwd.to_path_buf(),
                 active_exec: Mutex::new(None),

@@ -436,6 +436,7 @@ async fn run_prompt(request: PromptRequest<'_>) -> Result<String> {
     let selection = resolve_model(model, effective.model)?;
     let workspace_root = context.map_or(cwd, |context| context.root.as_path());
     let project_prompt = load_project_prompt(workspace_root)?;
+    let skills = lm_state::skills::prepare(paths, workspace_root, &cancellation).await?;
     let prepared = prepare_session(context, new, btw, &cancellation).await?;
     let started_at = session::now();
 
@@ -452,6 +453,7 @@ async fn run_prompt(request: PromptRequest<'_>) -> Result<String> {
         remote_ports,
         history: prepared.history,
         project_prompt: project_prompt.as_deref(),
+        skills,
         prompt,
         events: events.clone(),
         cancellation,

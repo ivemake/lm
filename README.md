@@ -391,6 +391,50 @@ fresh once per invocation, so edits apply to the next prompt. A missing file is
 ignored; other read errors fail the invocation before a session or sandbox is
 created. Status and administrative commands do not read it.
 
+### Skills
+
+Skills are reusable instructions that `lm` advertises automatically and the
+agent reads when relevant. Install a skill by placing its directory in either:
+
+- `<workspace-root>/.agents/skills/` (same root as `AGENTS.md`), or
+- `$XDG_CONFIG_HOME/lm/skills/` (default: `$HOME/.config/lm/skills/`).
+
+For example, save this as `.agents/skills/release-notes/SKILL.md` and put your
+Markdown template beside it at `templates/notes.md`:
+
+```markdown
+---
+name: release-notes
+description: Draft release notes from the current project's changes.
+---
+Read `templates/notes.md` relative to this skill directory. Inspect the project
+changes and draft notes using the sections in the template.
+```
+
+Run `lm "Draft release notes"` as usual. Before each prompt `lm` snapshots the
+immediate child directories containing a file named exactly `SKILL.md` (case-sensitive).
+If both scopes define the same name, the project **replaces the entire global bundle**. A malformed
+winning skill stops the prompt before session or VM startup; missing roots and
+unrelated directories are fine. Administrative commands do not scan skills.
+
+Only name, description, and guest path are added as transient user context,
+not the instruction body. The agent can read `/skills/<name>/SKILL.md` and its
+bundled references, templates, or scripts on demand. The snapshot is read-only
+even under `--write`; edits to source bundles take effect next invocation. The
+catalog is not saved, but tool calls and results (including files read) follow
+the usual session history rules. Install only skills you trust: scripts are
+never run during discovery, but the agent can run them in the guest with the
+invocation's existing workspace and network permissions.
+
+`SKILL.md` must be UTF-8 with YAML frontmatter. `name` must match its directory:
+1–64 lowercase ASCII letters, digits, or single hyphens (not at either end).
+`description` must be nonblank and at most 1,024 characters. Extra frontmatter
+fields do not grant permissions. Symlinked skill directories, symlinks inside
+bundles, and special files are rejected. Limits per invocation: 128 skills,
+4,096 entries inside bundles, 32 nested directories, and 64 MiB total; each
+manifest is limited to 256 KiB including at most 16 KiB of YAML. Staging needs
+a temporary directory outside the mounted workspace (`TMPDIR` can override it).
+
 ### File attachments
 
 `-a PATH` / `--attach PATH` attaches a file to the user message through Rig's
