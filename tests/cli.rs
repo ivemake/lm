@@ -1047,6 +1047,73 @@ fn switch_failures_preserve_current_and_listing_reports_corruption() {
     assert_eq!(std::fs::read_link(&pointer).unwrap(), target);
 }
 
+fn write_skill(root: &Path, name: &str, yaml_description: &str) {
+    let bundle = root.join(name);
+    std::fs::create_dir_all(&bundle).unwrap();
+    std::fs::write(
+        bundle.join("SKILL.md"),
+        format!("---\nname: {name}\ndescription: {yaml_description}\n---\nPrivate instructions.\n"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn skills_lists_the_effective_catalog_from_a_project_subdirectory() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let project = temp.path().join("project");
+    let nested = project.join("src");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::create_dir(project.join(".lm")).unwrap();
+    let xdg = temp.path().join("xdg");
+    let global = xdg.join("lm/skills");
+    write_skill(&global, "notes", "Global description");
+    write_skill(&global, "audit-code", "Audit <title> tags");
+    write_skill(
+        &project.join(".agents/skills"),
+        "notes",
+        r#""Draft\n  \u001b[31mrelease\u001b[0m notes""#,
+    );
+
+    let output = lm(&nested, temp.path())
+        .env("XDG_CONFIG_HOME", xdg)
+        .arg("skills")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        output.stdout,
+        b"NAME        DESCRIPTION\naudit-code  Audit <title> tags\nnotes       Draft release notes\n"
+    );
+    assert!(output.stderr.is_empty());
+    assert_eq!(std::fs::read_dir(project.join(".lm")).unwrap().count(), 0);
+}
+
+#[test]
+fn skills_without_a_context_lists_from_cwd_and_never_initializes_it() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let list = || lm(temp.path(), temp.path()).arg("skills").output().unwrap();
+    let output = list();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"No skills found.\n");
+    assert!(output.stderr.is_empty());
+
+    let root = temp.path().join(".agents/skills");
+    write_skill(&root, "ex", "Local example");
+    let output = list();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"NAME  DESCRIPTION\nex    Local example\n");
+
+    // A malformed winner fails the entire listing, even with another valid skill.
+    let broken = root.join("other/SKILL.md");
+    std::fs::create_dir(root.join("other")).unwrap();
+    std::fs::write(&broken, "not a manifest").unwrap();
+    let output = list();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains(broken.to_str().unwrap()));
+    assert!(!temp.path().join(".lm").exists());
+}
+
 #[test]
 fn skill_error_prints_a_sanitized_path() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();

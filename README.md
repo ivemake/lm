@@ -184,6 +184,9 @@ lm --write -e low "Make this small edit"
 lm "Review this code without changing it"
 lm "Draft an implementation plan"
 
+# List the skills available to a prompt here.
+lm skills
+
 # Print status and compact history; neither command contacts a provider.
 lm
 lm history
@@ -415,7 +418,14 @@ Run `lm "Draft release notes"` as usual. Before each prompt `lm` snapshots the
 immediate child directories containing a file named exactly `SKILL.md` (case-sensitive).
 If both scopes define the same name, the project **replaces the entire global bundle**. A malformed
 winning skill stops the prompt before session or VM startup; missing roots and
-unrelated directories are fine. Administrative commands do not scan skills.
+unrelated directories are fine.
+
+Run `lm skills` to see the effective catalog without configuring a model, starting
+an agent, or changing session state. It uses the same snapshot and validation as
+prompt invocations. It prints a table with `NAME` and `DESCRIPTION` columns,
+sorted by name, or `No skills found.` if the catalog is empty. An invalid
+winning bundle produces an error instead of a partial list. Other administrative
+commands do not scan skills. To send the literal prompt `skills`, use `lm -- skills`.
 
 Only name, description, and guest path are added as transient user context,
 not the instruction body. The agent can read `/skills/<name>/SKILL.md` and its

@@ -469,8 +469,27 @@ fn active_transcript_redraw_skips_unchanged_cards() {
 }
 
 #[test]
+fn plain_terminal_output_preserves_table_spacing_and_literal_text() {
+    let mut ui = Ui::with_output_format(
+        Vec::new(),
+        Vec::new(),
+        false,
+        StdoutFormat::PlainTerminal,
+        80,
+    );
+    ui.finish(Some(
+        "NAME   DESCRIPTION\ncheck  Inspect \x1b[31m<title>\x1b[0m tags\n",
+    ))
+    .unwrap();
+    assert_eq!(
+        ui.stdout,
+        b"NAME   DESCRIPTION\ncheck  Inspect <title> tags\n"
+    );
+}
+
+#[test]
 fn terminal_markdown_is_streamed_to_stderr_and_rendered_once_on_stdout() {
-    let mut ui = Ui::with_markdown(Vec::new(), Vec::new(), false, true, 80);
+    let mut ui = Ui::with_output_format(Vec::new(), Vec::new(), false, StdoutFormat::Markdown, 80);
     ui.handle(UiEvent::CompletionCall).unwrap();
     ui.handle(UiEvent::TextDelta("# Ti".into())).unwrap();
     ui.handle(UiEvent::TextDelta("tle".into())).unwrap();
@@ -926,8 +945,12 @@ fn unfinished_bash_keeps_output_that_was_streamed_live() {
 
 #[test]
 fn empty_final_response_keeps_stdout_empty() {
-    for markdown in [false, true] {
-        let mut ui = Ui::with_markdown(Vec::new(), Vec::new(), false, markdown, 80);
+    for format in [
+        StdoutFormat::Raw,
+        StdoutFormat::PlainTerminal,
+        StdoutFormat::Markdown,
+    ] {
+        let mut ui = Ui::with_output_format(Vec::new(), Vec::new(), false, format, 80);
         ui.handle(UiEvent::FinalResponse(String::new())).unwrap();
         ui.finish(Some("")).unwrap();
         assert!(ui.stdout.is_empty());
@@ -965,7 +988,7 @@ fn interrupted_attempt_is_frozen_before_the_retry_response() {
 
 #[test]
 fn final_response_restores_primary_screen_before_writing_stdout() {
-    let mut ui = Ui::with_markdown(Vec::new(), Vec::new(), true, true, 40);
+    let mut ui = Ui::with_output_format(Vec::new(), Vec::new(), true, StdoutFormat::Markdown, 40);
     ui.start().unwrap();
     ui.handle(UiEvent::TextDelta("# Final".into())).unwrap();
     ui.handle(UiEvent::FinalResponse("# Final".into())).unwrap();

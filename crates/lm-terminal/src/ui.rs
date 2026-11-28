@@ -272,6 +272,13 @@ impl ActiveTranscript {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum StdoutFormat {
+    Raw,
+    PlainTerminal,
+    Markdown,
+}
+
 /// Stateful renderer. Interactive progress is confined to an alternate screen;
 /// completed responses are written to stdout after the primary screen returns.
 pub struct Ui<O: Write, E: Write> {
@@ -280,8 +287,7 @@ pub struct Ui<O: Write, E: Write> {
     stderr_is_tty: bool,
     alternate_screen_active: bool,
     screen: Option<Screen>,
-    /// Whether completed stdout responses use terminal Markdown.
-    markdown_output: bool,
+    stdout_format: StdoutFormat,
     width: usize,
     spinner_visible: bool,
     spinner_frame: usize,
@@ -303,15 +309,14 @@ pub struct Ui<O: Write, E: Write> {
 impl<O: Write, E: Write> Ui<O, E> {
     #[cfg(test)]
     pub fn new(stdout: O, stderr: E, stderr_is_tty: bool, width: usize) -> Self {
-        Self::with_markdown(stdout, stderr, stderr_is_tty, false, width)
+        Self::with_output_format(stdout, stderr, stderr_is_tty, StdoutFormat::Raw, width)
     }
 
-    /// Construct a UI that renders assistant Markdown on an interactive stdout.
-    pub(crate) fn with_markdown(
+    pub(crate) fn with_output_format(
         stdout: O,
         stderr: E,
         stderr_is_tty: bool,
-        markdown_output: bool,
+        stdout_format: StdoutFormat,
         width: usize,
     ) -> Self {
         Self {
@@ -320,7 +325,7 @@ impl<O: Write, E: Write> Ui<O, E> {
             stderr_is_tty,
             alternate_screen_active: false,
             screen: None,
-            markdown_output,
+            stdout_format,
             width: width.max(12),
             spinner_visible: false,
             spinner_frame: 0,
@@ -700,10 +705,12 @@ impl<O: Write, E: Write> Ui<O, E> {
         if text.is_empty() {
             return Ok(());
         }
-        if self.markdown_output {
-            crate::ui_markdown::write(&mut self.stdout, text, self.width)?;
-        } else {
-            writeln!(self.stdout, "{text}")?;
+        match self.stdout_format {
+            StdoutFormat::Raw => writeln!(self.stdout, "{text}")?,
+            StdoutFormat::PlainTerminal => writeln!(self.stdout, "{}", sanitize(text))?,
+            StdoutFormat::Markdown => {
+                crate::ui_markdown::write(&mut self.stdout, text, self.width)?
+            }
         }
         self.stdout.flush()
     }

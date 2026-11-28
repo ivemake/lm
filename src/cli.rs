@@ -116,6 +116,8 @@ pub enum Command {
         #[arg(value_name = "TURN")]
         turn: Option<std::num::NonZeroUsize>,
     },
+    /// List the skills available to a prompt in this workspace.
+    Skills,
     /// List saved sessions, most recently updated first.
     Sessions {
         /// Show every saved session.
@@ -215,6 +217,19 @@ mod tests {
         ] {
             assert!(!parse(&args).unwrap().executes_prompt(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn skills_command_takes_no_arguments_and_preserves_literal_prompt() {
+        let cli = parse(&["lm", "skills"]).unwrap();
+        assert!(matches!(cli.command, Some(super::Command::Skills)));
+        assert!(!cli.executes_prompt());
+        for arg in ["extra", "--new", "--all", "-w"] {
+            assert!(parse(&["lm", "skills", arg]).is_err());
+        }
+        let cli = parse(&["lm", "--", "skills"]).unwrap();
+        assert_eq!(cli.prompt.as_deref(), Some("skills"));
+        assert!(cli.executes_prompt());
     }
 
     #[test]

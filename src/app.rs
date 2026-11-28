@@ -119,6 +119,7 @@ async fn execute_command(
             status(context.as_ref(), paths, cancellation, full).await
         }
         Command::Show { turn } => show(cwd, turn, cancellation).await,
+        Command::Skills => list_skills(cwd, paths, cancellation).await,
         Command::Sessions { all, limit } => sessions(cwd, all, limit, cancellation).await,
         Command::Switch { session_id } => {
             let context = context::discover(cwd)?.ok_or(Error::NoContext)?;
@@ -155,6 +156,33 @@ async fn execute_command(
             ))),
         },
     }
+}
+
+fn workspace_root<'a>(context: Option<&'a Context>, cwd: &'a Path) -> &'a Path {
+    context.map_or(cwd, |context| context.root.as_path())
+}
+
+async fn list_skills(
+    cwd: &Path,
+    paths: &ConfigPaths,
+    cancellation: &Cancellation,
+) -> Result<String> {
+    let context = context::discover(cwd)?;
+    let root = workspace_root(context.as_ref(), cwd);
+    let Some(skills) = lm_state::skills::prepare(paths, root, cancellation).await? else {
+        return Ok("No skills found.\n".into());
+    };
+    let catalog = skills.catalog();
+    let width = catalog
+        .iter()
+        .fold("NAME".len(), |width, skill| width.max(skill.name.len()));
+    let mut output = format!("{:<width$}  DESCRIPTION\n", "NAME");
+    for skill in catalog {
+        let clean = lm_terminal::sanitize(&skill.description);
+        let description = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+        output.push_str(&format!("{:<width$}  {description}\n", skill.name));
+    }
+    Ok(output)
 }
 
 async fn sessions(
@@ -434,7 +462,7 @@ async fn run_prompt(request: PromptRequest<'_>) -> Result<String> {
     }
     let effective = config::effective(paths, context)?;
     let selection = resolve_model(model, effective.model)?;
-    let workspace_root = context.map_or(cwd, |context| context.root.as_path());
+    let workspace_root = workspace_root(context, cwd);
     let project_prompt = load_project_prompt(workspace_root)?;
     let skills = lm_state::skills::prepare(paths, workspace_root, &cancellation).await?;
     let prepared = prepare_session(context, new, btw, &cancellation).await?;

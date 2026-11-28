@@ -17,7 +17,7 @@ use crate::{
     cancellation::Cancellation,
     error::{Error, Result},
     event::{EventSink, ProgressEvent},
-    ui::{InputAction, Ui},
+    ui::{InputAction, StdoutFormat, Ui},
 };
 
 /// Selects where interactive progress is rendered for an invocation.
@@ -111,11 +111,16 @@ where
     } else {
         (80, 24)
     };
-    let mut ui = Ui::with_markdown(
+    let stdout_format = match (stdout_is_tty, screen_mode) {
+        (false, _) => StdoutFormat::Raw,
+        (true, ScreenMode::Primary) => StdoutFormat::PlainTerminal,
+        (true, ScreenMode::Alternate) => StdoutFormat::Markdown,
+    };
+    let mut ui = Ui::with_output_format(
         io::stdout(),
         io::stderr(),
         stderr_is_tty,
-        stdout_is_tty,
+        stdout_format,
         usize::from(width),
     );
     let interactive =
