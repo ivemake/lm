@@ -136,6 +136,7 @@ async fn execute_command(
         }
         Command::Show { turn } => show(cwd, turn, cancellation).await,
         Command::Skills => list_skills(cwd, paths, cancellation).await,
+        Command::Templates => list_templates(cwd, paths, cancellation).await,
         Command::Sessions { all, limit } => sessions(cwd, all, limit, cancellation).await,
         Command::Switch { session_id } => {
             let context = context::discover(cwd)?.ok_or(Error::NoContext)?;
@@ -197,6 +198,62 @@ async fn list_skills(
         let clean = lm_terminal::sanitize(&skill.description);
         let description = clean.split_whitespace().collect::<Vec<_>>().join(" ");
         output.push_str(&format!("{:<width$}  {description}\n", skill.name));
+    }
+    Ok(output)
+}
+
+async fn list_templates(
+    cwd: &Path,
+    paths: &ConfigPaths,
+    cancellation: &Cancellation,
+) -> Result<String> {
+    let context = context::discover(cwd)?;
+    let catalog = lm_state::templates::list(paths, context.as_ref(), cancellation).await?;
+    if catalog.is_empty() {
+        return Ok("No templates found.\n".into());
+    }
+
+    fn cell(text: &str, placeholder: &str) -> String {
+        let clean = lm_terminal::sanitize(text);
+        let line = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+        if line.is_empty() {
+            placeholder.into()
+        } else {
+            line
+        }
+    }
+
+    let mut rows = vec![("NAME".into(), "ARGUMENT HINT".into(), "DESCRIPTION".into())];
+    rows.extend(catalog.into_iter().map(|(name, meta)| {
+        // Preserve spaces in callable names; escape control characters rather
+        // than letting a filename inject a row or a terminal escape sequence.
+        let name = if name.chars().any(char::is_control) {
+            format!("{name:?}")
+        } else {
+            name
+        };
+        (
+            name,
+            cell(&meta.argument_hint, "(no argument hint)"),
+            cell(&meta.description, "(no description)"),
+        )
+    }));
+    let (mut name_width, mut hint_width) = (0, 0);
+    for (name, hint, _) in &rows {
+        name_width = name_width.max(lm_terminal::display_width(name));
+        hint_width = hint_width.max(lm_terminal::display_width(hint));
+    }
+    let mut output = String::new();
+    for (name, hint, description) in rows {
+        for (value, width) in [(&name, name_width), (&hint, hint_width)] {
+            output.push_str(value);
+            output.extend(std::iter::repeat_n(
+                ' ',
+                width - lm_terminal::display_width(value) + 2,
+            ));
+        }
+        output.push_str(&description);
+        output.push('\n');
     }
     Ok(output)
 }

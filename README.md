@@ -183,7 +183,8 @@ lm --write -e low "Make this small edit"
 lm "Review this code without changing it"
 lm "Draft an implementation plan"
 
-# List the skills available to a prompt here.
+# List the templates you can run here, or the skills available to a prompt.
+lm templates
 lm skills
 
 # Print status and compact history; neither command contacts a provider.
@@ -420,6 +421,22 @@ Use the filename without `.md`, not a path. The nearest context's
 (default: `$HOME/.config/lm/templates/`). Outside a context, only the global
 location is used. A broken project template is an error, not a reason to use
 the global one. The `templates` directory and template file cannot be symlinks.
+
+Run `lm templates` to list the effective names in sorted order without running
+an agent, configuring a model, or creating a context or session:
+
+```text
+NAME    ARGUMENT HINT       DESCRIPTION
+ask     (no argument hint)  (no description)
+review  [focus]             Review staged changes
+```
+
+`argument-hint` and `description` are optional frontmatter strings. Missing or
+blank values use the placeholders above. The listing never expands or prints
+template bodies. An empty catalog prints `No templates found.` A broken winning
+template fails the command with a diagnostic on stderr and no partial table;
+a shadowed global file is not validated. Use `lm -- templates` for the literal
+prompt or `lm -t templates` to run a template of that name.
 
 Templates support [Pi substitutions](https://docs.pi.dev/latest/prompt-templates):
 `$1`, `$2`, … for individual arguments; `$@` or `$ARGUMENTS` for all arguments

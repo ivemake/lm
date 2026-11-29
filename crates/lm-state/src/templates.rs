@@ -1,14 +1,115 @@
-//! Resolve a named Markdown template into the ordinary user prompt.
-use std::{collections::BTreeMap, fs::File, io::Read, path::Path, sync::LazyLock};
+//! Discover Markdown prompt templates and expand a selected template for a run.
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::LazyLock,
+};
 
-use lm_core::{Error, Result};
+use lm_core::{Cancellation, Error, Result};
 use regex::Regex;
-use rustix::fs::{Mode, OFlags, open, openat};
-use serde::de::IgnoredAny;
+use rustix::fs::{Dir, Mode, OFlags, open, openat};
+use serde::Deserialize;
 
 use crate::{config::ConfigPaths, context::Context};
 
 const MAX_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct Metadata {
+    pub argument_hint: String,
+    pub description: String,
+}
+
+fn valid_name(name: &str) -> bool {
+    Path::new(name).file_name() == Some(name.as_ref())
+}
+
+struct TemplateDir {
+    dir: File,
+    path: PathBuf,
+}
+
+// Open scopes lazily, highest priority first. A successful named lookup must
+// not depend on any other templates or even on the health of lower scopes.
+fn directories<'a>(
+    paths: &'a ConfigPaths,
+    context: Option<&'a Context>,
+) -> Result<impl Iterator<Item = Result<TemplateDir>> + 'a> {
+    let global = paths
+        .global
+        .parent()
+        .ok_or_else(|| Error::Message("missing global config directory".into()))?;
+    Ok(context
+        .map(|c| (c.lm_dir.as_path(), true))
+        .into_iter()
+        .chain([(global, false)])
+        .filter_map(|(parent, project)| TemplateDir::open(parent, project).transpose()))
+}
+
+impl TemplateDir {
+    fn open(parent: &Path, project: bool) -> Result<Option<Self>> {
+        let path = parent.join("templates");
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        // The global config parent may link to a dotfiles directory. Neither
+        // the project parent nor a templates child may be a symlink.
+        let dir = open(
+            parent,
+            if project {
+                flags | OFlags::NOFOLLOW
+            } else {
+                flags
+            },
+            Mode::empty(),
+        )
+        .and_then(|fd| openat(fd, "templates", flags | OFlags::NOFOLLOW, Mode::empty()));
+        match dir {
+            Ok(fd) => Ok(Some(Self {
+                dir: fd.into(),
+                path,
+            })),
+            Err(rustix::io::Errno::NOENT) => Ok(None),
+            Err(e) => Err(Error::io("open template directory", path, e.into())),
+        }
+    }
+
+    fn file(&self, filename: &str) -> rustix::io::Result<File> {
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        openat(&self.dir, filename, flags, Mode::empty()).map(File::from)
+    }
+}
+
+fn load<T>(
+    file: File,
+    path: &Path,
+    select: impl FnOnce(Metadata, &str) -> std::result::Result<T, String>,
+) -> Result<T> {
+    if !file
+        .metadata()
+        .map_err(|e| Error::io("inspect", path, e))?
+        .is_file()
+    {
+        return Err(Error::Message(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    let mut text = String::new();
+    file.take(MAX_BYTES as u64 + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| Error::io("read", path, e))?;
+    if text.len() > MAX_BYTES {
+        return Err(Error::Message(format!(
+            "template {} exceeds 4 MiB",
+            path.display()
+        )));
+    }
+    parse(&text)
+        .and_then(|(metadata, body)| select(metadata, body))
+        .map_err(|e| Error::Message(format!("invalid template {}: {e}", path.display())))
+}
 
 pub fn resolve(
     paths: &ConfigPaths,
@@ -16,87 +117,92 @@ pub fn resolve(
     name: &str,
     args: &[String],
 ) -> Result<String> {
-    if Path::new(name).file_name() != Some(name.as_ref()) {
+    if !valid_name(name) {
         return Err(Error::Message(format!(
             "expected a template name, not a path: {name:?}"
         )));
     }
-    let global = paths
-        .global
-        .parent()
-        .ok_or_else(|| Error::Message("missing global config directory".into()))?;
     let filename = format!("{name}.md");
-    let scopes = context
-        .map(|c| (c.lm_dir.as_path(), true))
-        .into_iter()
-        .chain([(global, false)]);
-    for (parent, project) in scopes {
-        let path = parent.join("templates").join(&filename);
-        let file = match open_template(parent, project, &filename) {
-            Ok(file) => file,
+    for dir in directories(paths, context)? {
+        let dir = dir?;
+        let path = dir.path.join(&filename);
+        match dir.file(&filename) {
+            Ok(file) => return load(file, &path, |_, body| expand(body, args)),
             Err(rustix::io::Errno::NOENT) => continue,
-            Err(e) => return Err(Error::io("open template", &path, e.into())),
-        };
-        if !file
-            .metadata()
-            .map_err(|e| Error::io("inspect", &path, e))?
-            .is_file()
-        {
-            return Err(Error::Message(format!(
-                "{} is not a regular file",
-                path.display()
-            )));
+            Err(e) => return Err(Error::io("open template", path, e.into())),
         }
-        let mut text = String::new();
-        file.take(MAX_BYTES as u64 + 1)
-            .read_to_string(&mut text)
-            .map_err(|e| Error::io("read", &path, e))?;
-        if text.len() > MAX_BYTES {
-            return Err(Error::Message(format!(
-                "template {} exceeds 4 MiB",
-                path.display()
-            )));
-        }
-        return body(&text)
-            .and_then(|s| expand(s, args))
-            .map_err(|e| Error::Message(format!("invalid template {}: {e}", path.display())));
     }
     Err(Error::Message(format!(
         "template {name:?} not found; expected templates/{filename} in the project or global lm configuration"
     )))
 }
 
-// Pin each directory before opening its child. As with skills, the global
-// config parent can point at a dotfiles directory, but project data cannot.
-fn open_template(parent: &Path, project: bool, filename: &str) -> rustix::io::Result<File> {
-    let dir = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY;
-    let parent = open(
-        parent,
-        if project { dir | OFlags::NOFOLLOW } else { dir },
-        Mode::empty(),
-    )?;
-    let templates = openat(parent, "templates", dir | OFlags::NOFOLLOW, Mode::empty())?;
-    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
-    openat(templates, filename, flags, Mode::empty()).map(File::from)
+/// The effective catalog, ordered by the name accepted by `resolve`.
+pub async fn list(
+    paths: &ConfigPaths,
+    context: Option<&Context>,
+    cancellation: &Cancellation,
+) -> Result<BTreeMap<String, Metadata>> {
+    let paths = paths.clone();
+    let context = context.cloned();
+    let cancellation = cancellation.clone();
+    tokio::task::spawn_blocking(move || {
+        let check_cancel = || {
+            if cancellation.is_cancelled() {
+                Err(Error::Interrupted)
+            } else {
+                Ok(())
+            }
+        };
+        check_cancel()?;
+        let mut catalog = BTreeMap::new();
+        for dir in directories(&paths, context.as_ref())? {
+            let dir = dir?;
+            let list_error = |e: rustix::io::Errno| Error::io("list", &dir.path, e.into());
+            for entry in Dir::read_from(&dir.dir).map_err(list_error)? {
+                check_cancel()?;
+                let entry = entry.map_err(list_error)?;
+                let Ok(filename) = entry.file_name().to_str() else {
+                    continue;
+                };
+                let Some(name) = filename.strip_suffix(".md").filter(|name| valid_name(name))
+                else {
+                    continue;
+                };
+                if catalog.contains_key(name) {
+                    continue;
+                }
+                let path = dir.path.join(filename);
+                let file = dir
+                    .file(filename)
+                    .map_err(|e| Error::io("open template", &path, e.into()))?;
+                catalog.insert(name.to_owned(), load(file, &path, |meta, _| Ok(meta))?);
+            }
+        }
+        check_cancel()?;
+        Ok(catalog)
+    })
+    .await
+    .map_err(|e| Error::Message(format!("template listing worker failed: {e}")))?
 }
 
-fn body(text: &str) -> std::result::Result<&str, String> {
+fn parse(text: &str) -> std::result::Result<(Metadata, &str), String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let Some((opening, rest)) = text.split_once('\n') else {
-        return Ok(text);
+    let Some((_, rest)) = text
+        .split_once('\n')
+        .filter(|(opening, _)| opening.trim_end() == "---")
+    else {
+        return Ok((Metadata::default(), text));
     };
-    if opening.trim_end() != "---" {
-        return Ok(text);
-    }
     let mut offset = 0;
     for line in rest.split_inclusive('\n') {
         if line.trim_end() == "---" {
             let yaml = &rest[..offset];
-            if !yaml.trim().is_empty() {
-                serde_saphyr::from_str::<Option<BTreeMap<String, IgnoredAny>>>(yaml)
-                    .map_err(|e| format!("invalid YAML frontmatter: {e}"))?;
-            }
-            return Ok(&rest[offset + line.len()..]);
+            let options = serde_saphyr::options! { no_schema: true, strict_booleans: true };
+            let metadata = serde_saphyr::from_str_with_options::<Option<Metadata>>(yaml, options)
+                .map_err(|e| format!("invalid YAML frontmatter: {e}"))?
+                .unwrap_or_default();
+            return Ok((metadata, &rest[offset + line.len()..]));
         }
         offset += line.len();
     }
@@ -200,11 +306,74 @@ mod tests {
     fn strips_only_initial_metadata() {
         let markdown = "\r\nReview $1.\r\n---\r\n";
         let header = "---\r\ndescription: Review changes\r\nargument-hint: '[focus]'\r\n---\r\n";
-        assert_eq!(body(&format!("{header}{markdown}")).unwrap(), markdown);
-        assert_eq!(body(markdown).unwrap(), markdown);
-        assert_eq!(body("\u{feff}---\n---\nbody").unwrap(), "body");
-        assert!(body("---\ndescription: [\n---\n").is_err());
-        assert!(body("---\ndescription: Unclosed").is_err());
+        assert_eq!(parse(&format!("{header}{markdown}")).unwrap().1, markdown);
+        assert_eq!(parse(markdown).unwrap().1, markdown);
+        assert_eq!(parse("\u{feff}---\n---\nbody").unwrap().1, "body");
+        assert!(parse("---\ndescription: [\n---\n").is_err());
+        assert!(parse("---\ndescription: Unclosed").is_err());
+    }
+
+    #[tokio::test]
+    async fn listing_and_resolution_reject_the_same_invalid_winner() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = ConfigPaths {
+            global: temp.path().join("config.toml"),
+        };
+        let root = temp.path().join("templates");
+        fs::create_dir(&root).unwrap();
+        let path = root.join("bad.md");
+        let check = async || {
+            let listed = list(&paths, None, &Cancellation::new())
+                .await
+                .unwrap_err()
+                .to_string();
+            let resolved = resolve(&paths, None, "bad", &[]).unwrap_err().to_string();
+            assert_eq!(listed, resolved);
+            assert!(listed.contains(path.to_str().unwrap()), "{listed}");
+        };
+        for bytes in [
+            &b"---\ndescription: unclosed"[..],
+            b"---\nargument-hint: [x]\n---\n",
+            b"---\ndescription: true\n---\n",
+            &[0xff],
+            &vec![b'x'; MAX_BYTES + 1],
+        ] {
+            fs::write(&path, bytes).unwrap();
+            check().await;
+        }
+        fs::remove_file(&path).unwrap();
+        symlink("elsewhere", &path).unwrap();
+        check().await;
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        check().await;
+    }
+
+    #[tokio::test]
+    async fn listing_can_follow_global_config_parent_but_not_templates_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let real = temp.path().join("dotfiles");
+        let root = real.join("templates");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("demo.md"), "---\ndescription: Demo\n---\n").unwrap();
+        let link = temp.path().join("config");
+        symlink(&real, &link).unwrap();
+        let paths = ConfigPaths {
+            global: link.join("config.toml"),
+        };
+        let cancel = Cancellation::new();
+        assert_eq!(
+            list(&paths, None, &cancel).await.unwrap()["demo"].description,
+            "Demo"
+        );
+        fs::rename(&root, real.join("elsewhere")).unwrap();
+        symlink("elsewhere", &root).unwrap();
+        assert!(list(&paths, None, &cancel).await.is_err());
+        cancel.cancel();
+        assert!(matches!(
+            list(&paths, None, &cancel).await,
+            Err(Error::Interrupted)
+        ));
     }
 
     #[test]

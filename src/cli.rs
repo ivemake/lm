@@ -126,6 +126,8 @@ pub enum Command {
     },
     /// List the skills available to a prompt in this workspace.
     Skills,
+    /// List the prompt templates available from the current directory.
+    Templates,
     /// List saved sessions, most recently updated first.
     Sessions {
         /// Show every saved session.
@@ -260,6 +262,24 @@ mod tests {
         let cli = parse(&["lm", "--", "skills"]).unwrap();
         assert_eq!(cli.prompt.as_deref(), Some("skills"));
         assert!(cli.executes_prompt());
+    }
+
+    #[test]
+    fn templates_command_is_distinct_from_template_and_literal_prompts() {
+        let cli = parse(&["lm", "templates"]).unwrap();
+        assert!(matches!(cli.command, Some(super::Command::Templates)));
+        assert!(!cli.executes_prompt());
+        for arg in [
+            "extra", "--new", "--btw", "-w", "-t", "--all", "--model", "--attach",
+        ] {
+            assert!(parse(&["lm", "templates", arg]).is_err(), "{arg}");
+        }
+        for (flag, template) in [("--", false), ("-t", true)] {
+            let cli = parse(&["lm", flag, "templates"]).unwrap();
+            assert!(cli.executes_prompt());
+            assert_eq!(cli.template, template);
+            assert_eq!(cli.prompt.as_deref(), Some("templates"));
+        }
     }
 
     #[test]

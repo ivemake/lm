@@ -1285,3 +1285,74 @@ fn template_cli_resolves_xdg_and_nearest_context_from_a_subdirectory() {
     );
     assert!(!local.parent().unwrap().join("current").exists());
 }
+
+#[test]
+fn templates_lists_only_effective_metadata_from_the_nearest_context() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let project = temp.path().join("project");
+    let cwd = project.join("src");
+    let local = project.join(".lm/templates");
+    let outer = temp.path().join(".lm/templates");
+    let xdg = temp.path().join("xdg");
+    let global = xdg.join("lm/templates");
+    for dir in [&cwd, &local, &outer, &global] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(outer.join("invisible.md"), "body").unwrap();
+    std::fs::write(global.join("review.md"), [0xff]).unwrap(); // shadowed; never read
+    std::fs::write(global.join("界.md.md"), "Private body $1").unwrap();
+    std::fs::write(local.join(".md"), "not callable").unwrap();
+    std::fs::write(local.join("notes.txt"), [0xff]).unwrap();
+    let review = local.join("review.md");
+    std::fs::write(&review, "---\nargument-hint: '[対象]'\ndescription: \"Review\\n \\u001b[31mstaged\\u001b[0m changes\"\nextra: {key: value}\n---\n$1").unwrap();
+    std::fs::write(project.join(".lm/config.toml"), "[invalid toml").unwrap();
+    let list = || {
+        lm(&cwd, temp.path())
+            .env("XDG_CONFIG_HOME", &xdg)
+            .arg("templates")
+            .output()
+            .unwrap()
+    };
+    let output = list();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        concat!(
+            "NAME    ARGUMENT HINT       DESCRIPTION\n",
+            "review  [対象]              Review staged changes\n",
+            "界.md   (no argument hint)  (no description)\n",
+        )
+    );
+    std::fs::write(global.join("review.md"), "valid global fallback").unwrap();
+    std::fs::write(&review, "---\ndescription: [invalid, type]\n---\nbody").unwrap();
+    let output = list();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains(review.to_str().unwrap()));
+    assert!(!project.join(".lm/sessions").exists());
+    assert!(std::fs::symlink_metadata(project.join(".lm/current")).is_err());
+}
+
+#[test]
+fn templates_outside_a_context_lists_global_or_empty_without_creating_state() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let run = |args: &[&str]| lm(temp.path(), temp.path()).args(args).output().unwrap();
+    let output = run(&["templates"]);
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"No templates found.\n");
+    assert!(output.stderr.is_empty());
+    let global = temp.path().join(".config/lm/templates");
+    std::fs::create_dir_all(&global).unwrap();
+    std::fs::write(global.join("ask.md"), "---\ndescription: ' '\n---\n$1").unwrap();
+    let output = run(&["templates"]);
+    assert!(output.status.success());
+    assert_eq!(
+        output.stdout,
+        b"NAME  ARGUMENT HINT       DESCRIPTION\nask   (no argument hint)  (no description)\n"
+    );
+    let output = run(&["templates", "extra"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(!temp.path().join(".lm").exists());
+}
