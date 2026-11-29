@@ -1194,3 +1194,94 @@ fn broken_skills_fail_prompts_before_session_setup_but_do_not_affect_status() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("SKILL.md"));
     assert!(!outside.join(".lm").exists());
 }
+
+#[test]
+fn init_completes_a_checked_out_template_context_without_overwriting_files() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = temp.path().join(".lm");
+    std::fs::create_dir_all(dir.join("templates")).unwrap();
+    let tracked = [
+        ("templates/review.md", "Review $1."),
+        ("config.toml", "# shared config\n"),
+        (".gitignore", "/sessions/\n# project rules\n"),
+    ];
+    for (name, text) in tracked {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    let run = |arg| lm(temp.path(), temp.path()).arg(arg).output().unwrap();
+    assert!(run("init").status.success());
+    assert_eq!(std::fs::read(dir.join("config.local.toml")).unwrap(), b"");
+    std::fs::write(dir.join("config.local.toml"), "# personal settings\n").unwrap();
+    assert!(run("init").status.success());
+    for (name, text) in tracked {
+        assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), text);
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.join("config.local.toml")).unwrap(),
+        "# personal settings\n"
+    );
+    let sessions = run("sessions");
+    assert!(sessions.status.success(), "{sessions:?}");
+    assert_eq!(sessions.stdout, b"No sessions found.\n");
+}
+
+#[test]
+fn blank_template_requires_an_attachment_before_starting_a_turn() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let run = |args: &[&str]| lm(temp.path(), temp.path()).args(args).output().unwrap();
+    assert!(run(&["init"]).status.success());
+    let dir = temp.path().join(".lm/templates");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("ask.md"), "---\ndescription: Ask\n---\n $1\n").unwrap();
+
+    let blank = run(&["--new", "-m", "openai/test", "-t", "ask"]);
+    assert_eq!(blank.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&blank.stderr).contains("expanded to a blank prompt"));
+    assert!(std::fs::symlink_metadata(temp.path().join(".lm/current")).is_err());
+
+    std::fs::write(temp.path().join("input.pdf"), b"%PDF-1.7").unwrap();
+    for args in [&["-t", "ask", "-a", "input.pdf"][..], &[" "]] {
+        assert!(String::from_utf8_lossy(&run(args).stderr).contains("no model configured"));
+    }
+}
+
+#[test]
+fn template_failure_precedes_attachment_and_session_setup() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let output = lm(temp.path(), temp.path())
+        .args(["-a", "missing.pdf", "-t", "review", "stability"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("template \"review\" not found"));
+    assert!(!temp.path().join(".lm").exists());
+}
+
+#[test]
+fn template_cli_resolves_xdg_and_nearest_context_from_a_subdirectory() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let nested = temp.path().join("project/src");
+    let local = temp.path().join("project/.lm/templates");
+    let xdg = temp.path().join("xdg");
+    let global = xdg.join("lm/templates");
+    for dir in [&nested, &local, &global] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(global.join("review.md"), "Review $1.").unwrap();
+    let run = || {
+        lm(&nested, temp.path())
+            .env("XDG_CONFIG_HOME", &xdg)
+            .args(["-t", "review", "API stability"])
+            .output()
+            .unwrap()
+    };
+    assert!(String::from_utf8_lossy(&run().stderr).contains("no model configured"));
+    std::fs::write(local.join("review.md"), "---\ndescription: unclosed").unwrap();
+    let error = String::from_utf8(run().stderr).unwrap();
+    assert!(
+        error.contains("review.md") && error.contains("missing closing frontmatter"),
+        "{error}"
+    );
+    assert!(!local.parent().unwrap().join("current").exists());
+}

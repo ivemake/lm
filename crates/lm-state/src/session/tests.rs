@@ -52,7 +52,7 @@ async fn stores_deduplicates_across_sessions_and_rehydrates_attachments() {
                 .unwrap(),
         })
         .unwrap();
-    let decoded = first_guard.history().unwrap().decode().unwrap();
+    let decoded = first_guard.history().unwrap();
     let rig::completion::Message::User { content } = &decoded[0] else {
         panic!("expected user message")
     };
@@ -154,8 +154,135 @@ fn next_turn() -> Turn {
     }
 }
 
+fn read_result(id: &str, content: Vec<ToolResultContent>) -> UserContent {
+    use rig::message::{CallId, ToolName};
+    UserContent::tool_result(
+        CallId::from_wire(id),
+        ToolName::new("read").unwrap(),
+        content,
+    )
+}
+
 #[tokio::test]
-async fn supports_only_the_current_session_schema() {
+async fn stores_and_restores_two_images_in_their_original_tool_results() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let context = context::initialize(temp.path()).unwrap();
+    let cancel = Cancellation::new();
+    let session = create_current(&context, &cancel).await.unwrap();
+    let guard = session.lock_exclusive(&cancel).await.unwrap();
+    let expected = vec![Message::User {
+        content: [("first", "aGVsbG8="), ("second", "d29ybGQ=")]
+            .into_iter()
+            .map(|(id, data)| {
+                read_result(
+                    id,
+                    vec![
+                        ToolResultContent::json(serde_json::json!({"source": id})),
+                        ToolResultContent::image_base64(data, Some(ImageMediaType::PNG), None),
+                    ],
+                )
+            })
+            .collect(),
+    }];
+    guard
+        .append(Turn {
+            messages: guard.store_messages(expected.clone()).unwrap(),
+            ..next_turn()
+        })
+        .unwrap();
+    let log = std::fs::read_to_string(&session.log_path).unwrap();
+    assert_eq!(log.matches(TOOL_IMAGE_MARKER).count(), 2);
+    assert!(!log.contains("aGVsbG8=") && !log.contains("d29ybGQ="));
+    assert_eq!(guard.history().unwrap(), expected);
+}
+
+fn replay_error(content: Vec<ToolResultContent>) -> Error {
+    let temp = tempfile::tempdir().unwrap();
+    let turn = Turn {
+        messages: StoredHistory::encode(vec![Message::User {
+            content: vec![read_result("call", content)],
+        }])
+        .unwrap(),
+        ..next_turn()
+    };
+    session_history(temp.path(), temp.path(), &[turn]).unwrap_err()
+}
+
+#[test]
+fn replay_rejects_inline_tool_images() {
+    let image = ToolResultContent::image_base64("aGVsbG8=", Some(ImageMediaType::PNG), None);
+    assert!(
+        matches!(replay_error(vec![image]), Error::InvalidSession { message, .. } if message.contains("inline tool image"))
+    );
+}
+
+#[test]
+fn replay_rejects_malformed_tool_image_references() {
+    let block = ToolResultContent::json(serde_json::json!({"$lm": TOOL_IMAGE_MARKER}));
+    assert!(
+        matches!(replay_error(vec![block]), Error::InvalidSession { message, .. } if message.contains("invalid tool image reference"))
+    );
+}
+
+#[test]
+fn replay_checks_image_limits_before_opening_files() {
+    let placeholder = |size| {
+        let reference = AttachmentRef {
+            path: "unused".into(),
+            media_type: "image/png".into(),
+            size,
+            blake3: String::new(),
+        };
+        ToolResultContent::json(
+            serde_json::json!({"$lm": TOOL_IMAGE_MARKER, "attachment": reference}),
+        )
+    };
+    let limit = MAX_READ_IMAGE_BYTES as u64;
+    for blocks in [vec![placeholder(limit + 1)], vec![placeholder(limit); 4]] {
+        assert!(
+            matches!(replay_error(blocks), Error::InvalidSession { message, .. } if message.contains("size limit"))
+        );
+    }
+}
+
+#[test]
+fn tool_image_limit_does_not_apply_to_prompt_attachments() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("attachments");
+    let size = MAX_READ_IMAGE_BYTES + 1;
+    let attachment = PreparedAttachment::from_bytes(AttachmentFormat::Png, vec![0; size]);
+    let turn = Turn {
+        attachments: vec![store_attachment(&dir, &attachment).unwrap()],
+        ..next_turn()
+    };
+    let history = session_history(temp.path(), &dir, &[turn]).unwrap();
+    let image = history[0].images().next().unwrap();
+    assert!(
+        matches!(&image.data, DocumentSourceKind::Base64(data) if data.len() == size.div_ceil(3) * 4)
+    );
+}
+
+#[test]
+fn rejects_a_stored_file_that_outgrew_its_reference() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("attachments");
+    let image = PreparedAttachment::from_bytes(AttachmentFormat::Jpeg, vec![0xff, 0xd8, 0xff]);
+    let reference = store_attachment(&dir, &image).unwrap();
+    assert!(reference.path.ends_with(".jpeg"));
+    let path = temp.path().join(&reference.path);
+    OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_len(MAX_READ_IMAGE_BYTES as u64 + 1)
+        .unwrap();
+    let error = load_attachment(temp.path(), &dir, &reference).unwrap_err();
+    assert!(error.to_string().contains("logged size"));
+    assert!(store_attachment(&dir, &image).is_err());
+}
+
+#[tokio::test]
+async fn supports_current_and_previous_session_schemas() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let context = context::initialize(temp.path()).unwrap();
     let cancellation = Cancellation::new();
@@ -163,9 +290,20 @@ async fn supports_only_the_current_session_schema() {
     let guard = session.lock_exclusive(&cancellation).await.unwrap();
 
     guard.append(next_turn()).unwrap();
-    let current = std::fs::read_to_string(&session.log_path).unwrap();
+    let mut current = std::fs::read_to_string(&session.log_path).unwrap();
     assert!(current.contains(&format!("\"version\":{SCHEMA_VERSION}")));
     assert_eq!(guard.load().unwrap().turns.len(), 1);
+
+    let previous = current.replacen(
+        &format!("\"version\":{SCHEMA_VERSION}"),
+        &format!("\"version\":{PREVIOUS_SCHEMA_VERSION}"),
+        1,
+    );
+    std::fs::write(&session.log_path, previous).unwrap();
+    assert_eq!(guard.load().unwrap().turns.len(), 1);
+    guard.append(next_turn()).unwrap();
+    current = std::fs::read_to_string(&session.log_path).unwrap();
+    assert!(current.contains(&format!("\"version\":{SCHEMA_VERSION}")));
 
     for version in [1, 2, 3, 4, 999] {
         let unsupported = current.replacen(

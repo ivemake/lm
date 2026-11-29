@@ -4,12 +4,24 @@ use rig::schemars::JsonSchema;
 use serde::Deserialize;
 
 use lm_core::EditSnapshot;
+use lm_state::session::{AttachmentFormat, MAX_READ_IMAGE_BYTES};
+use rig::message::ImageMediaType;
 
 use crate::sandbox::SandboxTurn;
 
 const MAX_READ_LINES: usize = 2_000;
 const MAX_READ_BYTES: usize = 50 * 1024;
 const MAX_EDIT_BYTES: u64 = 32 * 1024 * 1024;
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum ReadOutput {
+    Text(String),
+    Image {
+        bytes: Vec<u8>,
+        media_type: ImageMediaType,
+        path: String,
+    },
+}
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[schemars(crate = "rig::schemars", deny_unknown_fields)]
@@ -47,7 +59,11 @@ pub struct EditArgs {
     pub new_text: String,
 }
 
-pub async fn read(sandbox: &SandboxTurn, args: ReadArgs) -> std::result::Result<String, String> {
+pub(crate) async fn read(
+    sandbox: &SandboxTurn,
+    args: ReadArgs,
+    remaining_image_bytes: usize,
+) -> std::result::Result<ReadOutput, String> {
     if args.offset == 0 {
         return Err("offset must be at least 1".into());
     }
@@ -61,14 +77,53 @@ pub async fn read(sandbox: &SandboxTurn, args: ReadArgs) -> std::result::Result<
         .await
         .map_err(|error| format!("inspect {}: {error}", path.display()))?;
     if !metadata.is_file {
-        return Err(format!("{} is not a regular text file", path.display()));
+        return Err(format!("{} is not a regular file", path.display()));
     }
+
+    if let Some(format) = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .and_then(AttachmentFormat::from_extension)
+    {
+        let image_type = format
+            .image_type()
+            .ok_or("PDF files are not supported by read; use --attach for host files")?;
+        if args.offset != default_offset() || args.limit != default_limit() {
+            return Err("offset and limit apply only to text files".into());
+        }
+        if metadata.size > MAX_READ_IMAGE_BYTES as u64 {
+            return Err(format!(
+                "{} is too large to read as an image (maximum 10 MiB)",
+                path.display()
+            ));
+        }
+        if metadata.size > remaining_image_bytes as u64 {
+            return Err(super::IMAGE_BUDGET_ERROR.into());
+        }
+        let bytes = sandbox
+            .read_bytes_limited(&path, MAX_READ_IMAGE_BYTES.min(remaining_image_bytes))
+            .await
+            .map_err(|error| format!("read {}: {error}", path.display()))?;
+        if ImageMediaType::sniff(&bytes).as_ref() != Some(&image_type) {
+            return Err(format!(
+                "{} does not have a {} signature",
+                path.display(),
+                format.mime()
+            ));
+        }
+        return Ok(ReadOutput::Image {
+            bytes,
+            media_type: image_type,
+            path: args.path,
+        });
+    }
+
     let mut collector = ReadCollector::new(args.offset, args.limit.min(MAX_READ_LINES));
     sandbox
         .read_chunks(&path, |chunk| collector.consume(chunk))
         .await
         .map_err(|error| format!("read {}: {error}", path.display()))?;
-    collector.finish(&path)
+    collector.finish(&path).map(ReadOutput::Text)
 }
 
 struct ReadCollector {
@@ -356,12 +411,101 @@ mod tests {
                 offset: 1,
                 limit: 1,
             },
+            MAX_READ_IMAGE_BYTES,
         )
         .await
         .unwrap();
+        let ReadOutput::Text(result) = result else {
+            panic!("expected text")
+        };
         assert!(result.len() < MAX_READ_BYTES + 100);
         assert!(result.contains("truncated within line 1"));
         assert!(!result.contains("continue with offset"));
+    }
+
+    #[tokio::test]
+    async fn image_reads_are_bounded_and_do_not_accept_line_ranges() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        std::fs::write(temp.path().join("image.WeBp"), b"RIFF\x04\0\0\0WEBP").unwrap();
+        let oversized = std::fs::File::create(temp.path().join("large.png")).unwrap();
+        oversized.set_len(MAX_READ_IMAGE_BYTES as u64 + 1).unwrap();
+        let sandbox = SandboxTurn::for_test_with_allow_writes(temp.path(), true);
+
+        let output = read(
+            &sandbox,
+            ReadArgs {
+                path: "image.WeBp".into(),
+                offset: 1,
+                limit: MAX_READ_LINES,
+            },
+            MAX_READ_IMAGE_BYTES,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            output,
+            ReadOutput::Image {
+                bytes,
+                media_type: ImageMediaType::WEBP,
+                ..
+            } if bytes == b"RIFF\x04\0\0\0WEBP"
+        ));
+
+        let ranged = read(
+            &sandbox,
+            ReadArgs {
+                path: "image.WeBp".into(),
+                offset: 2,
+                limit: 1,
+            },
+            MAX_READ_IMAGE_BYTES,
+        )
+        .await
+        .unwrap_err();
+        assert!(ranged.contains("only to text"));
+        let too_large = read(
+            &sandbox,
+            ReadArgs {
+                path: "large.png".into(),
+                offset: 1,
+                limit: MAX_READ_LINES,
+            },
+            MAX_READ_IMAGE_BYTES,
+        )
+        .await
+        .unwrap_err();
+        assert!(too_large.contains("maximum 10 MiB"));
+    }
+
+    #[tokio::test]
+    async fn image_reads_check_the_remaining_budget_and_file_signature() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let sandbox = SandboxTurn::for_test(temp.path());
+        let path = temp.path().join("image.png");
+        let args = ReadArgs {
+            path: "image.png".into(),
+            offset: 1,
+            limit: MAX_READ_LINES,
+        };
+        for bytes in [
+            b"version https://git-lfs.github.com/spec/v1".as_slice(),
+            b"GIF89a",
+        ] {
+            std::fs::write(&path, bytes).unwrap();
+            // The size check wins before even attempting to inspect the signature.
+            assert_eq!(
+                read(&sandbox, args.clone(), bytes.len() - 1)
+                    .await
+                    .unwrap_err(),
+                super::super::IMAGE_BUDGET_ERROR
+            );
+            assert!(
+                read(&sandbox, args.clone(), bytes.len())
+                    .await
+                    .unwrap_err()
+                    .contains("image/png signature")
+            );
+        }
     }
 
     #[tokio::test]
@@ -376,10 +520,14 @@ mod tests {
                 offset: 2,
                 limit: 1,
             },
+            MAX_READ_IMAGE_BYTES,
         )
         .await
         .unwrap();
-        assert_eq!(result, "b\n[truncated; continue with offset 3]");
+        assert!(matches!(
+            result,
+            ReadOutput::Text(text) if text == "b\n[truncated; continue with offset 3]"
+        ));
     }
 
     #[cfg(unix)]
@@ -497,11 +645,12 @@ mod tests {
                     path: "link".into(),
                     offset: 1,
                     limit: 1,
-                }
+                },
+                MAX_READ_IMAGE_BYTES,
             )
             .await
             .unwrap(),
-            "edited"
+            ReadOutput::Text("edited".into())
         );
     }
 

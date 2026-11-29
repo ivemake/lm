@@ -4,7 +4,7 @@ use std::{
 };
 
 use lm_core::{EventSink, Outcome, ProgressEvent};
-use rig::tool::ToolResult;
+use rig::{message::ToolResultContent, tool::ToolResult};
 use rig_agent::agent::{
     AgentHook, CompletionCallAction, CompletionCallEvent, DispatchAction, DispatchEvent,
     HookContext, InvalidToolCallAction, InvalidToolCallContext, OutcomeAction, OutcomeEvent,
@@ -85,7 +85,13 @@ impl AgentHook for ProgressHook {
                 name: name.to_owned(),
                 internal_call_id: self.calls.progress_id(call_id),
                 args: args.to_owned(),
-                result: result.output().render(),
+                result: match result.output().as_content() {
+                    [
+                        ToolResultContent::Text(description),
+                        ToolResultContent::Image(_),
+                    ] => description.text.clone(),
+                    _ => result.output().render(),
+                },
                 outcome: classify(result),
             });
         }

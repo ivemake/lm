@@ -1,30 +1,54 @@
 pub mod bash;
 pub mod files;
 
-use rig::tool::{Tool, ToolContext, ToolExecutionError};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use lm_state::session::MAX_READ_IMAGES_BYTES;
+use rig::{
+    message::{MimeType, ToolResultContent},
+    tool::{Tool, ToolContext, ToolExecutionError, ToolOutput},
+};
 use rig_agent::tool::ToolSet;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use self::{
     bash::{BashArgs, run as run_bash},
-    files::{EditArgs, ReadArgs, WriteArgs},
+    files::{EditArgs, ReadArgs, ReadOutput, WriteArgs},
 };
 use lm_core::{EventSink, ProgressEvent};
 
 use crate::sandbox::SandboxTurn;
 
+const IMAGE_BUDGET_ERROR: &str = "image reads exceed the 32 MiB limit for this agent turn";
+
 #[derive(Clone)]
 struct ReadTool {
     sandbox: SandboxTurn,
+    image_bytes: Arc<AtomicUsize>,
+}
+
+impl ReadTool {
+    fn charge_image(&self, bytes: usize) -> Result<(), ToolExecutionError> {
+        self.image_bytes
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(bytes)
+                    .filter(|total| *total <= MAX_READ_IMAGES_BYTES)
+            })
+            .map(|_| ())
+            .map_err(|_| ToolExecutionError::other(IMAGE_BUDGET_ERROR))
+    }
 }
 
 impl Tool for ReadTool {
     const NAME: &'static str = "read";
     type Error = ToolExecutionError;
     type Args = ReadArgs;
-    type Output = String;
+    type Output = ToolOutput;
 
     fn description(&self) -> String {
-        "Read a UTF-8 text file. Paths are resolved from the invocation directory. Supports one-based line offsets and bounded output.".into()
+        "Read a bounded UTF-8 text file or inspect a PNG, JPEG, GIF, or WebP image. Paths are resolved from the invocation directory. Text reads support one-based line offsets.".into()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -36,9 +60,28 @@ impl Tool for ReadTool {
         _: &mut ToolContext,
         args: Self::Args,
     ) -> Result<Self::Output, Self::Error> {
-        files::read(&self.sandbox, args)
+        let remaining = MAX_READ_IMAGES_BYTES - self.image_bytes.load(Ordering::Relaxed);
+        match files::read(&self.sandbox, args, remaining)
             .await
-            .map_err(ToolExecutionError::other)
+            .map_err(ToolExecutionError::other)?
+        {
+            ReadOutput::Text(text) => Ok(ToolOutput::text(text)),
+            ReadOutput::Image {
+                bytes,
+                media_type,
+                path,
+            } => {
+                self.charge_image(bytes.len())?;
+                let description = format!(
+                    "{path} — {}, {} bytes",
+                    media_type.to_mime_type(),
+                    bytes.len()
+                );
+                let image =
+                    ToolResultContent::image_base64(STANDARD.encode(bytes), Some(media_type), None);
+                ToolOutput::content(vec![ToolResultContent::text(description), image])
+            }
+        }
     }
 }
 
@@ -140,6 +183,7 @@ pub fn default_tools(sandbox: SandboxTurn, events: EventSink) -> ToolSet {
     let mut tools = ToolSet::default();
     tools.add_tool(ReadTool {
         sandbox: sandbox.clone(),
+        image_bytes: Arc::new(AtomicUsize::new(0)),
     });
     tools.add_tool(WriteTool {
         sandbox: sandbox.clone(),
@@ -208,6 +252,18 @@ mod tests {
             assert_eq!(property["minimum"].as_f64(), Some(1.0));
             assert_eq!(property["maximum"].as_f64(), maximum);
         }
+    }
+
+    #[test]
+    fn image_budget_is_shared_by_read_tool_clones() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let tool = ReadTool {
+            sandbox: SandboxTurn::for_test(temp.path()),
+            image_bytes: Arc::new(AtomicUsize::new(0)),
+        };
+        let clone = tool.clone();
+        tool.charge_image(MAX_READ_IMAGES_BYTES).unwrap();
+        assert!(clone.charge_image(1).is_err());
     }
 
     #[test]

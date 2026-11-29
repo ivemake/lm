@@ -1,10 +1,11 @@
-use rig::completion::Message;
+pub use rig::message::Message;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use lm_core::error::{Error, Result};
 
-pub(crate) const SCHEMA_VERSION: u32 = 5;
+pub(crate) const SCHEMA_VERSION: u32 = 6;
+pub(crate) const PREVIOUS_SCHEMA_VERSION: u32 = 5;
 
 /// Report non-null values that decoding and re-encoding failed to preserve.
 /// Rig intentionally tolerates unknown fields, but persisted history must not
@@ -62,10 +63,6 @@ pub struct StoredHistory(Vec<Value>);
 impl StoredHistory {
     pub fn from_values(values: Vec<Value>) -> Self {
         Self(values)
-    }
-
-    pub fn extend(&mut self, other: &Self) {
-        self.0.extend(other.0.iter().cloned());
     }
 
     pub fn decode(&self) -> Result<Vec<Message>> {

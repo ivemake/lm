@@ -2787,6 +2787,7 @@ dependencies = [
  "chrono",
  "libc",
  "lm-core",
+ "regex",
  "rig-core",
  "rustix",
  "serde",

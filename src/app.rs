@@ -10,7 +10,7 @@ use lm_runtime::{self as agent, AgentRequest};
 use lm_state::{
     config::{self, ConfigPaths, ModelSelection},
     context::{self, Context},
-    history::StoredHistory,
+    history::Message,
     session::{self, PreparedAttachment, SessionWriteGuard, Turn},
 };
 
@@ -61,6 +61,22 @@ pub async fn execute(
             status(context.as_ref(), paths, &cancellation, false).await
         }
         Some(prompt) => {
+            let prompt = if cli.template {
+                let expanded = lm_state::templates::resolve(
+                    paths,
+                    context.as_ref(),
+                    &prompt,
+                    &cli.template_args,
+                )?;
+                if expanded.trim().is_empty() && cli.attachments.is_empty() {
+                    return Err(Error::Message(format!(
+                        "template {prompt:?} expanded to a blank prompt and no attachments were supplied"
+                    )));
+                }
+                expanded
+            } else {
+                prompt
+            };
             let attachments = cli
                 .attachments
                 .iter()
@@ -402,7 +418,7 @@ enum SessionMode {
 struct PreparedSession {
     mode: SessionMode,
     guard: Option<SessionWriteGuard>,
-    history: StoredHistory,
+    history: Vec<Message>,
 }
 
 struct PromptRequest<'a> {
@@ -493,6 +509,7 @@ async fn run_prompt(request: PromptRequest<'_>) -> Result<String> {
             .guard
             .expect("persist mode owns an exclusive session guard");
         let attachment_refs = guard.store_attachments(attachments)?;
+        let messages = guard.store_messages(outcome.messages)?;
         guard.append(Turn {
             started_at,
             completed_at: session::now(),
@@ -501,7 +518,7 @@ async fn run_prompt(request: PromptRequest<'_>) -> Result<String> {
             prompt: prompt.to_owned(),
             attachments: attachment_refs,
             response: outcome.output.clone(),
-            messages: outcome.messages,
+            messages,
         })?;
     }
     Ok(outcome.output)
@@ -517,7 +534,7 @@ async fn prepare_session(
         return Ok(PreparedSession {
             mode: SessionMode::Ephemeral,
             guard: None,
-            history: StoredHistory::default(),
+            history: Vec::new(),
         });
     };
     if btw {
@@ -559,7 +576,7 @@ mod tests {
             prompt: prompt.into(),
             attachments: Vec::new(),
             response: response.into(),
-            messages: StoredHistory::default(),
+            messages: Default::default(),
         }
     }
 

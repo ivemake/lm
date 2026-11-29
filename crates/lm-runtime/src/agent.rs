@@ -24,7 +24,6 @@ use lm_core::{
 };
 use lm_state::{
     config::{EffectiveSandboxConfig, Provider},
-    history::StoredHistory,
     skills::PreparedSkills,
 };
 
@@ -57,7 +56,7 @@ pub struct AgentRequest<'a> {
     pub allow_writes: bool,
     pub ports: &'a [PortMapping],
     pub remote_ports: &'a [RemotePortMapping],
-    pub history: StoredHistory,
+    pub history: Vec<Message>,
     pub project_prompt: Option<&'a str>,
     pub skills: Option<PreparedSkills>,
     pub prompt: &'a str,
@@ -69,7 +68,7 @@ pub struct AgentRequest<'a> {
 #[derive(Debug)]
 pub struct AgentOutcome {
     pub output: String,
-    pub messages: StoredHistory,
+    pub messages: Vec<Message>,
 }
 
 struct InvocationPrompt<'a> {
@@ -83,7 +82,6 @@ struct InvocationPrompt<'a> {
 /// Own one complete agent invocation, including sandbox cancellation and
 /// shutdown. Every exit after sandbox creation passes through cleanup.
 pub async fn run(request: AgentRequest<'_>) -> Result<AgentOutcome> {
-    let history = request.history.decode()?;
     let catalog = request.skills.as_ref().map(skill_context);
     let sandbox = tokio::select! {
         result = SandboxTurn::start_with_forwards(request.sandbox, request.workspace_root, request.cwd, request.allow_writes, request.ports, request.remote_ports, request.skills) => result?,
@@ -96,7 +94,7 @@ pub async fn run(request: AgentRequest<'_>) -> Result<AgentOutcome> {
         sandbox.clone(),
         request.effort,
         InvocationPrompt {
-            history,
+            history: request.history,
             project: request.project_prompt,
             skill_catalog: catalog.as_deref(),
             user: request.prompt,
@@ -257,10 +255,7 @@ async fn run_with_model(
         })?;
         *first = Message::user(prompt);
     }
-    Ok(AgentOutcome {
-        output,
-        messages: StoredHistory::encode(messages)?,
-    })
+    Ok(AgentOutcome { output, messages })
 }
 
 #[cfg(test)]
@@ -357,7 +352,7 @@ mod tests {
                     .contains("Follow the repository rules.")
         }));
         assert!(!preamble(false).contains("Follow the repository rules."));
-        assert!(!outcome.messages.values().is_empty());
+        assert!(!outcome.messages.is_empty());
         let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
         assert_eq!(
             events
@@ -408,7 +403,7 @@ mod tests {
             })
             .collect();
         assert_eq!(delays, [1, 2, 1]);
-        let stored_messages = serde_json::to_string(&outcome.messages.values()).unwrap();
+        let stored_messages = serde_json::to_string(&outcome.messages).unwrap();
         assert!(!stored_messages.contains("failed-call"));
         assert!(!stored_messages.contains("Follow the repository rules."));
     }
@@ -473,7 +468,7 @@ mod tests {
         );
         assert!(!first.contains("BODY_MARKER"));
         assert!(history(1).contains("BODY_MARKER"));
-        let saved = serde_json::to_string(&outcome.messages.values()).unwrap();
+        let saved = serde_json::to_string(&outcome.messages).unwrap();
         assert!(saved.contains("BODY_MARKER")); // a normal read tool result
         assert!(!saved.contains("/skills/demo/SKILL.md") && !saved.contains("PROJECT_MARKER"));
     }
@@ -531,6 +526,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_returns_images_as_native_tool_content() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use rig::message::{DocumentSourceKind, ToolResultContent};
+
+        const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==";
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        std::fs::write(
+            temp.path().join("pixel.PNG"),
+            STANDARD.decode(PIXEL).unwrap(),
+        )
+        .unwrap();
+        let model = MockCompletionModel::from_stream_turns([
+            vec![
+                MockStreamEvent::tool_call(
+                    "call-1",
+                    "read",
+                    serde_json::json!({"path": "pixel.PNG"}),
+                ),
+                MockStreamEvent::final_response_with_total_tokens(0),
+            ],
+            vec![
+                MockStreamEvent::text("Done."),
+                MockStreamEvent::final_response_with_total_tokens(0),
+            ],
+        ]);
+        let request_log = model.clone();
+        let (progress, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = run_with_model(
+            model,
+            SandboxTurn::for_test(temp.path()),
+            None,
+            InvocationPrompt {
+                history: Vec::new(),
+                project: None,
+                skill_catalog: None,
+                user: "Inspect it",
+                attachments: &[],
+            },
+            EventSink::new(progress),
+        )
+        .await
+        .unwrap();
+
+        assert!(outcome.messages.iter().flat_map(Message::images).any(
+            |image| matches!(&image.data, DocumentSourceKind::Base64(value) if value == PIXEL)
+        ));
+        let progress = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                ProgressEvent::ToolResult { result, .. } => Some(result),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(progress, ["pixel.PNG — image/png, 67 bytes"]);
+
+        let requests = request_log.requests();
+        let Message::User { content } = &**requests[1].chat_history.last().unwrap() else {
+            panic!("expected tool-result user message")
+        };
+        let UserContent::ToolResult(result) = &content[0] else {
+            panic!("expected tool result")
+        };
+        assert!(matches!(
+            &result.content[1],
+            ToolResultContent::Image(image)
+                if matches!(&image.data, DocumentSourceKind::Base64(value) if value == PIXEL)
+        ));
+    }
+
+    #[tokio::test]
     async fn sends_attachments_as_media_without_persisting_their_bytes() {
         use rig::message::{DocumentSourceKind, UserContent};
 
@@ -572,12 +636,9 @@ mod tests {
             UserContent::Image(image)
                 if matches!(&image.data, DocumentSourceKind::Base64(value) if value == "YmluYXJ5LWltYWdlLWRhdGE=")
         ));
-        let stored = serde_json::to_string(&outcome.messages.values()).unwrap();
+        let stored = serde_json::to_string(&outcome.messages).unwrap();
         assert!(!stored.contains("YmluYXJ5LWltYWdlLWRhdGE"));
-        assert_eq!(
-            outcome.messages.decode().unwrap()[0],
-            Message::user("Describe the image")
-        );
+        assert_eq!(outcome.messages[0], Message::user("Describe the image"));
     }
 
     #[tokio::test]

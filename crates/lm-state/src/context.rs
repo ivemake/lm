@@ -1,4 +1,14 @@
-use std::path::{Path, PathBuf};
+use std::{
+    fs::File,
+    io::{self, Write},
+    os::fd::{AsFd, OwnedFd},
+    path::{Path, PathBuf},
+};
+
+use rustix::{
+    fs::{AtFlags, CWD, FileType, Mode, OFlags, mkdirat, openat, statat},
+    io::Errno,
+};
 
 use lm_core::error::{Error, Result};
 
@@ -59,60 +69,47 @@ pub fn discover(start: &Path) -> Result<Option<Context>> {
 
 pub fn initialize(root: &Path) -> Result<Context> {
     let context = Context::at(root.to_path_buf());
-    match std::fs::symlink_metadata(&context.lm_dir) {
-        Ok(_) => {
-            return Err(Error::Message(format!(
-                "{} already exists",
-                context.lm_dir.display()
-            )));
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(Error::io("inspect", &context.lm_dir, error)),
-    }
-
-    std::fs::create_dir(&context.lm_dir)
-        .map_err(|error| Error::io("create", &context.lm_dir, error))?;
-    if let Err(error) = std::fs::create_dir(context.sessions_dir()) {
-        let _ = std::fs::remove_dir(&context.lm_dir);
-        return Err(Error::io("create", context.sessions_dir(), error));
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&context.lm_dir, std::fs::Permissions::from_mode(0o700))
-            .map_err(|error| Error::io("set permissions on", &context.lm_dir, error))?;
-        std::fs::set_permissions(
-            context.sessions_dir(),
-            std::fs::Permissions::from_mode(0o700),
-        )
-        .map_err(|error| Error::io("set permissions on", context.sessions_dir(), error))?;
-    }
-
-    std::fs::write(context.config_path(), b"")
-        .map_err(|error| Error::io("write", context.config_path(), error))?;
-    std::fs::write(context.local_config_path(), b"")
-        .map_err(|error| Error::io("write", context.local_config_path(), error))?;
-    let gitignore_path = context.lm_dir.join(".gitignore");
-    std::fs::write(&gitignore_path, GITIGNORE)
-        .map_err(|error| Error::io("write", &gitignore_path, error))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(
-            context.config_path(),
-            std::fs::Permissions::from_mode(0o600),
-        )
-        .map_err(|error| Error::io("set permissions on", context.config_path(), error))?;
-        std::fs::set_permissions(
-            context.local_config_path(),
-            std::fs::Permissions::from_mode(0o600),
-        )
-        .map_err(|error| Error::io("set permissions on", context.local_config_path(), error))?;
-        std::fs::set_permissions(&gitignore_path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|error| Error::io("set permissions on", &gitignore_path, error))?;
+    let dir = ensure_directory(CWD, &context.lm_dir)
+        .map_err(|e| Error::io("initialize directory", &context.lm_dir, e.into()))?;
+    ensure_directory(&dir, Path::new("sessions"))
+        .map_err(|e| Error::io("initialize directory", context.sessions_dir(), e.into()))?;
+    for (name, contents) in [
+        ("config.toml", ""),
+        ("config.local.toml", ""),
+        (".gitignore", GITIGNORE),
+    ] {
+        create_missing_file(&dir, name, contents)
+            .map_err(|e| Error::io("initialize file", context.lm_dir.join(name), e))?;
     }
     Ok(context)
+}
+
+// Pin the real directory so child creation never follows a replaced `.lm` path.
+fn ensure_directory(parent: impl AsFd, path: &Path) -> rustix::io::Result<OwnedFd> {
+    match mkdirat(&parent, path, Mode::RWXU) {
+        Ok(()) | Err(Errno::EXIST) => openat(
+            parent,
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ),
+        Err(e) => Err(e),
+    }
+}
+
+fn create_missing_file(dir: impl AsFd, name: &str, contents: &str) -> io::Result<()> {
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+    match openat(&dir, name, flags, Mode::RUSR | Mode::WUSR) {
+        Ok(fd) => File::from(fd).write_all(contents.as_bytes()),
+        Err(Errno::EXIST) => {
+            let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+                return Err(io::Error::other("expected a regular file"));
+            }
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 #[cfg(test)]
@@ -185,6 +182,29 @@ mod tests {
                 & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn init_does_not_follow_existing_symlinks() {
+        use std::{fs, os::unix::fs::symlink};
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join(".lm");
+        let outside = tempfile::tempdir().unwrap();
+        symlink(outside.path(), &dir).unwrap();
+        assert!(initialize(temp.path()).is_err());
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+
+        fs::remove_file(&dir).unwrap();
+        fs::create_dir(&dir).unwrap();
+        symlink(outside.path(), dir.join("sessions")).unwrap();
+        assert!(initialize(temp.path()).is_err());
+        fs::remove_file(dir.join("sessions")).unwrap();
+        let file = outside.path().join("private");
+        fs::write(&file, "unchanged").unwrap();
+        symlink(&file, dir.join("config.toml")).unwrap();
+        assert!(initialize(temp.path()).is_err());
+        assert_eq!(fs::read_to_string(file).unwrap(), "unchanged");
     }
 
     #[test]

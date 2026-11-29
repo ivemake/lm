@@ -88,9 +88,17 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Command>,
 
-    /// Prompt to send. Quote prompts containing spaces.
+    /// Interpret PROMPT as a named template and expand it with ARGs.
+    #[arg(short = 't', long = "template", requires = "prompt")]
+    pub template: bool,
+
+    /// Literal prompt (quote prompts containing spaces), or template name with -t.
     #[arg(value_name = "PROMPT")]
     pub prompt: Option<String>,
+
+    /// Positional arguments for the selected template.
+    #[arg(value_name = "ARG", requires = "template")]
+    pub template_args: Vec<String>,
 }
 
 impl Cli {
@@ -102,7 +110,7 @@ impl Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Initialize an lm context in the current directory.
+    /// Initialize a context in the current directory, preserving existing files.
     Init,
     /// Print the current session metadata and saved chat history.
     History {
@@ -192,6 +200,28 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
         Cli::try_parse_from(args)
+    }
+
+    #[test]
+    fn template_invocations_share_prompt_flags_but_not_literal_parsing() {
+        let cli = parse(&["lm", "--btw", "--template", "history"]).unwrap();
+        assert!(cli.template && cli.executes_prompt() && cli.template_args.is_empty());
+        assert_eq!(cli.prompt.as_deref(), Some("history"));
+        let cli = parse(&["lm", "-t", "review", "API stability", "-w", "--", "-x"]).unwrap();
+        assert!(cli.template && cli.allow_writes);
+        assert_eq!(cli.template_args, ["API stability", "-x"]);
+        for args in [
+            vec!["lm", "-t"],
+            vec!["lm", "-p", "review"],
+            vec!["lm", "--prompt-template", "review"],
+            vec!["lm", "review", "stability"],
+            vec!["lm", "history", "-t", "review"],
+        ] {
+            assert!(parse(&args).is_err(), "{args:?}");
+        }
+        let literal = parse(&["lm", "--", "-t"]).unwrap();
+        assert!(!literal.template);
+        assert_eq!(literal.prompt.as_deref(), Some("-t"));
     }
 
     #[test]

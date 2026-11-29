@@ -393,6 +393,45 @@ fresh once per invocation, so edits apply to the next prompt. A missing file is
 ignored; other read errors fail the invocation before a session or sandbox is
 created. Status and administrative commands do not read it.
 
+### Templates
+
+`lm -t NAME [ARG...]` (or `lm --template NAME [ARG...]`) sends a named
+Markdown template as the user prompt. For project templates, run `lm init` at
+the project root first, including after a fresh checkout. It creates missing
+local state without replacing existing files. For example, save this as
+`.lm/templates/review.md`:
+
+```markdown
+---
+description: Review staged changes
+argument-hint: "[focus]"
+---
+Review the staged changes for ${1:-correctness}.
+```
+
+```sh
+lm -t review                   # Review the staged changes for correctness.
+lm -t review stability         # Review the staged changes for stability.
+lm --btw -t review "API stability"
+```
+
+Use the filename without `.md`, not a path. The nearest context's
+`.lm/templates/` takes precedence over `$XDG_CONFIG_HOME/lm/templates/`
+(default: `$HOME/.config/lm/templates/`). Outside a context, only the global
+location is used. A broken project template is an error, not a reason to use
+the global one. The `templates` directory and template file cannot be symlinks.
+
+Templates support [Pi substitutions](https://docs.pi.dev/latest/prompt-templates):
+`$1`, `$2`, … for individual arguments; `$@` or `$ARGUMENTS` for all arguments
+joined with spaces; `${1:-default}` and `${@:-default}` for a fallback when
+empty; and `${@:N}` or `${@:N:L}` for a one-based slice of arguments. Quote
+multiword arguments in your shell. Use `--` before arguments starting with a
+hyphen. Optional YAML frontmatter is omitted. Substitution happens once, with
+no shell evaluation. Both the file and expanded text are limited to 4 MiB.
+A template that expands to blank text requires at least one `--attach` file.
+Normal prompt flags and history rules apply; history records the expanded text.
+`lm "review stability"` remains a literal prompt.
+
 ### Skills
 
 Skills are reusable instructions that `lm` advertises automatically and the
@@ -491,8 +530,13 @@ A context has this shape:
 `lm init` creates empty `.lm/config.toml` and `.lm/config.local.toml` files and
 creates `.lm/.gitignore` so personal model configuration, session logs, shared
 attachment content, the current-session pointer, lock files, and atomic temporary
-files stay out of version control. Project-owned configuration remains shareable:
-`.lm/config.toml` and an optional `.lm/Containerfile` are not ignored.
+files stay out of version control. Images returned by `read` use the same private,
+content-addressed attachment store. Each tool result records its attachment reference
+in place of the image, not inline base64. Tool images use the extension
+for their media type (`.jpg` for JPEG). On replay, lm checks their size limits
+and hashes before restoring them to their original positions. The image limits do not apply to `--attach` files.
+Project-owned configuration remains shareable: `.lm/config.toml` and an optional
+`.lm/Containerfile` are not ignored.
 Existing contexts must add `/config.local.toml` to `.lm/.gitignore` themselves;
 ignore rules and old model settings are not automatically migrated.
 
@@ -504,10 +548,10 @@ Session updates are locked and atomically replaced. Assistant text is displayed 
 
 ### Session format
 
-New and supported sessions use schema version 5 (Rig 0.47 message encoding plus
-attachment references). Other schema versions are rejected without rewriting or
-deleting their logs. Existing schema-v4 sessions require an older lm binary;
-they are not migrated automatically.
+New sessions use schema version 6 (Rig 0.47 message encoding plus attachment
+and tool-image references). Schema-v5 sessions remain readable and are upgraded
+to version 6 when a turn is appended. Other schema versions are rejected without
+rewriting or deleting their logs; schema-v4 sessions require an older lm binary.
 
 ### LLM request retries
 
@@ -537,7 +581,11 @@ If an error occurs before the final model stream completes, stdout remains empty
 
 One Alpine microVM is created per prompt and shared by all tool calls in that prompt:
 
-- `read`: bounded UTF-8 text reads with one-based line offsets.
+- `read`: bounded UTF-8 text reads with one-based line offsets, plus native PNG,
+  JPEG, GIF, and WebP image results. Images are limited to 10 MiB each and
+  32 MiB per agent turn. An image’s signature must match its extension; a mismatch
+  returns a tool error. `offset` and `limit` apply only to text. PDFs are not
+  supported by this tool (host files can still be supplied with `--attach`).
 - `write`: atomically create or completely overwrite a file. Symlinks are followed and preserved within the guest filesystem.
 - `edit`: atomically replace text that occurs exactly once (files up to 32 MiB). Symlinks are followed and preserved as with `write`.
 - `bash`: run Alpine `/bin/sh -lc` with bounded output and a timeout.
@@ -555,5 +603,5 @@ Sandbox startup, image, mount, and network-policy errors fail the invocation wit
 - Unix is required for session symlinks and advisory locks.
 - Microsandbox requires its local hardware-virtualization backend: Linux with KVM or macOS on Apple Silicon. Cloud backend profiles are rejected because lm requires a local host-workspace mount. The first use may need to pull the configured OCI image.
 - Session history is unbounded and may eventually exceed a model's context window.
-- Rig message serialization is part of the schema-v5 log format, so `rig-core` and `rig-agent` remain pinned and must be reviewed together before upgrading.
+- Rig message serialization is part of the schema-v6 log format, so `rig-core` and `rig-agent` remain pinned and must be reviewed together before upgrading.
 - Codex OAuth currently supports file credentials and device login, not Codex keyring storage.

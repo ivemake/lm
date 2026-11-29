@@ -306,11 +306,12 @@ async fn real_microvm_default_workspace_rejects_mutation() {
                     path: relative.into(),
                     offset: 1,
                     limit: 1
-                }
+                },
+                lm_state::session::MAX_READ_IMAGE_BYTES,
             )
             .await
             .unwrap(),
-            "original"
+            files::ReadOutput::Text("original".into())
         );
 
         files::write(
@@ -448,11 +449,12 @@ async fn real_microvm_persists_workspace_and_hides_lm_state() {
                 path: "/tmp/lm-guest-file".into(),
                 offset: 1,
                 limit: 1,
-            }
+            },
+            lm_state::session::MAX_READ_IMAGE_BYTES,
         )
         .await
         .unwrap(),
-        "edited"
+        files::ReadOutput::Text("edited".into())
     );
     let output = sandbox
         .run_shell(

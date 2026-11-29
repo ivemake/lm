@@ -1,11 +1,15 @@
 use std::{
     fs::{File, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     path::{Component, Path, PathBuf},
 };
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{SecondsFormat, Utc};
-use rig::message::{DocumentMediaType, ImageMediaType, Message, UserContent};
+use rig::message::{
+    DocumentMediaType, DocumentSourceKind, Image, ImageMediaType, Message, MimeType,
+    ToolResultContent, UserContent,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -17,8 +21,11 @@ use lm_core::{
 use crate::{
     config::Provider,
     context::Context,
-    history::{SCHEMA_VERSION, StoredHistory},
+    history::{PREVIOUS_SCHEMA_VERSION, SCHEMA_VERSION, StoredHistory},
 };
+
+pub const MAX_READ_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+pub const MAX_READ_IMAGES_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -34,44 +41,63 @@ pub enum Record {
     },
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AttachmentMediaType {
+/// Supported on-disk formats. Keep both JPEG suffixes because they are part of
+/// the content-addressed filename in existing sessions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AttachmentFormat {
     Pdf,
     Png,
+    Jpg,
     Jpeg,
     Gif,
     Webp,
 }
 
-impl AttachmentMediaType {
-    fn mime(self) -> &'static str {
-        match self {
-            Self::Pdf => "application/pdf",
-            Self::Png => "image/png",
-            Self::Jpeg => "image/jpeg",
-            Self::Gif => "image/gif",
-            Self::Webp => "image/webp",
+impl AttachmentFormat {
+    pub fn from_extension(extension: &str) -> Option<Self> {
+        match extension.to_ascii_lowercase().as_str() {
+            "pdf" => Some(Self::Pdf),
+            "png" => Some(Self::Png),
+            "jpg" => Some(Self::Jpg),
+            "jpeg" => Some(Self::Jpeg),
+            "gif" => Some(Self::Gif),
+            "webp" => Some(Self::Webp),
+            _ => None,
         }
     }
 
-    fn image_type(self) -> Option<ImageMediaType> {
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Pdf => "pdf",
+            Self::Png => "png",
+            Self::Jpg => "jpg",
+            Self::Jpeg => "jpeg",
+            Self::Gif => "gif",
+            Self::Webp => "webp",
+        }
+    }
+
+    pub fn image_type(self) -> Option<ImageMediaType> {
         match self {
             Self::Pdf => None,
             Self::Png => Some(ImageMediaType::PNG),
-            Self::Jpeg => Some(ImageMediaType::JPEG),
+            Self::Jpg | Self::Jpeg => Some(ImageMediaType::JPEG),
             Self::Gif => Some(ImageMediaType::GIF),
             Self::Webp => Some(ImageMediaType::WEBP),
         }
+    }
+
+    pub fn mime(self) -> &'static str {
+        self.image_type()
+            .map_or("application/pdf", |image| image.to_mime_type())
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct PreparedAttachment {
     bytes: Vec<u8>,
-    extension: String,
+    format: AttachmentFormat,
     hash: String,
-    media_type: AttachmentMediaType,
 }
 
 impl PreparedAttachment {
@@ -82,20 +108,12 @@ impl PreparedAttachment {
             .filter(|value| !value.is_empty())
             .ok_or_else(|| {
                 Error::Message(format!("attachment {} has no extension", path.display()))
-            })?
-            .to_ascii_lowercase();
-        let media_type = match extension.as_str() {
-            "pdf" => AttachmentMediaType::Pdf,
-            "png" => AttachmentMediaType::Png,
-            "jpg" | "jpeg" => AttachmentMediaType::Jpeg,
-            "gif" => AttachmentMediaType::Gif,
-            "webp" => AttachmentMediaType::Webp,
-            _ => {
-                return Err(Error::Message(format!(
-                    "unsupported attachment extension .{extension}; expected pdf, png, jpg, jpeg, gif, or webp"
-                )));
-            }
-        };
+            })?;
+        let format = AttachmentFormat::from_extension(extension).ok_or_else(|| {
+            Error::Message(format!(
+                "unsupported attachment extension .{extension}; expected pdf, png, jpg, jpeg, gif, or webp"
+            ))
+        })?;
         let metadata = std::fs::metadata(path)
             .map_err(|error| Error::io("inspect attachment", path, error))?;
         if !metadata.is_file() {
@@ -106,22 +124,50 @@ impl PreparedAttachment {
         }
         let bytes =
             std::fs::read(path).map_err(|error| Error::io("read attachment", path, error))?;
-        let hash = blake3::hash(&bytes).to_hex().to_string();
-        Ok(Self {
+        Ok(Self::from_bytes(format, bytes))
+    }
+
+    fn from_bytes(format: AttachmentFormat, bytes: Vec<u8>) -> Self {
+        Self {
+            hash: blake3::hash(&bytes).to_hex().to_string(),
             bytes,
-            extension,
-            hash,
-            media_type,
-        })
+            format,
+        }
+    }
+
+    fn from_tool_image(image: &Image) -> Result<Self> {
+        let (DocumentSourceKind::Base64(data), Some(media_type)) = (&image.data, &image.media_type)
+        else {
+            return Err(Error::Agent(
+                "expected a base64 tool image with a media type".into(),
+            ));
+        };
+        let format = AttachmentFormat::from_extension(media_type.extension())
+            .ok_or_else(|| Error::Agent("unsupported tool image format".into()))?;
+        let bytes = STANDARD
+            .decode(data)
+            .map_err(|e| Error::Agent(format!("decode tool image: {e}")))?;
+        Ok(Self::from_bytes(format, bytes))
+    }
+
+    fn base64(&self) -> String {
+        STANDARD.encode(&self.bytes)
     }
 
     pub fn user_content(&self) -> UserContent {
-        use base64::Engine;
-        let data = base64::engine::general_purpose::STANDARD.encode(&self.bytes);
-        match self.media_type.image_type() {
-            Some(media_type) => UserContent::image_base64(data, Some(media_type), None),
-            None => UserContent::document_base64(data, Some(DocumentMediaType::PDF)),
+        match self.format.image_type() {
+            Some(image) => UserContent::image_base64(self.base64(), Some(image), None),
+            None => UserContent::document_base64(self.base64(), Some(DocumentMediaType::PDF)),
         }
+    }
+
+    fn tool_image(&self) -> Option<ToolResultContent> {
+        let image = self.format.image_type()?;
+        Some(ToolResultContent::image_base64(
+            self.base64(),
+            Some(image),
+            None,
+        ))
     }
 }
 
@@ -191,7 +237,7 @@ impl SessionReadGuard {
         self.0.load()
     }
 
-    pub fn history(&self) -> Result<StoredHistory> {
+    pub fn history(&self) -> Result<Vec<Message>> {
         let log = self.load()?;
         session_history(
             &self.0.session.dir,
@@ -206,7 +252,7 @@ impl SessionWriteGuard {
         self.0.load()
     }
 
-    pub fn history(&self) -> Result<StoredHistory> {
+    pub fn history(&self) -> Result<Vec<Message>> {
         let log = self.load()?;
         session_history(
             &self.0.session.dir,
@@ -225,6 +271,20 @@ impl SessionWriteGuard {
             .collect()
     }
 
+    /// Externalize each image at its position in the completed transcript.
+    pub fn store_messages(&self, mut messages: Vec<Message>) -> Result<StoredHistory> {
+        for block in tool_result_blocks(&mut messages) {
+            if let ToolResultContent::Image(image) = block {
+                let attachment = PreparedAttachment::from_tool_image(image)?;
+                let reference = store_attachment(&self.0.session.attachments_dir, &attachment)?;
+                *block = ToolResultContent::json(
+                    serde_json::json!({"$lm": TOOL_IMAGE_MARKER, "attachment": reference}),
+                );
+            }
+        }
+        StoredHistory::encode(messages)
+    }
+
     pub fn append(&self, turn: Turn) -> Result<()> {
         let mut log = self.load()?;
         log.turns.push(turn);
@@ -233,7 +293,7 @@ impl SessionWriteGuard {
 }
 
 fn attachment_filename(attachment: &PreparedAttachment) -> String {
-    format!("{}.{}", attachment.hash, attachment.extension)
+    format!("{}.{}", attachment.hash, attachment.format.extension())
 }
 
 fn store_attachment(
@@ -258,23 +318,12 @@ fn store_attachment(
     let filename = attachment_filename(attachment);
     let destination = attachments_dir.join(&filename);
     match std::fs::symlink_metadata(&destination) {
-        Ok(metadata) => {
-            if !metadata.file_type().is_file() {
-                return Err(Error::Message(format!(
-                    "attachment destination {} is not a regular file",
-                    destination.display()
-                )));
-            }
-            let existing = std::fs::read(&destination)
-                .map_err(|error| Error::io("read attachment", &destination, error))?;
-            if existing.len() != attachment.bytes.len()
-                || blake3::hash(&existing).to_hex().as_str() != attachment.hash
-            {
-                return Err(Error::Message(format!(
-                    "attachment destination {} does not match its content hash",
-                    destination.display()
-                )));
-            }
+        Ok(_) => {
+            read_verified_attachment(
+                &destination,
+                attachment.bytes.len() as u64,
+                &attachment.hash,
+            )?;
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let temporary = attachments_dir.join(format!(".{filename}.{}.tmp", Uuid::new_v4()));
@@ -310,41 +359,59 @@ fn store_attachment(
 
     Ok(AttachmentRef {
         path: format!("attachments/{filename}"),
-        media_type: attachment.media_type.mime().into(),
+        media_type: attachment.format.mime().into(),
         size: attachment.bytes.len() as u64,
         blake3: attachment.hash.clone(),
     })
+}
+
+fn read_verified_attachment(path: &Path, size: u64, hash: &str) -> Result<Vec<u8>> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| Error::io("open attachment", path, e))?;
+    let metadata = file
+        .metadata()
+        .map_err(|e| Error::io("inspect attachment", path, e))?;
+    let mismatch = || Error::InvalidSession {
+        path: path.to_owned(),
+        message: "attachment does not match its logged size and hash".into(),
+    };
+    if !metadata.is_file() || metadata.len() != size {
+        return Err(mismatch());
+    }
+    // The file can grow between stat and read. One extra byte detects that
+    // without ever allocating in proportion to the unexpected contents.
+    let mut bytes = Vec::new();
+    file.take(size.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| Error::io("read attachment", path, e))?;
+    if bytes.len() as u64 != size || blake3::hash(&bytes).to_hex().as_str() != hash {
+        return Err(mismatch());
+    }
+    Ok(bytes)
 }
 
 fn load_attachment(
     session_dir: &Path,
     attachments_dir: &Path,
     reference: &AttachmentRef,
-) -> Result<UserContent> {
-    let extension = match reference.media_type.as_str() {
-        "application/pdf" => "pdf",
-        "image/png" => "png",
-        "image/jpeg" => {
-            if reference.path.ends_with(".jpeg") {
-                "jpeg"
-            } else {
-                "jpg"
-            }
-        }
-        "image/gif" => "gif",
-        "image/webp" => "webp",
-        _ => {
-            return Err(Error::InvalidSession {
-                path: session_dir.join("log.jsonl"),
-                message: format!(
-                    "unsupported attachment media type {:?}",
-                    reference.media_type
-                ),
-            });
-        }
-    };
+) -> Result<PreparedAttachment> {
+    let format = Path::new(&reference.path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .and_then(AttachmentFormat::from_extension)
+        .filter(|format| format.mime() == reference.media_type)
+        .ok_or_else(|| Error::InvalidSession {
+            path: session_dir.join("log.jsonl"),
+            message: format!("invalid attachment format for {:?}", reference.path),
+        })?;
+    let extension = format.extension();
     let expected = format!("attachments/{}.{}", reference.blake3, extension);
-    if reference.path != expected {
+    if reference.path != expected || blake3::Hash::from_hex(&reference.blake3).is_err() {
         return Err(Error::InvalidSession {
             path: session_dir.join("log.jsonl"),
             message: format!("invalid attachment path {:?}", reference.path),
@@ -352,46 +419,79 @@ fn load_attachment(
     }
     require_real_directory(attachments_dir)?;
     let path = attachments_dir.join(format!("{}.{}", reference.blake3, extension));
-    let metadata = std::fs::symlink_metadata(&path)
-        .map_err(|error| Error::io("inspect attachment", &path, error))?;
-    if !metadata.file_type().is_file() {
-        return Err(Error::Message(format!(
-            "attachment {} is not a regular file",
-            path.display()
-        )));
-    }
-    let bytes = std::fs::read(&path).map_err(|error| Error::io("read attachment", &path, error))?;
-    if bytes.len() as u64 != reference.size
-        || blake3::hash(&bytes).to_hex().as_str() != reference.blake3
-    {
-        return Err(Error::InvalidSession {
-            path,
-            message: "attachment does not match its logged size and hash".into(),
-        });
-    }
-    let media_type = match reference.media_type.as_str() {
-        "application/pdf" => AttachmentMediaType::Pdf,
-        "image/png" => AttachmentMediaType::Png,
-        "image/jpeg" => AttachmentMediaType::Jpeg,
-        "image/gif" => AttachmentMediaType::Gif,
-        "image/webp" => AttachmentMediaType::Webp,
-        _ => unreachable!(),
-    };
+    let bytes = read_verified_attachment(&path, reference.size, &reference.blake3)?;
     Ok(PreparedAttachment {
         bytes,
-        extension: extension.into(),
+        format,
         hash: reference.blake3.clone(),
-        media_type,
+    })
+}
+
+fn tool_result_blocks(messages: &mut [Message]) -> impl Iterator<Item = &mut ToolResultContent> {
+    messages
+        .iter_mut()
+        .filter_map(|message| match message {
+            Message::User { content } => Some(content),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|block| match block {
+            UserContent::ToolResult(result) => Some(&mut result.content),
+            _ => None,
+        })
+        .flatten()
+}
+
+const TOOL_IMAGE_MARKER: &str = "stored_tool_image";
+
+fn restore_tool_images(
+    messages: &mut [Message],
+    session_dir: &Path,
+    attachments_dir: &Path,
+) -> Result<()> {
+    let invalid = |message: &str| Error::InvalidSession {
+        path: session_dir.join("log.jsonl"),
+        message: message.into(),
+    };
+    // Validate the whole turn's budget before opening the first image.
+    let mut remaining = MAX_READ_IMAGES_BYTES as u64;
+    let mut images = Vec::new();
+    for block in tool_result_blocks(messages) {
+        if matches!(block, ToolResultContent::Image(_)) {
+            return Err(invalid(
+                "inline tool image; expected an attachment reference",
+            ));
+        }
+        let Some(marker) = block
+            .as_json()
+            .filter(|value| value["$lm"] == TOOL_IMAGE_MARKER)
+        else {
+            continue;
+        };
+        let reference = AttachmentRef::deserialize(&marker["attachment"])
+            .map_err(|e| invalid(&format!("invalid tool image reference: {e}")))?;
+        if reference.size > MAX_READ_IMAGE_BYTES as u64 || reference.size > remaining {
+            return Err(invalid(
+                "tool images exceed the per-image or per-turn size limit",
+            ));
+        }
+        remaining -= reference.size;
+        images.push((block, reference));
     }
-    .user_content())
+    for (block, reference) in images {
+        *block = load_attachment(session_dir, attachments_dir, &reference)?
+            .tool_image()
+            .ok_or_else(|| invalid("a tool image reference is not an image"))?;
+    }
+    Ok(())
 }
 
 fn session_history(
     session_dir: &Path,
     attachments_dir: &Path,
     turns: &[Turn],
-) -> Result<StoredHistory> {
-    let mut history = StoredHistory::default();
+) -> Result<Vec<Message>> {
+    let mut history = Vec::new();
     for turn in turns {
         let mut messages = turn.messages.decode()?;
         if !turn.attachments.is_empty() {
@@ -406,10 +506,13 @@ fn session_history(
                     message: "turn with attachments has no user message".into(),
                 })?;
             for attachment in &turn.attachments {
-                user.push(load_attachment(session_dir, attachments_dir, attachment)?);
+                user.push(
+                    load_attachment(session_dir, attachments_dir, attachment)?.user_content(),
+                );
             }
         }
-        history.extend(&StoredHistory::encode(messages)?);
+        restore_tool_images(&mut messages, session_dir, attachments_dir)?;
+        history.extend(messages);
     }
     Ok(history)
 }
@@ -682,10 +785,12 @@ fn load_log(path: &Path) -> Result<SessionLog> {
             });
         }
     };
-    if version != SCHEMA_VERSION {
+    if version != SCHEMA_VERSION && version != PREVIOUS_SCHEMA_VERSION {
         return Err(Error::InvalidSession {
             path: path.to_path_buf(),
-            message: format!("unsupported schema version {version}; expected {SCHEMA_VERSION}"),
+            message: format!(
+                "unsupported schema version {version}; expected {PREVIOUS_SCHEMA_VERSION} or {SCHEMA_VERSION}"
+            ),
         });
     }
     let mut turns = Vec::new();
