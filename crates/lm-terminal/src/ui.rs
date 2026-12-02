@@ -666,35 +666,48 @@ impl<O: Write, E: Write> Ui<O, E> {
 
     /// Clear transient UI, restore the primary screen, and emit a fallback
     /// result for commands that do not produce a `FinalResponse` event.
-    pub fn finish(&mut self, output: Option<&str>) -> io::Result<()> {
+    pub(crate) fn finish_output(
+        &mut self,
+        output: Option<&crate::CommandOutput>,
+    ) -> io::Result<()> {
         if let Some(screen) = self.screen.take() {
             self.leave_alternate_screen()?;
-            if let Some(text) = screen.final_response.as_deref().or(output) {
+            if let Some(text) = screen.final_response.as_deref() {
                 self.write_complete_response(text.trim_end_matches('\n'))?;
+                self.final_response_written = true;
             }
-            self.final_response_written = true;
-            self.finished = true;
-            return Ok(());
+        } else {
+            let cleanup = (|| {
+                self.restore_terminal()?;
+                self.stop_spinner()?;
+                if output.is_none() {
+                    self.interrupt_streamed_attempt()?;
+                } else {
+                    self.finish_active_transcript(false)?;
+                    self.commit_streamed_prose()?;
+                }
+                Ok(())
+            })();
+            let leave = self.leave_alternate_screen();
+            cleanup.and(leave)?;
         }
-        let cleanup = (|| {
-            self.restore_terminal()?;
-            self.stop_spinner()?;
-            if output.is_none() {
-                self.interrupt_streamed_attempt()?;
-            } else {
-                self.finish_active_transcript(false)?;
-                self.commit_streamed_prose()?;
-            }
-            Ok(())
-        })();
-        let leave = self.leave_alternate_screen();
-        cleanup.and(leave)?;
 
         if !self.final_response_written
-            && let Some(text) = output
-            && !text.is_empty()
+            && let Some(output) = output
         {
-            self.write_complete_response(text.trim_end_matches('\n'))?;
+            match output {
+                crate::CommandOutput::Text(text) => {
+                    self.write_complete_response(text.trim_end_matches('\n'))?
+                }
+                crate::CommandOutput::Transcript { metadata, turns } => {
+                    crate::output::write_transcript(
+                        &mut self.stdout,
+                        metadata,
+                        turns,
+                        (!matches!(self.stdout_format, StdoutFormat::Raw)).then_some(self.width),
+                    )?
+                }
+            }
             self.final_response_written = true;
         }
         self.finished = true;

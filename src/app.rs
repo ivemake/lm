@@ -13,6 +13,7 @@ use lm_state::{
     history::Message,
     session::{self, PreparedAttachment, SessionWriteGuard, Turn},
 };
+use lm_terminal::{CommandOutput, SavedTurn};
 
 pub async fn execute(
     cli: Cli,
@@ -20,7 +21,7 @@ pub async fn execute(
     paths: &ConfigPaths,
     events: EventSink,
     cancellation: Cancellation,
-) -> Result<String> {
+) -> Result<CommandOutput> {
     if let Some(command) = cli.command {
         if cli.new
             || cli.btw
@@ -111,6 +112,7 @@ pub async fn execute(
                 cancellation,
             })
             .await
+            .map(CommandOutput::Text)
         }
     }
 }
@@ -121,8 +123,8 @@ async fn execute_command(
     paths: &ConfigPaths,
     events: &EventSink,
     cancellation: &Cancellation,
-) -> Result<String> {
-    match command {
+) -> Result<CommandOutput> {
+    let text = match command {
         Command::Init => {
             let initialized = context::initialize(cwd)?;
             Ok(format!(
@@ -132,9 +134,9 @@ async fn execute_command(
         }
         Command::History { full } => {
             let context = context::discover(cwd)?;
-            status(context.as_ref(), paths, cancellation, full).await
+            return status(context.as_ref(), paths, cancellation, full).await;
         }
-        Command::Show { turn } => show(cwd, turn, cancellation).await,
+        Command::Show { turn } => return show(cwd, turn, cancellation).await,
         Command::Skills => list_skills(cwd, paths, cancellation).await,
         Command::Templates => list_templates(cwd, paths, cancellation).await,
         Command::Sessions { all, limit } => sessions(cwd, all, limit, cancellation).await,
@@ -172,7 +174,8 @@ async fn execute_command(
                 "provider {provider:?} does not support OAuth login; expected `codex`"
             ))),
         },
-    }
+    }?;
+    Ok(CommandOutput::Text(text))
 }
 
 fn workspace_root<'a>(context: Option<&'a Context>, cwd: &'a Path) -> &'a Path {
@@ -331,7 +334,7 @@ async fn show(
     cwd: &Path,
     turn: Option<std::num::NonZeroUsize>,
     cancellation: &Cancellation,
-) -> Result<String> {
+) -> Result<CommandOutput> {
     let context = context::discover(cwd)?.ok_or(Error::NoContext)?;
     let current = session::current(&context)?.ok_or(Error::NoCurrentSession)?;
     let guard = current.lock_shared(cancellation).await?;
@@ -341,16 +344,17 @@ async fn show(
             "current session has no completed turns".into(),
         ));
     }
-    let id = turn.map_or(log.turns.len(), std::num::NonZeroUsize::get);
-    let selected = log.turns.get(id - 1).ok_or_else(|| {
+    let count = log.turns.len();
+    let id = turn.map_or(count, std::num::NonZeroUsize::get);
+    let selected = log.turns.into_iter().nth(id - 1).ok_or_else(|| {
         Error::Message(format!(
-            "turn {id} not found in current session (available turns: 1..={})",
-            log.turns.len()
+            "turn {id} not found in current session (available turns: 1..={count})"
         ))
     })?;
-    let mut output = String::new();
-    append_full_turn(&mut output, id, selected);
-    Ok(output)
+    Ok(CommandOutput::Transcript {
+        metadata: String::new(),
+        turns: vec![saved_turn(id, selected)],
+    })
 }
 
 async fn status(
@@ -358,16 +362,16 @@ async fn status(
     paths: &ConfigPaths,
     cancellation: &Cancellation,
     full: bool,
-) -> Result<String> {
+) -> Result<CommandOutput> {
     let effective = config::effective(paths, context)?;
     let model = effective
         .model
         .as_ref()
         .map_or_else(|| "not configured".to_owned(), ToString::to_string);
     match context {
-        None => Ok(format!("Session: none\nModel: {model}\nContext: none\n")),
+        None => Ok(format!("Session: none\nModel: {model}\nContext: none\n").into()),
         Some(context) => match session::current(context)? {
-            None => Ok(format!("Session: none\nModel: {model}\n")),
+            None => Ok(format!("Session: none\nModel: {model}\n").into()),
             Some(current) => {
                 let guard = current.lock_shared(cancellation).await?;
                 let log = guard.load()?;
@@ -375,15 +379,22 @@ async fn status(
                     "Session: {}\nModel: {model}\nStarted: {}\n",
                     log.id, log.created_at
                 );
-                if !log.turns.is_empty() {
-                    output.push('\n');
-                    output.push_str(&if full {
-                        format_full_session_history(&log.turns)
-                    } else {
-                        format_session_history(&log.turns)
+                if full {
+                    return Ok(CommandOutput::Transcript {
+                        metadata: output,
+                        turns: log
+                            .turns
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, turn)| saved_turn(i + 1, turn))
+                            .collect(),
                     });
                 }
-                Ok(output)
+                if !log.turns.is_empty() {
+                    output.push('\n');
+                    output.push_str(&format_session_history(&log.turns));
+                }
+                Ok(output.into())
             }
         },
     }
@@ -410,32 +421,11 @@ fn format_session_history(turns: &[Turn]) -> String {
     output
 }
 
-fn format_full_session_history(turns: &[Turn]) -> String {
-    let mut output = String::new();
-    for (index, turn) in turns.iter().enumerate() {
-        if index > 0 {
-            output.push('\n');
-        }
-        append_full_turn(&mut output, index + 1, turn);
-    }
-    output
-}
-
-fn append_full_turn(output: &mut String, id: usize, turn: &Turn) {
-    let id = id.to_string();
-    // Provider messages include tools and intermediate prose. Only the
-    // saved prompt and final response belong in the displayed transcript.
-    output.push_str(&format!("{id}  User:\n"));
-    append_full_history_body(output, &turn.prompt);
-    output.push_str(&format!("\n{}Assistant:\n", " ".repeat(id.len() + 2)));
-    append_full_history_body(output, &turn.response);
-}
-
-fn append_full_history_body(output: &mut String, value: &str) {
-    let clean = lm_terminal::sanitize(value);
-    output.push_str(if clean.is_empty() { "(empty)" } else { &clean });
-    if !clean.ends_with('\n') {
-        output.push('\n');
+fn saved_turn(id: usize, turn: Turn) -> SavedTurn {
+    SavedTurn {
+        id,
+        prompt: turn.prompt,
+        response: turn.response,
     }
 }
 
@@ -750,36 +740,6 @@ mod tests {
             format_session_history(&turns)
                 .ends_with("9  hello\n   ↳ world\n\n10  hello\n    ↳ world\n")
         );
-    }
-
-    #[test]
-    fn full_history_preserves_multiline_bodies_and_long_unicode_text() {
-        let prompt = format!(
-            "  Review:\n\n```rust\n    {}\n```\n\n",
-            "界e\u{301}".repeat(150)
-        );
-        let response = format!("\n  Answer  \n{}", "z".repeat(200));
-        assert_eq!(
-            format_full_session_history(&[turn(&prompt, &response)]),
-            format!("1  User:\n{prompt}\n   Assistant:\n{response}\n")
-        );
-    }
-
-    #[test]
-    fn full_history_handles_empty_bodies_controls_and_multi_digit_ids() {
-        assert_eq!(format_full_session_history(&[]), "");
-        assert_eq!(
-            format_full_session_history(&[turn("", "\x1b[31mred\x1b[0m\x07\r\n\ttext")]),
-            "1  User:\n(empty)\n\n   Assistant:\nred\n    text\n"
-        );
-        assert_eq!(
-            format_full_session_history(&[turn(" \n", "\x00")]),
-            "1  User:\n \n\n   Assistant:\n(empty)\n"
-        );
-        let turns = vec![turn("hello", "world"); 10];
-        assert!(format_full_session_history(&turns).ends_with(
-            "9  User:\nhello\n\n   Assistant:\nworld\n\n10  User:\nhello\n\n    Assistant:\nworld\n"
-        ));
     }
 
     #[test]

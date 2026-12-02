@@ -31,7 +31,7 @@ fn agent_fixture() {
                     }
                 }
                 events.emit(ProgressEvent::FinalResponse(answer.clone()));
-                Ok(answer)
+                Ok(answer.into())
             },
         ))
         .unwrap();

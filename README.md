@@ -238,10 +238,13 @@ The function has two issues:
 2. ...
 ```
 
-Full mode does not truncate or collapse whitespace: line breaks, blank lines,
-indentation, and Markdown are retained. Terminal controls are still sanitized,
-tabs expand to four spaces, and carriage returns normalize to newlines; this is
-readable text, not a byte-for-byte export. Empty bodies are shown as `(empty)`.
+Full mode does not truncate messages. On terminal stdout, only assistant bodies
+are rendered as terminal Markdown, just like live answers; prompts, labels, and
+metadata remain literal text. When stdout is piped or redirected, assistant
+bodies retain their Markdown source. In both cases, terminal controls in saved
+messages are sanitized, tabs expand to four spaces, and carriage returns
+normalize to newlines; this is readable text, not a byte-for-byte export.
+Empty bodies are shown as `(empty)`.
 Both modes show only saved user prompts and final assistant responses, never tool
 calls, tool results, or intermediate assistant prose. They read the current
 session in the nearest context, not every saved session, and do not change the
@@ -260,8 +263,9 @@ lm show 3     # Turn 3, using the ID from lm history
 
 `show` prints the original turn ID with `User:` and `Assistant:` headings,
 without session or model metadata. It uses the same full-body formatting and
-terminal sanitization as `history --full`, and excludes tool calls, tool results,
-and intermediate assistant prose. IDs are 1-based within the current session;
+terminal sanitization as `history --full`: assistant Markdown is rendered only
+on terminal stdout, and user prompts stay literal. It excludes tool calls, tool
+results, and intermediate assistant prose. IDs are 1-based within the current session;
 `--new` restarts numbering. The nearest enclosing context determines the current
 session. Reading a turn does not change the log or current-session pointer and
 requires no model configuration, credentials, provider calls, or sandbox.

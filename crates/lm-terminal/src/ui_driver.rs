@@ -102,7 +102,7 @@ fn terminal_events() -> InputStream {
 pub async fn drive<Start, F>(screen_mode: ScreenMode, start: Start) -> Result<()>
 where
     Start: FnOnce(EventSink, Cancellation) -> F,
-    F: Future<Output = Result<String>>,
+    F: Future<Output = Result<crate::CommandOutput>>,
 {
     let stdout_is_tty = io::stdout().is_terminal();
     let stderr_is_tty = io::stderr().is_terminal();
@@ -144,7 +144,7 @@ pub(crate) async fn drive_with_ui<Start, F, O, E>(
 ) -> Result<()>
 where
     Start: FnOnce(EventSink, Cancellation) -> F,
-    F: Future<Output = Result<String>>,
+    F: Future<Output = Result<crate::CommandOutput>>,
     O: Write,
     E: Write,
 {
@@ -160,7 +160,7 @@ async fn drive_with_input<Start, F, O, E, S>(
 ) -> Result<()>
 where
     Start: FnOnce(EventSink, Cancellation) -> F,
-    F: Future<Output = Result<String>>,
+    F: Future<Output = Result<crate::CommandOutput>>,
     O: Write,
     E: Write,
     S: Stream<Item = io::Result<Event>>,
@@ -183,7 +183,7 @@ async fn drive_future<F, O, E, S>(
     mut guard: Option<TerminalInput>,
 ) -> Result<()>
 where
-    F: Future<Output = Result<String>>,
+    F: Future<Output = Result<crate::CommandOutput>>,
     O: Write,
     E: Write,
     S: Stream<Item = io::Result<Event>>,
@@ -240,7 +240,7 @@ where
     while let Ok(event) = events.try_recv() {
         ui.handle(event).map_err(render_error)?;
     }
-    let output = result.as_ref().ok().map(String::as_str);
+    let output = result.as_ref().ok().and_then(crate::CommandOutput::text);
     let error = result.as_ref().err().map(ToString::to_string);
     let wait = ui
         .complete(output, error.as_deref())
@@ -271,7 +271,8 @@ where
     if let Some(guard) = &mut guard {
         guard.restore().map_err(input_error)?;
     }
-    ui.finish(output).map_err(render_error)?;
+    ui.finish_output(result.as_ref().ok())
+        .map_err(render_error)?;
     result.map(|_| ())
 }
 
@@ -311,7 +312,7 @@ mod tests {
 
         drive_with_ui(
             ScreenMode::Primary,
-            |_events, _cancellation| async { Ok("status\n".to_owned()) },
+            |_events, _cancellation| async { Ok("status\n".to_owned().into()) },
             ui,
         )
         .await
@@ -329,7 +330,7 @@ mod tests {
 
         drive_with_ui(
             ScreenMode::Alternate,
-            |_events, _cancellation| async { Ok("answer\n".to_owned()) },
+            |_events, _cancellation| async { Ok("answer\n".to_owned().into()) },
             ui,
         )
         .await
@@ -410,7 +411,7 @@ mod tests {
                     ScreenMode::Alternate,
                     move |events, _| async move {
                         events.emit(ProgressEvent::FinalResponse(response.clone()));
-                        Ok(response)
+                        Ok(response.into())
                     },
                     ui,
                     input,
@@ -456,7 +457,7 @@ mod tests {
                 |events, _| async move {
                     events.emit(ProgressEvent::FinalResponse("answer".into()));
                     completion.await.unwrap();
-                    Ok("answer".into())
+                    Ok("answer".to_owned().into())
                 },
                 ui,
                 input,

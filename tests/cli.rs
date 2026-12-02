@@ -701,6 +701,61 @@ fn show_selects_full_turn_without_events_or_mutations() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn saved_transcripts_render_only_assistant_markdown_on_terminal_stdout() {
+    if Command::new("script").arg("--version").output().is_err() {
+        eprintln!("skipping PTY test: util-linux script is not installed");
+        return;
+    }
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let prompt = "# Literal **prompt**\n```";
+    let response = "# Heading\n\n**answer**\x1b]0;UNSAFE\x07";
+    seed_status_session(temp.path(), &[("first", "**earlier**"), (prompt, response)]);
+    for args in ["show", "show 2", "history --full"] {
+        let output = Command::new("script")
+            .args([
+                "--quiet",
+                "--return",
+                "--command",
+                &format!("stty rows 24 cols 80; exec \"$LM_TEST_BIN\" {args}"),
+                "/dev/null",
+            ])
+            .env("LM_TEST_BIN", assert_cmd::cargo::cargo_bin!("lm"))
+            .env("HOME", temp.path())
+            .env_remove("XDG_CONFIG_HOME")
+            .current_dir(temp.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout)
+            .unwrap()
+            .replace("\r\n", "\n");
+        assert!(
+            text.contains(&format!("2  User:\n{prompt}\n\n   Assistant:\n")),
+            "{text:?}"
+        );
+        assert!(text.contains("Heading") && text.contains("answer"));
+        assert!(!text.contains("# Heading") && !text.contains("**answer**"));
+        assert!(text.contains("\x1b[1m"), "expected bold styling: {text:?}");
+        assert!(!text.contains("UNSAFE") && !text.contains("\x1b[?1049h"));
+        assert_eq!(text.contains("Session:"), args.starts_with("history"));
+        assert_eq!(text.contains("earlier"), args.starts_with("history"));
+        assert!(!text.contains("**earlier**"));
+
+        let piped = lm(temp.path(), temp.path())
+            .args(args.split_whitespace())
+            .output()
+            .unwrap();
+        assert!(piped.status.success());
+        let text = String::from_utf8(piped.stdout).unwrap();
+        assert!(text.ends_with(&format!(
+            "2  User:\n{prompt}\n\n   Assistant:\n# Heading\n\n**answer**\n"
+        )));
+        assert!(!text.contains('\x1b'));
+    }
+}
+
 #[test]
 fn show_reports_absent_and_empty_sessions_without_creating_them() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();

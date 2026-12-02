@@ -1,6 +1,16 @@
 use super::*;
 use crate::error::Error;
 
+impl<O: Write, E: Write> Ui<O, E> {
+    fn finish(&mut self, output: Option<&str>) -> io::Result<()> {
+        self.finish_output(
+            output
+                .map(|text| crate::CommandOutput::Text(text.to_owned()))
+                .as_ref(),
+        )
+    }
+}
+
 fn strip_ansi(value: &[u8]) -> String {
     sanitize(&String::from_utf8_lossy(value))
 }
@@ -602,7 +612,7 @@ async fn driver_emits_the_final_response_once() {
         |events, _cancellation| async move {
             events.emit(UiEvent::TextDelta("streamed final".into()));
             events.emit(UiEvent::FinalResponse("streamed final\n\n".into()));
-            Ok("streamed final\n\n".to_owned())
+            Ok("streamed final\n\n".to_owned().into())
         },
         ui,
     )
@@ -1294,4 +1304,32 @@ fn scrollback_progress_remains_in_the_footer_when_the_next_event_arrives() {
     assert!(replacement.contains("\x1b[2K"));
     assert!(replacement.contains("next event"));
     assert!(!output.contains("Working..."));
+}
+
+#[test]
+fn saved_transcript_respects_roles_and_stdout_format() {
+    let output = crate::CommandOutput::Transcript {
+        metadata: "Model: **model**\n".into(),
+        turns: vec![crate::SavedTurn {
+            id: 12,
+            prompt: "```\n**literal**".into(),
+            response: "\x1b]0;unsafe\x07**styled**\n\n".into(),
+        }],
+    };
+    let prefix = "Model: **model**\n\n12  User:\n```\n**literal**\n\n    Assistant:\n";
+    for (format, stderr_tty, expected) in [
+        (StdoutFormat::PlainTerminal, false, "styled"),
+        (StdoutFormat::Raw, true, "**styled**"),
+    ] {
+        let mut ui = Ui::with_output_format(Vec::new(), Vec::new(), stderr_tty, format, 80);
+        ui.finish_output(Some(&output)).unwrap();
+        let text = String::from_utf8_lossy(&ui.stdout);
+        assert_eq!(strip_ansi(&ui.stdout), format!("{prefix}{expected}\n"));
+        assert!(!text.contains("unsafe"));
+        assert_eq!(
+            text.contains('\x1b'),
+            matches!(format, StdoutFormat::PlainTerminal)
+        );
+        assert!(ui.stderr.is_empty());
+    }
 }
