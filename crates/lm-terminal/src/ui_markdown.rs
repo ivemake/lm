@@ -8,7 +8,9 @@ use crossterm::{
     queue,
     style::{Attribute, Color, SetAttribute, SetForegroundColor},
 };
-use pulldown_cmark::{Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{
+    Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd, TextMergeStream,
+};
 
 /// A restrained green that remains legible beside successful tool cards.
 /// Deeper heading levels step toward the success card's dark green background.
@@ -318,7 +320,8 @@ fn parse(markdown: &str) -> Document {
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     let mut renderer = Renderer::default();
-    for event in Parser::new_ext(&source, options) {
+    // A decoded control sequence can span adjacent text events.
+    for event in TextMergeStream::new(Parser::new_ext(&source, options)) {
         renderer.event(event);
     }
     renderer.finish()
@@ -396,6 +399,8 @@ impl Renderer {
     }
 
     fn text(&mut self, text: &str) {
+        // Markdown entities can introduce controls after the source was cleaned.
+        let text = sanitize(text);
         if !text.is_empty() {
             for image in &mut self.styles.images {
                 image.has_alt_text = true;
@@ -633,6 +638,15 @@ mod tests {
         let rendered = String::from_utf8(rendered).unwrap();
         let plain = sanitize(&rendered);
         (rendered, plain)
+    }
+
+    #[test]
+    fn decoded_controls_are_cleaned_before_wrapping() {
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        write(&mut actual, "**x&Tab;y&#7;z&#13;&#10;end**", 6).unwrap();
+        write(&mut expected, "**x    yz\nend**", 6).unwrap();
+        assert_eq!(actual, expected);
     }
 
     #[test]

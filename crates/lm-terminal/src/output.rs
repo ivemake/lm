@@ -42,11 +42,7 @@ pub(crate) fn write_transcript(
     terminal_width: Option<usize>,
 ) -> io::Result<()> {
     if !metadata.is_empty() {
-        if terminal_width.is_some() {
-            out.write_all(sanitize(metadata).as_bytes())?;
-        } else {
-            out.write_all(metadata.as_bytes())?;
-        }
+        out.write_all(sanitize(metadata).as_bytes())?;
         if !turns.is_empty() {
             writeln!(out)?;
         }

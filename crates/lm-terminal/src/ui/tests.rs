@@ -1309,7 +1309,7 @@ fn scrollback_progress_remains_in_the_footer_when_the_next_event_arrives() {
 #[test]
 fn saved_transcript_respects_roles_and_stdout_format() {
     let output = crate::CommandOutput::Transcript {
-        metadata: "Model: **model**\n".into(),
+        metadata: "Model: **model**\x07\r".into(),
         turns: vec![crate::SavedTurn {
             id: 12,
             prompt: "```\n**literal**".into(),
@@ -1324,6 +1324,7 @@ fn saved_transcript_respects_roles_and_stdout_format() {
         let mut ui = Ui::with_output_format(Vec::new(), Vec::new(), stderr_tty, format, 80);
         ui.finish_output(Some(&output)).unwrap();
         let text = String::from_utf8_lossy(&ui.stdout);
+        assert!(text.starts_with(prefix));
         assert_eq!(strip_ansi(&ui.stdout), format!("{prefix}{expected}\n"));
         assert!(!text.contains("unsafe"));
         assert_eq!(
