@@ -1,15 +1,15 @@
 use std::{
     fmt,
+    io::Write,
     net::IpAddr,
     path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
-use uuid::Uuid;
 
 use lm_core::error::{Error, Result};
 
-use crate::context::Context;
+use crate::{context::Context, private_fs::atomic_replace};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -121,39 +121,21 @@ impl SandboxConfig {
     }
 
     fn validate(&self, path: &Path) -> Result<()> {
-        if let Some(image) = &self.image
-            && let Err(message) = validate_sandbox_image(image)
-        {
-            return Err(Error::InvalidSandboxConfig {
-                path: path.to_path_buf(),
-                message,
-            });
+        let invalid = |message| Error::InvalidSandboxConfig {
+            path: path.to_path_buf(),
+            message,
+        };
+        if let Some(image) = &self.image {
+            validate_sandbox_image(image).map_err(invalid)?;
         }
-        if let Some(memory) = self.memory_mib
-            && !(MIN_SANDBOX_MEMORY_MIB..=MAX_SANDBOX_MEMORY_MIB).contains(&memory)
-        {
-            return Err(Error::InvalidSandboxConfig {
-                path: path.to_path_buf(),
-                message: format!(
-                    "sandbox.memory_mib must be between {MIN_SANDBOX_MEMORY_MIB} and {MAX_SANDBOX_MEMORY_MIB}"
-                ),
-            });
+        if let Some(memory) = self.memory_mib {
+            validate_memory_mib(memory).map_err(invalid)?;
         }
-        if let Some(vcpus) = self.vcpus
-            && !(1..=MAX_SANDBOX_VCPUS).contains(&vcpus)
-        {
-            return Err(Error::InvalidSandboxConfig {
-                path: path.to_path_buf(),
-                message: format!("sandbox.vcpus must be between 1 and {MAX_SANDBOX_VCPUS}"),
-            });
+        if let Some(vcpus) = self.vcpus {
+            validate_vcpus(vcpus).map_err(invalid)?;
         }
         if let Some(rules) = &self.network_allowlist {
-            for rule in rules {
-                validate_network_rule(rule).map_err(|message| Error::InvalidSandboxConfig {
-                    path: path.to_path_buf(),
-                    message: format!("invalid sandbox.network_allowlist rule {rule:?}: {message}"),
-                })?;
-            }
+            validate_network_allowlist(rules).map_err(invalid)?;
         }
         Ok(())
     }
@@ -463,33 +445,19 @@ pub fn set(config: &mut Config, key: &str, raw_value: &str) -> Result<()> {
             let memory = value
                 .parse::<u32>()
                 .map_err(|_| Error::Message("sandbox.memory_mib must be an integer".into()))?;
-            if !(MIN_SANDBOX_MEMORY_MIB..=MAX_SANDBOX_MEMORY_MIB).contains(&memory) {
-                return Err(Error::Message(format!(
-                    "sandbox.memory_mib must be between {MIN_SANDBOX_MEMORY_MIB} and {MAX_SANDBOX_MEMORY_MIB}"
-                )));
-            }
+            validate_memory_mib(memory).map_err(Error::Message)?;
             config.sandbox.memory_mib = Some(memory);
         }
         "sandbox.vcpus" => {
             let vcpus = value
                 .parse::<u8>()
                 .map_err(|_| Error::Message("sandbox.vcpus must be an integer".into()))?;
-            if !(1..=MAX_SANDBOX_VCPUS).contains(&vcpus) {
-                return Err(Error::Message(format!(
-                    "sandbox.vcpus must be between 1 and {MAX_SANDBOX_VCPUS}"
-                )));
-            }
+            validate_vcpus(vcpus).map_err(Error::Message)?;
             config.sandbox.vcpus = Some(vcpus);
         }
         "sandbox.network_allowlist" => {
             let rules = parse_string_array(value)?;
-            for rule in &rules {
-                validate_network_rule(rule).map_err(|message| {
-                    Error::Message(format!(
-                        "invalid sandbox.network_allowlist rule {rule:?}: {message}"
-                    ))
-                })?;
-            }
+            validate_network_allowlist(&rules).map_err(Error::Message)?;
             config.sandbox.network_allowlist = Some(rules);
         }
         _ => return Err(unknown_key(key)),
@@ -501,6 +469,24 @@ fn unknown_key(key: &str) -> Error {
     Error::Message(format!(
         "unknown configuration key {key:?}; expected `model`, `sandbox.image`, `sandbox.memory_mib`, `sandbox.vcpus`, or `sandbox.network_allowlist`"
     ))
+}
+
+fn validate_memory_mib(memory: u32) -> std::result::Result<(), String> {
+    if !(MIN_SANDBOX_MEMORY_MIB..=MAX_SANDBOX_MEMORY_MIB).contains(&memory) {
+        return Err(format!(
+            "sandbox.memory_mib must be between {MIN_SANDBOX_MEMORY_MIB} and {MAX_SANDBOX_MEMORY_MIB}"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_vcpus(vcpus: u8) -> std::result::Result<(), String> {
+    if !(1..=MAX_SANDBOX_VCPUS).contains(&vcpus) {
+        return Err(format!(
+            "sandbox.vcpus must be between 1 and {MAX_SANDBOX_VCPUS}"
+        ));
+    }
+    Ok(())
 }
 
 fn validate_sandbox_image(image: &str) -> std::result::Result<(), String> {
@@ -590,8 +576,13 @@ pub fn parse_network_allow_rule(rule: &str) -> std::result::Result<NetworkAllowR
     })
 }
 
-fn validate_network_rule(rule: &str) -> std::result::Result<(), String> {
-    parse_network_allow_rule(rule).map(|_| ())
+fn validate_network_allowlist(rules: &[String]) -> std::result::Result<(), String> {
+    for rule in rules {
+        parse_network_allow_rule(rule).map_err(|message| {
+            format!("invalid sandbox.network_allowlist rule {rule:?}: {message}")
+        })?;
+    }
+    Ok(())
 }
 
 fn split_network_rule(rule: &str) -> std::result::Result<(&str, Option<&str>), String> {
@@ -652,30 +643,10 @@ fn save_encoded(path: &Path, config: &impl Serialize) -> Result<()> {
 
     let encoded = toml::to_string_pretty(config)
         .map_err(|error| Error::Message(format!("serialize configuration: {error}")))?;
-    let temporary = parent.join(format!(".config.{}.tmp", Uuid::new_v4()));
-    let result = (|| {
-        std::fs::write(&temporary, encoded.as_bytes())
-            .map_err(|error| Error::io("write", &temporary, error))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))
-                .map_err(|error| Error::io("set permissions on", &temporary, error))?;
-        }
-        let file = std::fs::File::open(&temporary)
-            .map_err(|error| Error::io("open", &temporary, error))?;
-        file.sync_all()
-            .map_err(|error| Error::io("flush", &temporary, error))?;
-        std::fs::rename(&temporary, path).map_err(|error| Error::io("replace", path, error))?;
-        if let Ok(directory) = std::fs::File::open(parent) {
-            let _ = directory.sync_all();
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
+    atomic_replace(path, ".config.", true, |file, temporary| {
+        file.write_all(encoded.as_bytes())
+            .map_err(|error| Error::io("write", temporary, error))
+    })
 }
 
 #[cfg(test)]
@@ -976,6 +947,51 @@ mod tests {
             "mirror.gcr.io/library/alpine:latest",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn cli_and_file_sandbox_validation_agree() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.toml");
+        for (field, raw) in [
+            ("memory_mib", "127"),
+            ("memory_mib", "32769"),
+            ("vcpus", "0"),
+            ("vcpus", "33"),
+            (
+                "network_allowlist",
+                r#"["example.com:443", "example.com:0"]"#,
+            ),
+        ] {
+            std::fs::write(&path, format!("[sandbox]\n{field} = {raw}\n")).unwrap();
+            let Error::InvalidSandboxConfig {
+                path: reported,
+                message,
+            } = load(&path).unwrap_err()
+            else {
+                panic!("expected a path-aware validation error for {field}");
+            };
+            assert_eq!(reported, path);
+
+            let mut config = Config::default();
+            let key = format!("sandbox.{field}");
+            let error = set(&mut config, &key, raw).unwrap_err();
+            assert!(matches!(error, Error::Message(cli) if cli == message));
+            assert!(config.sandbox.is_empty());
+        }
+        for (field, raw) in [
+            ("memory_mib", "128"),
+            ("memory_mib", "32768"),
+            ("vcpus", "1"),
+            ("vcpus", "32"),
+        ] {
+            std::fs::write(&path, format!("[sandbox]\n{field} = {raw}\n")).unwrap();
+            let saved = load(&path).unwrap();
+            let mut config = Config::default();
+            let key = format!("sandbox.{field}");
+            set(&mut config, &key, raw).unwrap();
+            assert_eq!(value(&config, &key).unwrap(), value(&saved, &key).unwrap());
+        }
     }
 
     #[test]

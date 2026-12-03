@@ -1,33 +1,13 @@
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{
+    Args, Parser, Subcommand,
+    builder::{PossibleValuesParser, TypedValueParser},
+};
+use lm_core::ReasoningEffort;
 use lm_state::config::ModelSelection;
 
 pub use lm_core::{PortMapping, RemotePortMapping};
 #[cfg(test)]
 use lm_core::{validate_ports, validate_remote_ports};
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ReasoningEffort {
-    None,
-    Minimal,
-    Low,
-    Medium,
-    High,
-    Xhigh,
-}
-
-impl From<ReasoningEffort> for lm_core::ReasoningEffort {
-    fn from(value: ReasoningEffort) -> Self {
-        match value {
-            ReasoningEffort::None => Self::None,
-            ReasoningEffort::Minimal => Self::Minimal,
-            ReasoningEffort::Low => Self::Low,
-            ReasoningEffort::Medium => Self::Medium,
-            ReasoningEffort::High => Self::High,
-            ReasoningEffort::Xhigh => Self::Xhigh,
-        }
-    }
-}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -80,7 +60,7 @@ pub struct PromptOptions {
     pub model: Option<ModelSelection>,
 
     /// Set the model's reasoning effort for this prompt.
-    #[arg(short = 'e', long, value_enum)]
+    #[arg(short = 'e', long, value_parser = effort_parser())]
     pub effort: Option<ReasoningEffort>,
 
     /// Allow writes to the guest workspace for this prompt (read-only by default).
@@ -140,6 +120,11 @@ pub enum Command {
     Config(ConfigArgs),
     /// Manage provider authentication.
     Auth(AuthArgs),
+}
+
+fn effort_parser() -> impl TypedValueParser<Value = ReasoningEffort> {
+    PossibleValuesParser::new(ReasoningEffort::ALL.map(ReasoningEffort::as_str))
+        .map(|value| value.parse().expect("validated effort name"))
 }
 
 fn parse_model(value: &str) -> Result<ModelSelection, String> {
@@ -622,6 +607,16 @@ mod tests {
 
         let cli = Cli::try_parse_from(["lm", "-e", "low", "prompt"]).unwrap();
         assert_eq!(cli.options.effort, Some(ReasoningEffort::Low));
+    }
+
+    #[test]
+    fn help_lists_supported_reasoning_efforts() {
+        let help = Cli::try_parse_from(["lm", "--help"]).unwrap_err();
+        assert_eq!(help.kind(), ErrorKind::DisplayHelp);
+        assert!(
+            help.to_string()
+                .contains("[possible values: none, minimal, low, medium, high, xhigh]")
+        );
     }
 
     #[test]

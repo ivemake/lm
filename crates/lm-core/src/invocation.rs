@@ -78,7 +78,8 @@ pub fn validate_ports(ports: &[PortMapping]) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ReasoningEffort {
     None,
     Minimal,
@@ -89,6 +90,15 @@ pub enum ReasoningEffort {
 }
 
 impl ReasoningEffort {
+    pub const ALL: [Self; 6] = [
+        Self::None,
+        Self::Minimal,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::Xhigh,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
@@ -104,14 +114,14 @@ impl ReasoningEffort {
 impl FromStr for ReasoningEffort {
     type Err = String;
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "none" => Ok(Self::None),
-            "minimal" => Ok(Self::Minimal),
-            "low" => Ok(Self::Low),
-            "medium" => Ok(Self::Medium),
-            "high" => Ok(Self::High),
-            "xhigh" => Ok(Self::Xhigh),
-            _ => Err("expected one of: none, minimal, low, medium, high, xhigh".into()),
-        }
+        Self::ALL
+            .into_iter()
+            .find(|effort| effort.as_str() == value)
+            .ok_or_else(|| {
+                format!(
+                    "expected one of: {}",
+                    Self::ALL.map(Self::as_str).join(", ")
+                )
+            })
     }
 }

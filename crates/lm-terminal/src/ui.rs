@@ -204,6 +204,49 @@ impl ActiveTool {
         }
     }
 
+    fn apply_delta(&mut self, update: ToolCallUpdate) {
+        match update {
+            // Rig sends the latest complete name rather than a fragment.
+            ToolCallUpdate::Name(name) if !name.is_empty() => self.name = name,
+            ToolCallUpdate::Name(_) => {}
+            ToolCallUpdate::Arguments(delta) => {
+                self.arguments_buffer.push_str(&delta);
+                self.args.clone_from(&self.arguments_buffer);
+            }
+        }
+    }
+
+    fn set_call(&mut self, name: String, args: String) {
+        self.name = name;
+        self.args = args;
+    }
+
+    fn start(&mut self, name: String, args: String) {
+        self.set_call(name, args);
+        self.state = ActiveToolState::Executing;
+    }
+
+    fn append_output(&mut self, stream: BashStream, bytes: &[u8]) {
+        match stream {
+            BashStream::Stdout => self.stdout.extend_from_slice(bytes),
+            BashStream::Stderr => self.stderr.extend_from_slice(bytes),
+        }
+    }
+
+    fn finish(&mut self, name: String, args: String, result: String, outcome: Outcome) {
+        self.set_call(name, args);
+        self.preserve_timed_out_output();
+        self.state = ActiveToolState::Finished { result, outcome };
+    }
+
+    fn mark_unfinished(&mut self) -> bool {
+        if matches!(self.state, ActiveToolState::Finished { .. }) {
+            return false;
+        }
+        self.state = ActiveToolState::Unfinished;
+        true
+    }
+
     fn preserve_timed_out_output(&mut self) {
         let Some(report) = &mut self.bash_report else {
             return;
@@ -803,20 +846,8 @@ impl<O: Write, E: Write> Ui<O, E> {
         if self.active_transcript.is_empty() {
             self.commit_streamed_prose()?;
         }
-        let tool = self.ensure_active_tool(internal_call_id);
-        match update {
-            ToolCallUpdate::Name(name) => {
-                // Rig exposes the latest complete non-empty name, rather than
-                // an append-only fragment.
-                if !name.is_empty() {
-                    tool.name = name;
-                }
-            }
-            ToolCallUpdate::Arguments(delta) => {
-                tool.arguments_buffer.push_str(&delta);
-                tool.args.clone_from(&tool.arguments_buffer);
-            }
-        }
+        self.ensure_active_tool(internal_call_id)
+            .apply_delta(update);
         self.redraw_active_transcript()
     }
 
@@ -833,17 +864,14 @@ impl<O: Write, E: Write> Ui<O, E> {
                 if ui.active_transcript.is_empty() {
                     ui.commit_streamed_prose()?;
                 }
-                let tool = ui.ensure_active_tool(internal_call_id);
-                tool.name = name;
-                tool.args = args;
+                ui.ensure_active_tool(internal_call_id).set_call(name, args);
                 ui.redraw_active_transcript()
             });
         }
         self.stop_spinner()?;
         self.commit_streamed_prose()?;
-        let tool = self.ensure_active_tool(internal_call_id);
-        tool.name = name.clone();
-        tool.args = args.clone();
+        self.ensure_active_tool(internal_call_id)
+            .set_call(name.clone(), args.clone());
         writeln!(
             self.stderr,
             "{}: in progress",
@@ -859,10 +887,7 @@ impl<O: Write, E: Write> Ui<O, E> {
         args: String,
     ) -> io::Result<()> {
         self.stop_spinner()?;
-        let tool = self.ensure_active_tool(internal_call_id);
-        tool.name = name;
-        tool.args = args;
-        tool.state = ActiveToolState::Executing;
+        self.ensure_active_tool(internal_call_id).start(name, args);
         if self.stderr_is_tty {
             self.redraw_active_transcript()
         } else {
@@ -944,10 +969,7 @@ impl<O: Write, E: Write> Ui<O, E> {
             .tools_mut()
             .find(|tool| tool.is_executing("bash"))
         {
-            match stream {
-                BashStream::Stdout => tool.stdout.extend_from_slice(bytes),
-                BashStream::Stderr => tool.stderr.extend_from_slice(bytes),
-            }
+            tool.append_output(stream, bytes);
             true
         } else {
             false
@@ -986,25 +1008,19 @@ impl<O: Write, E: Write> Ui<O, E> {
         if !tty || self.active_transcript.is_empty() {
             self.commit_streamed_prose()?;
         }
-        let report_for_summary = {
-            let tool = self.ensure_active_tool(internal_call_id);
-            tool.name = name.clone();
-            tool.args = args.clone();
-            tool.preserve_timed_out_output();
-            tool.state = ActiveToolState::Finished {
-                result: result.clone(),
-                outcome: outcome.clone(),
-            };
-            tool.bash_report.clone()
-        };
+        let tool = self.active_transcript.ensure_tool(internal_call_id);
+        tool.finish(name, args, result, outcome);
         if tty {
             self.redraw_active_transcript()?;
-        } else {
-            writeln!(
-                self.stderr,
-                "{}",
-                plain_summary(&name, &args, &result, &outcome, report_for_summary.as_ref())
-            )?;
+        } else if let ActiveToolState::Finished { result, outcome } = &tool.state {
+            let summary = plain_summary(
+                &tool.name,
+                &tool.args,
+                result,
+                outcome,
+                tool.bash_report.as_ref(),
+            );
+            writeln!(self.stderr, "{summary}")?;
             self.stderr.flush()?;
         }
         self.start_spinner()
@@ -1055,9 +1071,7 @@ impl<O: Write, E: Write> Ui<O, E> {
     fn finish_active_transcript(&mut self, unfinished: bool) -> io::Result<()> {
         if unfinished {
             for tool in self.active_transcript.tools_mut() {
-                if !matches!(tool.state, ActiveToolState::Finished { .. }) {
-                    tool.state = ActiveToolState::Unfinished;
-                }
+                tool.mark_unfinished();
             }
             if self.stderr_is_tty {
                 self.redraw_active_transcript()?;

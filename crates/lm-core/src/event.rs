@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use tokio::sync::mpsc::UnboundedSender;
 
 /// Fire-and-forget progress transport. A closed renderer never changes the
@@ -43,15 +45,11 @@ pub struct EditSnapshot {
 }
 
 impl EditSnapshot {
-    pub fn from_edit(source: &str, old_text: &str, new_text: &str) -> Option<Self> {
-        let mut matches = source.match_indices(old_text);
-        let (index, _) = matches.next()?;
-        if matches.next().is_some() {
-            return None;
-        }
-
+    /// Capture context for an already verified match at a UTF-8 byte range.
+    pub fn from_match(source: &str, range: Range<usize>, new_text: &str) -> Self {
+        let old_text = &source[range.clone()];
         let lines: Vec<&str> = source.lines().collect();
-        let start_line = source[..index]
+        let start_line = source[..range.start]
             .bytes()
             .filter(|byte| *byte == b'\n')
             .count()
@@ -72,7 +70,7 @@ impl EditSnapshot {
             .map(|(offset, line)| (after_start + offset + 1, (*line).to_owned()))
             .collect();
 
-        Some(Self {
+        Self {
             start_line,
             before,
             after,
@@ -80,7 +78,7 @@ impl EditSnapshot {
             new_text: new_text.to_owned(),
             omitted_before: before_start > 0,
             omitted_after: after_end < lines.len(),
-        })
+        }
     }
 }
 

@@ -26,14 +26,7 @@ pub(crate) async fn run_shell(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     #[cfg(unix)]
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setpgid(0, 0) == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    command.process_group(0);
     let mut child = command
         .spawn()
         .map_err(|error| CommandError::Message(format!("start shell: {error}")))?;

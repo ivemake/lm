@@ -14,7 +14,10 @@ use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat};
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
-use crate::config::ConfigPaths;
+use crate::{
+    config::ConfigPaths,
+    frontmatter::{HeaderError, split_header},
+};
 
 #[cfg(test)]
 mod tests;
@@ -375,25 +378,18 @@ fn parse(text: &str, name: &str) -> std::result::Result<String, String> {
     if opening.trim_end() != "---" {
         return Err("missing opening YAML frontmatter delimiter".into());
     }
-    let lines = rest.split_inclusive('\n');
-    let mut end = 0;
-    for line in lines {
-        if line.trim_end() == "---" {
-            let options = serde_saphyr::options! { no_schema: true, strict_booleans: true };
-            let meta: Header = serde_saphyr::from_str_with_options(&rest[..end], options)
-                .map_err(|e| format!("invalid YAML frontmatter: {e}"))?;
-            if meta.name != name {
-                return Err("frontmatter name must match the skill directory".into());
-            }
-            if meta.description.trim().is_empty() || meta.description.chars().count() > 1024 {
-                return Err("description must contain 1–1024 characters and not be blank".into());
-            }
-            return Ok(meta.description);
-        }
-        end += line.len();
-        if end > MAX_HEADER {
-            return Err("frontmatter exceeds 16 KiB".into());
-        }
+    let (yaml, _) = split_header(rest, Some(MAX_HEADER)).map_err(|error| match error {
+        HeaderError::MissingDelimiter => "missing closing YAML frontmatter delimiter",
+        HeaderError::TooLarge => "frontmatter exceeds 16 KiB",
+    })?;
+    let options = serde_saphyr::options! { no_schema: true, strict_booleans: true };
+    let meta: Header = serde_saphyr::from_str_with_options(yaml, options)
+        .map_err(|e| format!("invalid YAML frontmatter: {e}"))?;
+    if meta.name != name {
+        return Err("frontmatter name must match the skill directory".into());
     }
-    Err("missing closing YAML frontmatter delimiter".into())
+    if meta.description.trim().is_empty() || meta.description.chars().count() > 1024 {
+        return Err("description must contain 1–1024 characters and not be blank".into());
+    }
+    Ok(meta.description)
 }

@@ -267,30 +267,21 @@ pub async fn edit_with_snapshot(
         .read_bytes_limited(&destination, MAX_EDIT_BYTES as usize)
         .await
         .map_err(|error| format!("read {}: {error}", path.display()))?;
-    let text = String::from_utf8(bytes)
+    let mut text = String::from_utf8(bytes)
         .map_err(|_| format!("{} is not valid UTF-8 text", path.display()))?;
-    let matches: Vec<_> = text
-        .match_indices(&args.old_text)
-        .map(|(index, _)| index)
-        .collect();
-    match matches.as_slice() {
-        [] => Err("old_text was not found".into()),
-        [index] => {
-            let snapshot = EditSnapshot::from_edit(&text, &args.old_text, &args.new_text)
-                .expect("old_text was verified to have exactly one match");
-            let mut updated =
-                String::with_capacity(text.len() - args.old_text.len() + args.new_text.len());
-            updated.push_str(&text[..*index]);
-            updated.push_str(&args.new_text);
-            updated.push_str(&text[*index + args.old_text.len()..]);
-            atomic_write(sandbox, &path, Some(&destination), updated.as_bytes()).await?;
-            Ok((format!("updated {}", args.path), snapshot))
-        }
-        _ => Err(format!(
-            "old_text matched {} locations; it must match exactly once",
-            matches.len()
-        )),
+    let mut matches = text.match_indices(&args.old_text);
+    let (index, matched) = matches.next().ok_or("old_text was not found")?;
+    let range = index..index + matched.len();
+    let count = 1 + matches.count();
+    if count != 1 {
+        return Err(format!(
+            "old_text matched {count} locations; it must match exactly once"
+        ));
     }
+    let snapshot = EditSnapshot::from_match(&text, range.clone(), &args.new_text);
+    text.replace_range(range, &args.new_text);
+    atomic_write(sandbox, &path, Some(&destination), text.as_bytes()).await?;
+    Ok((format!("updated {}", args.path), snapshot))
 }
 
 async fn atomic_write(
@@ -371,31 +362,40 @@ mod tests {
             },
         )
         .await;
-        assert!(result.unwrap_err().contains("2 locations"));
+        assert_eq!(
+            result.unwrap_err(),
+            "old_text matched 2 locations; it must match exactly once"
+        );
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("file")).unwrap(),
+            "one two one"
+        );
     }
 
     #[tokio::test]
     async fn edit_returns_preview_from_the_mutated_source() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
-        std::fs::write(temp.path().join("file"), "before\nold\nafter\n").unwrap();
+        std::fs::write(temp.path().join("file"), "before 界\n元の文\nafter\n").unwrap();
         let sandbox = SandboxTurn::for_test_with_allow_writes(temp.path(), true);
         let (_, snapshot) = edit_with_snapshot(
             &sandbox,
             EditArgs {
                 path: "file".into(),
-                old_text: "old".into(),
-                new_text: "new".into(),
+                old_text: "元の文".into(),
+                new_text: "😀 new".into(),
             },
         )
         .await
         .unwrap();
 
         assert_eq!(snapshot.start_line, 2);
-        assert_eq!(snapshot.before, vec![(1, "before".into())]);
+        assert_eq!(snapshot.before, vec![(1, "before 界".into())]);
         assert_eq!(snapshot.after, vec![(3, "after".into())]);
+        assert_eq!(snapshot.old_text, "元の文");
+        assert_eq!(snapshot.new_text, "😀 new");
         assert_eq!(
             std::fs::read_to_string(temp.path().join("file")).unwrap(),
-            "before\nnew\nafter\n"
+            "before 界\n😀 new\nafter\n"
         );
     }
 

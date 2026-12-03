@@ -208,9 +208,11 @@ fn initial_spacing_is_inside_the_synchronized_frame() {
 #[test]
 fn metadata_and_idle_ticks_do_not_open_synchronized_updates() {
     let mut ui = Ui::new(Vec::new(), FaultWriter::default(), true, 40);
-    ui.handle(UiEvent::EditPreview(
-        EditSnapshot::from_edit("old", "old", "new").unwrap(),
-    ))
+    ui.handle(UiEvent::EditPreview(EditSnapshot::from_match(
+        "old",
+        0..3,
+        "new",
+    )))
     .unwrap();
     ui.handle(UiEvent::BashFinished(BashReport {
         status: crate::event::BashStatus::Exited(0),
@@ -876,37 +878,38 @@ fn non_tty_ignores_intermediate_bash_output() {
 }
 
 #[test]
-fn timed_out_bash_keeps_output_that_was_streamed_live() {
-    let mut ui = Ui::new(Vec::new(), Vec::new(), true, 80);
+fn timed_out_and_interrupted_bash_keep_live_output_in_both_terminal_modes() {
     let args = r#"{"command":"printf partial","timeout_seconds":1}"#;
-    ui.handle(UiEvent::ToolCall {
+    let start = || UiEvent::ToolExecutionStarted {
         name: "bash".into(),
         internal_call_id: "1".into(),
         args: args.into(),
-    })
-    .unwrap();
-    ui.handle(UiEvent::ToolExecutionStarted {
-        name: "bash".into(),
-        internal_call_id: "1".into(),
-        args: args.into(),
-    })
-    .unwrap();
-    ui.handle(UiEvent::BashOutput {
-        stream: BashStream::Stdout,
-        bytes: b"partial output".to_vec(),
-    })
-    .unwrap();
-    ui.handle(UiEvent::BashFinished(BashReport {
-        status: BashStatus::TimedOut { seconds: 1 },
-        stdout: Vec::new(),
-        stderr: Vec::new(),
-        stdout_truncated: false,
-        stderr_truncated: false,
-    }))
-    .unwrap();
+    };
+    let output = |stream, bytes: &[u8]| UiEvent::BashOutput {
+        stream,
+        bytes: bytes.to_vec(),
+    };
+    for scrollback in [false, true] {
+        let mut ui = Ui::new(Vec::new(), Vec::new(), true, 80);
+        if scrollback {
+            ui.enable_scrollback(80, 24);
+        }
+        ui.handle(start()).unwrap();
+        ui.handle(output(BashStream::Stdout, b"partial output"))
+            .unwrap();
+        ui.handle(output(BashStream::Stderr, b"partial error"))
+            .unwrap();
+        ui.handle(UiEvent::BashFinished(BashReport {
+            status: BashStatus::TimedOut { seconds: 1 },
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        }))
+        .unwrap();
 
-    let update_start = ui.stderr.len();
-    ui.handle(UiEvent::ToolResult {
+        let update_start = ui.stderr.len();
+        ui.handle(UiEvent::ToolResult {
             name: "bash".into(),
             internal_call_id: "1".into(),
             args: args.into(),
@@ -917,10 +920,31 @@ fn timed_out_bash_keeps_output_that_was_streamed_live() {
             },
         })
         .unwrap();
+        let update = strip_ansi(&ui.stderr[update_start..]);
+        for text in [
+            "partial output",
+            "partial error",
+            "Command timed out after 1s",
+        ] {
+            assert!(update.contains(text), "scrollback={scrollback}: {update:?}");
+        }
 
-    let update = strip_ansi(&ui.stderr[update_start..]);
-    assert!(update.contains("partial output"), "{update:?}");
-    assert!(update.contains("Command timed out after 1s"), "{update:?}");
+        ui.handle(UiEvent::CompletionCall).unwrap();
+        ui.handle(start()).unwrap();
+        ui.handle(output(BashStream::Stdout, b"interrupted output"))
+            .unwrap();
+        let update_start = ui.stderr.len();
+        ui.handle(UiEvent::LlmRequestRetry {
+            attempt: 1,
+            delay: Duration::from_secs(1),
+            reason: "offline".into(),
+        })
+        .unwrap();
+        let update = strip_ansi(&ui.stderr[update_start..]);
+        for text in ["interrupted output", "unfinished", "retry #1"] {
+            assert!(update.contains(text), "scrollback={scrollback}: {update:?}");
+        }
+    }
 }
 
 #[test]

@@ -366,7 +366,7 @@ async fn summaries_ignore_unrelated_entries_and_reject_bad_timestamps() {
     assert_eq!(list(&context, &cancellation).await.unwrap().len(), 1);
     save_log(
         &session.log_path,
-        &SessionLog {
+        SessionLog {
             id: session.id.clone(),
             created_at: "invalid".into(),
             turns: Vec::new(),

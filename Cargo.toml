@@ -34,6 +34,7 @@ similar = "3.2.1"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["net", "fs", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
 toml = "1.2.3"
 unicode-width = "0.2.3"
 uuid = { version = "1.29.3", features = ["v4"] }

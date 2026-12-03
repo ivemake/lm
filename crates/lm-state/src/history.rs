@@ -70,7 +70,7 @@ impl StoredHistory {
             .iter()
             .enumerate()
             .map(|(index, value)| {
-                let message: Message = serde_json::from_value(value.clone()).map_err(|error| {
+                let message = Message::deserialize(value).map_err(|error| {
                     Error::Agent(format!(
                         "decode session history message {}: {error}",
                         index + 1

@@ -61,7 +61,7 @@ impl Invocation {
             new: options.new,
             btw: options.btw,
             model: options.model,
-            effort: options.effort.map(Into::into),
+            effort: options.effort,
             allow_writes: options.allow_writes,
             attachments: &attachments,
             ports: &options.ports,
@@ -412,15 +412,7 @@ fn history_excerpt(value: &str) -> String {
     excerpt
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SessionMode {
-    Ephemeral,
-    ReadOnlyHistory,
-    Persist,
-}
-
 struct PreparedSession {
-    mode: SessionMode,
     guard: Option<SessionWriteGuard>,
     history: Vec<Message>,
 }
@@ -508,10 +500,7 @@ async fn run_prompt(request: PromptRequest<'_>) -> Result<String> {
     })
     .await?;
 
-    if prepared.mode == SessionMode::Persist {
-        let guard = prepared
-            .guard
-            .expect("persist mode owns an exclusive session guard");
+    if let Some(guard) = prepared.guard {
         let attachment_refs = guard.store_attachments(attachments)?;
         let messages = guard.store_messages(outcome.messages)?;
         guard.append(Turn {
@@ -536,7 +525,6 @@ async fn prepare_session(
 ) -> Result<PreparedSession> {
     let Some(context) = context else {
         return Ok(PreparedSession {
-            mode: SessionMode::Ephemeral,
             guard: None,
             history: Vec::new(),
         });
@@ -547,7 +535,6 @@ async fn prepare_session(
         let stored = guard.history()?;
         drop(guard);
         return Ok(PreparedSession {
-            mode: SessionMode::ReadOnlyHistory,
             guard: None,
             history: stored,
         });
@@ -561,7 +548,6 @@ async fn prepare_session(
     let guard = current.lock_exclusive(cancellation).await?;
     let stored = guard.history()?;
     Ok(PreparedSession {
-        mode: SessionMode::Persist,
         guard: Some(guard),
         history: stored,
     })
@@ -582,6 +568,52 @@ mod tests {
             response: response.into(),
             messages: Default::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn only_persistent_prompts_keep_the_session_locked() {
+        let temp = tempfile::tempdir().unwrap();
+        let context = context::initialize(temp.path()).unwrap();
+        let cancellation = Cancellation::new();
+        let ephemeral = prepare_session(None, false, false, &cancellation)
+            .await
+            .unwrap();
+        assert!(ephemeral.guard.is_none());
+        assert!(ephemeral.history.is_empty());
+
+        let persistent = prepare_session(Some(&context), true, false, &cancellation)
+            .await
+            .unwrap();
+        let current = session::current(&context).unwrap().unwrap();
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::ZERO,
+                current.lock_shared(&cancellation)
+            )
+            .await
+            .is_err()
+        );
+        let messages = vec![Message::user("hello")];
+        let mut saved = turn("hello", "world");
+        let guard = persistent.guard.unwrap();
+        saved.messages = guard.store_messages(messages.clone()).unwrap();
+        guard.append(saved).unwrap();
+        drop(guard);
+
+        let read_only = prepare_session(Some(&context), false, true, &cancellation)
+            .await
+            .unwrap();
+        assert!(read_only.guard.is_none());
+        assert_eq!(read_only.history, messages);
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::ZERO,
+                current.lock_exclusive(&cancellation)
+            )
+            .await
+            .unwrap()
+            .is_ok()
+        );
     }
 
     #[test]

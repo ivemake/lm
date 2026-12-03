@@ -22,6 +22,7 @@ use crate::{
     config::Provider,
     context::Context,
     history::{PREVIOUS_SCHEMA_VERSION, SCHEMA_VERSION, StoredHistory},
+    private_fs::{LockMode, atomic_replace, lock_file},
 };
 
 pub const MAX_READ_IMAGE_BYTES: usize = 10 * 1024 * 1024;
@@ -209,7 +210,7 @@ pub struct SessionLog {
 
 struct SessionGuard {
     session: Session,
-    _lock: FileLock,
+    _lock: File,
 }
 
 pub struct SessionReadGuard(SessionGuard);
@@ -288,7 +289,7 @@ impl SessionWriteGuard {
     pub fn append(&self, turn: Turn) -> Result<()> {
         let mut log = self.load()?;
         log.turns.push(turn);
-        save_log(&self.0.session.log_path, &log)
+        save_log(&self.0.session.log_path, log)
     }
 }
 
@@ -594,7 +595,7 @@ fn timestamp(value: &str, path: &Path) -> Result<chrono::DateTime<Utc>> {
 pub async fn list(context: &Context, cancellation: &Cancellation) -> Result<Vec<SessionSummary>> {
     validate_store(context)?;
     // Prevent enumeration from observing a newly created session before its log exists.
-    let _context_lock = FileLock::shared(&context.lm_dir.join(".lock"), cancellation).await?;
+    let _context_lock = lock_session_dir(&context.lm_dir, LockMode::Shared, cancellation).await?;
     let entries = std::fs::read_dir(context.sessions_dir())
         .map_err(|error| Error::io("read", context.sessions_dir(), error))?;
     let mut summaries = Vec::new();
@@ -634,7 +635,8 @@ pub async fn list(context: &Context, cancellation: &Cancellation) -> Result<Vec<
 
 pub async fn switch(context: &Context, id: &str, cancellation: &Cancellation) -> Result<Session> {
     validate_store(context)?;
-    let _context_lock = FileLock::exclusive(&context.lm_dir.join(".lock"), cancellation).await?;
+    let _context_lock =
+        lock_session_dir(&context.lm_dir, LockMode::Exclusive, cancellation).await?;
     let session = session_by_id(context, id)?;
     let guard = session.lock_shared(cancellation).await?;
     guard.load()?;
@@ -650,7 +652,8 @@ pub async fn switch(context: &Context, id: &str, cancellation: &Cancellation) ->
 
 pub async fn current_or_create(context: &Context, cancellation: &Cancellation) -> Result<Session> {
     validate_store(context)?;
-    let _context_lock = FileLock::exclusive(&context.lm_dir.join(".lock"), cancellation).await?;
+    let _context_lock =
+        lock_session_dir(&context.lm_dir, LockMode::Exclusive, cancellation).await?;
     match current(context)? {
         Some(session) => Ok(session),
         None => create_locked(context),
@@ -659,7 +662,8 @@ pub async fn current_or_create(context: &Context, cancellation: &Cancellation) -
 
 pub async fn create_current(context: &Context, cancellation: &Cancellation) -> Result<Session> {
     validate_store(context)?;
-    let _context_lock = FileLock::exclusive(&context.lm_dir.join(".lock"), cancellation).await?;
+    let _context_lock =
+        lock_session_dir(&context.lm_dir, LockMode::Exclusive, cancellation).await?;
     create_locked(context)
 }
 
@@ -708,7 +712,7 @@ fn create_locked(context: &Context) -> Result<Session> {
         created_at: now(),
         turns: Vec::new(),
     };
-    save_log(&session.log_path, &log)?;
+    save_log(&session.log_path, log)?;
     set_current(context, &session)?;
     Ok(session)
 }
@@ -732,18 +736,22 @@ fn set_current(context: &Context, session: &Session) -> Result<()> {
     result
 }
 
+async fn lock_session_dir(dir: &Path, mode: LockMode, cancellation: &Cancellation) -> Result<File> {
+    lock_file(&dir.join(".lock"), mode, Some(cancellation)).await
+}
+
 impl Session {
     pub async fn lock_exclusive(&self, cancellation: &Cancellation) -> Result<SessionWriteGuard> {
         Ok(SessionWriteGuard(SessionGuard {
             session: self.clone(),
-            _lock: FileLock::exclusive(&self.dir.join(".lock"), cancellation).await?,
+            _lock: lock_session_dir(&self.dir, LockMode::Exclusive, cancellation).await?,
         }))
     }
 
     pub async fn lock_shared(&self, cancellation: &Cancellation) -> Result<SessionReadGuard> {
         Ok(SessionReadGuard(SessionGuard {
             session: self.clone(),
-            _lock: FileLock::shared(&self.dir.join(".lock"), cancellation).await?,
+            _lock: lock_session_dir(&self.dir, LockMode::Shared, cancellation).await?,
         }))
     }
 }
@@ -814,47 +822,22 @@ fn load_log(path: &Path) -> Result<SessionLog> {
     })
 }
 
-fn save_log(path: &Path, log: &SessionLog) -> Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| Error::Message(format!("invalid session path {}", path.display())))?;
-    let temporary = parent.join(format!(".log.{}.tmp", Uuid::new_v4()));
-    let result = (|| {
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)
-            .map_err(|error| Error::io("create", &temporary, error))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                .map_err(|error| Error::io("set permissions on", &temporary, error))?;
-        }
+fn save_log(path: &Path, log: SessionLog) -> Result<()> {
+    atomic_replace(path, ".log.", true, |file, temporary| {
         write_record(
-            &mut file,
+            file,
             &Record::Session {
                 version: SCHEMA_VERSION,
-                id: log.id.clone(),
-                created_at: log.created_at.clone(),
+                id: log.id,
+                created_at: log.created_at,
             },
-            &temporary,
+            temporary,
         )?;
-        for turn in &log.turns {
-            write_record(&mut file, &Record::Turn { turn: turn.clone() }, &temporary)?;
-        }
-        file.sync_all()
-            .map_err(|error| Error::io("flush", &temporary, error))?;
-        std::fs::rename(&temporary, path).map_err(|error| Error::io("replace", path, error))?;
-        if let Ok(directory) = File::open(parent) {
-            let _ = directory.sync_all();
+        for turn in log.turns {
+            write_record(file, &Record::Turn { turn }, temporary)?;
         }
         Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
+    })
 }
 
 fn write_record(file: &mut File, record: &Record, path: &Path) -> Result<()> {
@@ -862,64 +845,6 @@ fn write_record(file: &mut File, record: &Record, path: &Path) -> Result<()> {
         .map_err(|error| Error::Message(format!("serialize {}: {error}", path.display())))?;
     file.write_all(b"\n")
         .map_err(|error| Error::io("write", path, error))
-}
-
-struct FileLock {
-    file: File,
-}
-
-impl FileLock {
-    async fn exclusive(path: &Path, cancellation: &Cancellation) -> Result<Self> {
-        Self::acquire(path, libc::LOCK_EX, cancellation).await
-    }
-
-    async fn shared(path: &Path, cancellation: &Cancellation) -> Result<Self> {
-        Self::acquire(path, libc::LOCK_SH, cancellation).await
-    }
-
-    async fn acquire(
-        path: &Path,
-        operation: libc::c_int,
-        cancellation: &Cancellation,
-    ) -> Result<Self> {
-        use std::os::fd::AsRawFd;
-        let mut options = OpenOptions::new();
-        options.create(true).truncate(false).read(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW);
-        }
-        let file = options
-            .open(path)
-            .map_err(|error| Error::io("open", path, error))?;
-        loop {
-            let result = unsafe { libc::flock(file.as_raw_fd(), operation | libc::LOCK_NB) };
-            if result == 0 {
-                return Ok(Self { file });
-            }
-            let error = std::io::Error::last_os_error();
-            match error.kind() {
-                std::io::ErrorKind::Interrupted => continue,
-                std::io::ErrorKind::WouldBlock => {
-                    tokio::select! {
-                        _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {},
-                        _ = cancellation.cancelled() => return Err(Error::Interrupted),
-                    }
-                }
-                _ => return Err(Error::io("lock", path, error)),
-            }
-        }
-    }
-}
-
-impl Drop for FileLock {
-    fn drop(&mut self) {
-        use std::os::fd::AsRawFd;
-        unsafe {
-            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-        }
-    }
 }
 
 #[cfg(test)]

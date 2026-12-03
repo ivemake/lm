@@ -1,5 +1,6 @@
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
+    io::Write,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -9,10 +10,12 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use uuid::Uuid;
 
 use lm_core::{Error, EventSink, ProgressEvent, Result};
-use lm_state::session;
+use lm_state::{
+    private_fs::{LockMode, atomic_replace, lock_file},
+    session,
+};
 
 const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const AUTH_BASE: &str = "https://auth.openai.com";
@@ -73,7 +76,7 @@ pub fn codex_home() -> Result<PathBuf> {
 pub async fn access() -> Result<CodexAccess> {
     let home = codex_home()?;
     let path = home.join("auth.json");
-    let _lock = AuthLock::acquire(&home.join("auth.json.lm.lock")).await?;
+    let _lock = lock_auth(&home).await?;
     let bytes = std::fs::read(&path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             Error::Message(
@@ -204,7 +207,7 @@ pub async fn login(events: &EventSink) -> Result<()> {
 
     let home = codex_home()?;
     let path = home.join("auth.json");
-    let _lock = AuthLock::acquire(&home.join("auth.json.lm.lock")).await?;
+    let _lock = lock_auth(&home).await?;
     let mut document = std::fs::read(&path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<AuthDocument>(&bytes).ok())
@@ -356,28 +359,12 @@ fn save_auth(home: &Path, path: &Path, document: &AuthDocument) -> Result<()> {
         std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o700))
             .map_err(|error| Error::io("set permissions on", home, error))?;
     }
-    let temporary = home.join(format!(".auth.{}.tmp", Uuid::new_v4()));
     let encoded = serde_json::to_vec_pretty(document)
         .map_err(|error| Error::Message(format!("serialize Codex credentials: {error}")))?;
-    let result = (|| {
-        std::fs::write(&temporary, encoded)
-            .map_err(|error| Error::io("write", &temporary, error))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))
-                .map_err(|error| Error::io("set permissions on", &temporary, error))?;
-        }
-        File::open(&temporary)
-            .and_then(|file| file.sync_all())
-            .map_err(|error| Error::io("flush", &temporary, error))?;
-        std::fs::rename(&temporary, path).map_err(|error| Error::io("replace", path, error))?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
+    atomic_replace(path, ".auth.", false, |file, temporary| {
+        file.write_all(&encoded)
+            .map_err(|error| Error::io("write", temporary, error))
+    })
 }
 
 #[derive(Deserialize)]
@@ -400,47 +387,9 @@ struct TokenResponse {
     id_token: Option<String>,
 }
 
-struct AuthLock(File);
-
-impl AuthLock {
-    async fn acquire(path: &Path) -> Result<Self> {
-        use std::os::fd::AsRawFd;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| Error::io("create", parent, error))?;
-        }
-        let mut options = OpenOptions::new();
-        options.create(true).truncate(false).read(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW);
-        }
-        let file = options
-            .open(path)
-            .map_err(|error| Error::io("open", path, error))?;
-        loop {
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                return Ok(Self(file));
-            }
-            let error = std::io::Error::last_os_error();
-            match error.kind() {
-                std::io::ErrorKind::Interrupted => continue,
-                std::io::ErrorKind::WouldBlock => {
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
-                _ => return Err(Error::io("lock", path, error)),
-            }
-        }
-    }
-}
-
-impl Drop for AuthLock {
-    fn drop(&mut self) {
-        use std::os::fd::AsRawFd;
-        unsafe {
-            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
-        }
-    }
+async fn lock_auth(home: &Path) -> Result<File> {
+    std::fs::create_dir_all(home).map_err(|error| Error::io("create", home, error))?;
+    lock_file(&home.join("auth.json.lm.lock"), LockMode::Exclusive, None).await
 }
 
 #[cfg(test)]

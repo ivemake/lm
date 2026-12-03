@@ -7,7 +7,7 @@ use std::{
     path::Path,
 };
 
-use lm_core::{Cancellation, Error, Result};
+use lm_core::{Cancellation, Error, ReasoningEffort, Result};
 use lm_state::{
     config::ModelSelection, frontmatter::split_at_closing_delimiter, templates::Expansion,
 };
@@ -17,7 +17,7 @@ use serde::Deserialize;
 
 mod editor;
 
-use crate::cli::{PromptOptions, ReasoningEffort};
+use crate::cli::PromptOptions;
 
 const COMMENT: &str = "# Optional settings: template, model, effort, write, to-host, to-guest.";
 
@@ -27,12 +27,7 @@ fn render(options: &PromptOptions, body: &str) -> String {
         writeln!(out, "model: {}", serde_json::json!(model.to_string())).unwrap();
     }
     if let Some(effort) = options.effort {
-        writeln!(
-            out,
-            "effort: {}",
-            lm_core::ReasoningEffort::from(effort).as_str()
-        )
-        .unwrap();
+        writeln!(out, "effort: {}", effort.as_str()).unwrap();
     }
     if options.allow_writes {
         out.push_str("write: true\n");
@@ -325,6 +320,22 @@ mod tests {
         fs::write(&plan, "$1").unwrap();
         assert!(submit("").unwrap_err().to_string().contains("empty prompt"));
         assert!(finish("\n", &mut opts, no_lookup).is_err());
+    }
+
+    #[test]
+    fn supported_efforts_round_trip_without_confusing_none_with_omission() {
+        assert_eq!(parse("body").unwrap().0.effort, None);
+        assert_eq!(
+            parse("---\neffort: null\n---\nbody").unwrap().0.effort,
+            None
+        );
+        for effort in ReasoningEffort::ALL {
+            let opts = options(&["lm", "--effort", effort.as_str()]);
+            let draft = render(&opts, "body");
+            let (settings, body) = parse(&draft).unwrap();
+            assert_eq!(settings.effort, Some(effort));
+            assert_eq!(body, "body");
+        }
     }
 
     #[test]

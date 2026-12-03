@@ -156,9 +156,8 @@ impl Screen {
         for &index in &self.tools {
             let entry = &mut self.entries[index];
             if let ActiveItem::Tool(tool) = &mut entry.item
-                && !matches!(tool.state, ActiveToolState::Finished { .. })
+                && tool.mark_unfinished()
             {
-                tool.state = ActiveToolState::Unfinished;
                 entry.dirty = true;
             }
         }
@@ -197,49 +196,26 @@ impl Screen {
             UiEvent::ToolCallDelta {
                 internal_call_id,
                 update,
-            } => {
-                let tool = self.tool(internal_call_id);
-                match update {
-                    ToolCallUpdate::Name(name) if !name.is_empty() => tool.name = name,
-                    ToolCallUpdate::Arguments(delta) => {
-                        tool.arguments_buffer.push_str(&delta);
-                        tool.args.clone_from(&tool.arguments_buffer);
-                    }
-                    _ => {}
-                }
-            }
+            } => self.tool(internal_call_id).apply_delta(update),
             UiEvent::ToolCall {
                 name,
                 internal_call_id,
                 args,
-            } => {
-                let tool = self.tool(internal_call_id);
-                tool.name = name;
-                tool.args = args;
-            }
+            } => self.tool(internal_call_id).set_call(name, args),
             UiEvent::ToolExecutionStarted {
                 name,
                 internal_call_id,
                 args,
-            } => {
-                let tool = self.tool(internal_call_id);
-                tool.name = name;
-                tool.args = args;
-                tool.state = ActiveToolState::Executing;
-            }
+            } => self.tool(internal_call_id).start(name, args),
             UiEvent::ToolResult {
                 name,
                 internal_call_id,
                 args,
                 result,
                 outcome,
-            } => {
-                let tool = self.tool(internal_call_id);
-                tool.name = name;
-                tool.args = args;
-                tool.preserve_timed_out_output();
-                tool.state = ActiveToolState::Finished { result, outcome };
-            }
+            } => self
+                .tool(internal_call_id)
+                .finish(name, args, result, outcome),
             UiEvent::EditPreview(snapshot) => {
                 if let Some(tool) = self.executing("edit") {
                     tool.edit = Some(snapshot);
@@ -252,10 +228,7 @@ impl Screen {
             }
             UiEvent::BashOutput { stream, bytes } => {
                 if let Some(tool) = self.executing("bash") {
-                    match stream {
-                        BashStream::Stdout => tool.stdout.extend_from_slice(&bytes),
-                        BashStream::Stderr => tool.stderr.extend_from_slice(&bytes),
-                    }
+                    tool.append_output(stream, &bytes);
                 }
             }
             UiEvent::InvalidToolCall { name, args } => {
