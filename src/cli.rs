@@ -5,7 +5,8 @@ pub use lm_core::{PortMapping, RemotePortMapping};
 #[cfg(test)]
 use lm_core::{validate_ports, validate_remote_ports};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ReasoningEffort {
     None,
     Minimal,
@@ -36,54 +37,12 @@ impl From<ReasoningEffort> for lm_core::ReasoningEffort {
     args_conflicts_with_subcommands = true
 )]
 pub struct Cli {
-    /// Start a new session before sending the prompt.
-    #[arg(long, conflicts_with = "btw", requires = "prompt")]
-    pub new: bool,
+    #[command(flatten)]
+    pub options: PromptOptions,
 
-    /// Use current session history without appending this turn.
-    #[arg(long, conflicts_with = "new", requires = "prompt")]
-    pub btw: bool,
-
-    /// Use a provider-qualified model for this prompt instead of the configured model.
-    #[arg(
-        short = 'm',
-        long,
-        value_name = "PROVIDER/MODEL",
-        value_parser = parse_model,
-        requires = "prompt"
-    )]
-    pub model: Option<ModelSelection>,
-
-    /// Set the model's reasoning effort for this prompt.
-    #[arg(short = 'e', long, value_enum, requires = "prompt")]
-    pub effort: Option<ReasoningEffort>,
-
-    /// Allow writes to the guest workspace for this prompt (read-only by default).
-    #[arg(short = 'w', long = "write", requires = "prompt")]
-    pub allow_writes: bool,
-
-    /// Attach a file to the prompt through the model API (repeatable).
-    #[arg(short = 'a', long = "attach", value_name = "PATH", requires = "prompt")]
-    pub attachments: Vec<std::path::PathBuf>,
-
-    /// Publish a TCP port on 127.0.0.1 for this invocation (repeatable).
-    /// A single number uses the same host and guest port.
-    #[arg(
-        short = 'L',
-        long = "local-forward",
-        value_name = "HOST:GUEST|PORT",
-        requires = "prompt"
-    )]
-    pub ports: Vec<PortMapping>,
-
-    /// Forward guest loopback TCP to host loopback (repeatable; requires guest socat).
-    #[arg(
-        short = 'R',
-        long = "remote-forward",
-        value_name = "GUEST:HOST|PORT",
-        requires = "prompt"
-    )]
-    pub remote_ports: Vec<RemotePortMapping>,
+    /// Compose in $EDITOR before running (automatic when PROMPT is omitted).
+    #[arg(short = 'i', long)]
+    pub edit: bool,
 
     #[command(subcommand)]
     pub command: Option<Command>,
@@ -101,11 +60,45 @@ pub struct Cli {
     pub template_args: Vec<String>,
 }
 
-impl Cli {
-    /// Whether this invocation runs the agent rather than a status or subcommand operation.
-    pub fn executes_prompt(&self) -> bool {
-        self.command.is_none() && self.prompt.is_some()
-    }
+#[derive(Debug, Args)]
+pub struct PromptOptions {
+    /// Start a new session before sending the prompt.
+    #[arg(long, conflicts_with = "btw")]
+    pub new: bool,
+
+    /// Use current session history without appending this turn.
+    #[arg(long, conflicts_with = "new")]
+    pub btw: bool,
+
+    /// Use a provider-qualified model for this prompt instead of the configured model.
+    #[arg(
+        short = 'm',
+        long,
+        value_name = "PROVIDER/MODEL",
+        value_parser = parse_model
+    )]
+    pub model: Option<ModelSelection>,
+
+    /// Set the model's reasoning effort for this prompt.
+    #[arg(short = 'e', long, value_enum)]
+    pub effort: Option<ReasoningEffort>,
+
+    /// Allow writes to the guest workspace for this prompt (read-only by default).
+    #[arg(short = 'w', long = "write")]
+    pub allow_writes: bool,
+
+    /// Attach a file to the prompt through the model API (repeatable).
+    #[arg(short = 'a', long = "attach", value_name = "PATH")]
+    pub attachments: Vec<std::path::PathBuf>,
+
+    /// Publish a TCP port on 127.0.0.1 for this invocation (repeatable).
+    /// A single number uses the same host and guest port.
+    #[arg(short = 'L', long = "local-forward", value_name = "HOST:GUEST|PORT")]
+    pub ports: Vec<PortMapping>,
+
+    /// Forward guest loopback TCP to host loopback (repeatable; requires guest socat).
+    #[arg(short = 'R', long = "remote-forward", value_name = "GUEST:HOST|PORT")]
+    pub remote_ports: Vec<RemotePortMapping>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -207,10 +200,10 @@ mod tests {
     #[test]
     fn template_invocations_share_prompt_flags_but_not_literal_parsing() {
         let cli = parse(&["lm", "--btw", "--template", "history"]).unwrap();
-        assert!(cli.template && cli.executes_prompt() && cli.template_args.is_empty());
+        assert!(cli.template && cli.command.is_none() && cli.template_args.is_empty());
         assert_eq!(cli.prompt.as_deref(), Some("history"));
         let cli = parse(&["lm", "-t", "review", "API stability", "-w", "--", "-x"]).unwrap();
-        assert!(cli.template && cli.allow_writes);
+        assert!(cli.template && cli.options.allow_writes);
         assert_eq!(cli.template_args, ["API stability", "-x"]);
         for args in [
             vec!["lm", "-t"],
@@ -229,16 +222,16 @@ mod tests {
     #[test]
     fn only_prompt_invocations_are_execution() {
         for args in [
+            vec!["lm"],
             vec!["lm", "hello"],
             vec!["lm", "--new", "hello"],
             vec!["lm", "--", "history"],
         ] {
-            assert!(parse(&args).unwrap().executes_prompt(), "{args:?}");
+            assert!(parse(&args).unwrap().command.is_none(), "{args:?}");
         }
 
         let id = "550e8400-e29b-41d4-a716-446655440000";
         for args in [
-            vec!["lm"],
             vec!["lm", "init"],
             vec!["lm", "history"],
             vec!["lm", "show"],
@@ -247,7 +240,7 @@ mod tests {
             vec!["lm", "config", "get", "model"],
             vec!["lm", "auth", "login", "codex"],
         ] {
-            assert!(!parse(&args).unwrap().executes_prompt(), "{args:?}");
+            assert!(parse(&args).unwrap().command.is_some(), "{args:?}");
         }
     }
 
@@ -255,20 +248,20 @@ mod tests {
     fn skills_command_takes_no_arguments_and_preserves_literal_prompt() {
         let cli = parse(&["lm", "skills"]).unwrap();
         assert!(matches!(cli.command, Some(super::Command::Skills)));
-        assert!(!cli.executes_prompt());
+        assert!(cli.command.is_some());
         for arg in ["extra", "--new", "--all", "-w"] {
             assert!(parse(&["lm", "skills", arg]).is_err());
         }
         let cli = parse(&["lm", "--", "skills"]).unwrap();
         assert_eq!(cli.prompt.as_deref(), Some("skills"));
-        assert!(cli.executes_prompt());
+        assert!(cli.command.is_none());
     }
 
     #[test]
     fn templates_command_is_distinct_from_template_and_literal_prompts() {
         let cli = parse(&["lm", "templates"]).unwrap();
         assert!(matches!(cli.command, Some(super::Command::Templates)));
-        assert!(!cli.executes_prompt());
+        assert!(cli.command.is_some());
         for arg in [
             "extra", "--new", "--btw", "-w", "-t", "--all", "--model", "--attach",
         ] {
@@ -276,7 +269,7 @@ mod tests {
         }
         for (flag, template) in [("--", false), ("-t", true)] {
             let cli = parse(&["lm", flag, "templates"]).unwrap();
-            assert!(cli.executes_prompt());
+            assert!(cli.command.is_none());
             assert_eq!(cli.template, template);
             assert_eq!(cli.prompt.as_deref(), Some("templates"));
         }
@@ -319,9 +312,9 @@ mod tests {
     #[test]
     fn new_flag_and_constraints() {
         let cli = parse(&["lm", "--new", "hello"]).unwrap();
-        assert!(cli.new);
+        assert!(cli.options.new);
         assert_eq!(cli.prompt.as_deref(), Some("hello"));
-        assert!(parse(&["lm", "--new"]).is_err());
+        assert!(parse(&["lm", "--new"]).is_ok());
         assert!(parse(&["lm", "--new", "--btw", "hello"]).is_err());
         assert!(parse(&["lm", "show", "--new"]).is_err());
         assert!(parse(&["lm", "history", "--new"]).is_err());
@@ -331,7 +324,7 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::UnknownArgument);
 
         let cli = parse(&["lm", "--", "-n"]).unwrap();
-        assert!(!cli.new);
+        assert!(!cli.options.new);
         assert_eq!(cli.prompt.as_deref(), Some("-n"));
     }
 
@@ -419,7 +412,7 @@ mod tests {
                 ])
                 .unwrap();
                 assert_eq!(
-                    cli.ports,
+                    cli.options.ports,
                     vec![
                         super::PortMapping {
                             host: 8080,
@@ -431,14 +424,14 @@ mod tests {
                         }
                     ]
                 );
-                assert!(cli.allow_writes);
+                assert!(cli.options.allow_writes);
             }
-            assert!(parse(&["lm", flag, "3000"]).is_err());
+            assert!(parse(&["lm", flag, "3000"]).is_ok());
             assert!(parse(&["lm", "init", flag, "3000"]).is_err());
         }
         assert!(parse(&["lm", "prompt", "--local-forward=1234"]).is_ok());
         assert!(parse(&["lm", "-L1234", "prompt"]).is_ok());
-        assert!(parse(&["lm", "--", "-L"]).unwrap().ports.is_empty());
+        assert!(parse(&["lm", "--", "-L"]).unwrap().options.ports.is_empty());
     }
 
     #[test]
@@ -456,7 +449,7 @@ mod tests {
             ])
             .unwrap();
             assert_eq!(
-                cli.remote_ports,
+                cli.options.remote_ports,
                 vec![
                     super::RemotePortMapping {
                         guest: 8080,
@@ -468,10 +461,10 @@ mod tests {
                     },
                 ]
             );
-            super::validate_ports(&cli.ports).unwrap();
-            super::validate_remote_ports(&cli.remote_ports).unwrap();
-            assert!(cli.allow_writes);
-            assert!(parse(&["lm", flag, "1234"]).is_err());
+            super::validate_ports(&cli.options.ports).unwrap();
+            super::validate_remote_ports(&cli.options.remote_ports).unwrap();
+            assert!(cli.options.allow_writes);
+            assert!(parse(&["lm", flag, "1234"]).is_ok());
             assert!(parse(&["lm", "init", flag, "1234"]).is_err());
             for value in [
                 "", "0", "65536", "-1", "+1", "1:0", "1:", ":1", "1:2:3", "a", " 1",
@@ -481,15 +474,21 @@ mod tests {
         }
         let cli = parse(&["lm", "-R1:2", "-R1:3", "prompt"]).unwrap();
         assert!(
-            super::validate_remote_ports(&cli.remote_ports)
+            super::validate_remote_ports(&cli.options.remote_ports)
                 .unwrap_err()
                 .contains("guest port 1")
         );
         let cli = parse(&["lm", "-R1:2", "-R3:2", "prompt"]).unwrap();
-        super::validate_remote_ports(&cli.remote_ports).unwrap();
+        super::validate_remote_ports(&cli.options.remote_ports).unwrap();
         let cli = parse(&["lm", "-L1:2", "--local-forward=1:3", "prompt"]).unwrap();
-        assert!(super::validate_ports(&cli.ports).is_err());
-        assert!(parse(&["lm", "--", "-R"]).unwrap().remote_ports.is_empty());
+        assert!(super::validate_ports(&cli.options.ports).is_err());
+        assert!(
+            parse(&["lm", "--", "-R"])
+                .unwrap()
+                .options
+                .remote_ports
+                .is_empty()
+        );
         assert!(parse(&["lm", "-R", "-w", "prompt"]).is_err());
     }
 
@@ -510,7 +509,7 @@ mod tests {
         for value in ["3000", "3000:9000"] {
             let cli = parse(&["lm", "-L", "3000", "-L", value, "prompt"]).unwrap();
             assert!(
-                super::validate_ports(&cli.ports)
+                super::validate_ports(&cli.options.ports)
                     .unwrap_err()
                     .contains("3000")
             );
@@ -528,23 +527,20 @@ mod tests {
             vec!["lm", "--btw", "prompt"],
             vec!["lm", "-e", "high", "-L3000", "-R5432", "prompt"],
         ] {
-            assert!(!parse(&args).unwrap().allow_writes);
+            assert!(!parse(&args).unwrap().options.allow_writes);
         }
         for flag in ["--write", "-w"] {
-            assert!(parse(&["lm", flag, "prompt"]).unwrap().allow_writes);
-            assert!(parse(&["lm", "prompt", flag]).unwrap().allow_writes);
+            assert!(parse(&["lm", flag, "prompt"]).unwrap().options.allow_writes);
+            assert!(parse(&["lm", "prompt", flag]).unwrap().options.allow_writes);
             let cli = parse(&["lm", "--new", "init", flag]).unwrap();
-            assert!(cli.allow_writes);
+            assert!(cli.options.allow_writes);
             assert_eq!(cli.prompt.as_deref(), Some("init"));
             for mode in ["--new", "--btw"] {
                 let cli = parse(&["lm", mode, flag, "-e", "high", "prompt"]).unwrap();
-                assert!(cli.allow_writes);
-                assert_eq!(cli.effort, Some(ReasoningEffort::High));
+                assert!(cli.options.allow_writes);
+                assert_eq!(cli.options.effort, Some(ReasoningEffort::High));
             }
-            assert_eq!(
-                parse(&["lm", flag]).unwrap_err().kind(),
-                ErrorKind::MissingRequiredArgument
-            );
+            assert!(parse(&["lm", flag]).is_ok());
             assert!(parse(&["lm", flag, "prompt", "init"]).is_err());
             assert!(parse(&["lm", "init", flag]).is_err());
         }
@@ -554,7 +550,7 @@ mod tests {
     fn write_preserves_literals_and_rejects_invalid_values() {
         for flag in ["-w", "--write"] {
             let cli = parse(&["lm", "--", flag]).unwrap();
-            assert!(!cli.allow_writes);
+            assert!(!cli.options.allow_writes);
             assert_eq!(cli.prompt.as_deref(), Some(flag));
         }
         for args in [
@@ -570,21 +566,21 @@ mod tests {
     }
 
     #[test]
-    fn attachments_are_repeatable_and_require_a_prompt() {
+    fn attachments_are_repeatable_for_direct_or_composed_prompts() {
         for flag in ["--attach", "-a"] {
             let cli = parse(&["lm", flag, "one.pdf", "--attach=two.png", "prompt"]).unwrap();
             assert_eq!(
-                cli.attachments,
+                cli.options.attachments,
                 vec![
                     std::path::PathBuf::from("one.pdf"),
                     std::path::PathBuf::from("two.png")
                 ]
             );
-            assert!(parse(&["lm", flag, "one.pdf"]).is_err());
+            assert!(parse(&["lm", flag, "one.pdf"]).is_ok());
             assert!(parse(&["lm", "history", flag, "one.pdf"]).is_err());
         }
         let cli = parse(&["lm", "--", "--attach"]).unwrap();
-        assert!(cli.attachments.is_empty());
+        assert!(cli.options.attachments.is_empty());
         assert_eq!(cli.prompt.as_deref(), Some("--attach"));
     }
 
@@ -592,12 +588,12 @@ mod tests {
     fn model_override_spellings_validation_and_constraints() {
         for flag in ["--model", "-m"] {
             let cli = parse(&["lm", flag, "openai/gpt-5.2", "prompt"]).unwrap();
-            let model = cli.model.unwrap();
+            let model = cli.options.model.unwrap();
             assert_eq!(model.provider, lm_state::config::Provider::Openai);
             assert_eq!(model.model, "gpt-5.2");
 
             assert!(parse(&["lm", flag, "openai/org/model", "prompt"]).is_ok());
-            assert!(parse(&["lm", flag, "openai/gpt-5.2"]).is_err());
+            assert!(parse(&["lm", flag, "openai/gpt-5.2"]).is_ok());
             assert!(parse(&["lm", "history", flag, "openai/gpt-5.2"]).is_err());
         }
         assert!(parse(&["lm", "prompt", "--model=codex/gpt-5.3-codex"]).is_ok());
@@ -606,7 +602,7 @@ mod tests {
         }
 
         let cli = parse(&["lm", "--", "--model"]).unwrap();
-        assert!(cli.model.is_none());
+        assert!(cli.options.model.is_none());
         assert_eq!(cli.prompt.as_deref(), Some("--model"));
     }
 
@@ -621,11 +617,11 @@ mod tests {
             ("xhigh", ReasoningEffort::Xhigh),
         ] {
             let cli = Cli::try_parse_from(["lm", "--effort", value, "prompt"]).unwrap();
-            assert_eq!(cli.effort, Some(expected));
+            assert_eq!(cli.options.effort, Some(expected));
         }
 
         let cli = Cli::try_parse_from(["lm", "-e", "low", "prompt"]).unwrap();
-        assert_eq!(cli.effort, Some(ReasoningEffort::Low));
+        assert_eq!(cli.options.effort, Some(ReasoningEffort::Low));
     }
 
     #[test]
@@ -636,10 +632,14 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_effort_requires_a_prompt() {
-        let error = Cli::try_parse_from(["lm", "--effort", "high"])
-            .expect_err("effort without a prompt should be rejected");
-        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+    fn compose_examples_and_subcommand_conflicts() {
+        let cli = parse(&["lm", "-w", "-e", "high"]).unwrap();
+        assert!(cli.prompt.is_none() && cli.options.allow_writes);
+        assert_eq!(cli.options.effort, Some(ReasoningEffort::High));
+        assert!(parse(&["lm", "-i", "implement the plan"]).unwrap().edit);
+        let template = parse(&["lm", "--edit", "-t", "implement"]).unwrap();
+        assert!(template.edit && template.template);
+        assert!(parse(&["lm", "history", "--edit"]).is_err());
     }
 
     #[test]

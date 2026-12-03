@@ -187,8 +187,7 @@ lm "Draft an implementation plan"
 lm templates
 lm skills
 
-# Print status and compact history; neither command contacts a provider.
-lm
+# Print status and compact history without contacting a provider.
 lm history
 
 # Print complete saved user prompts and final assistant responses.
@@ -196,8 +195,74 @@ lm history -f
 lm history --full
 ```
 
-Bare `lm` and `lm history` print identical session metadata followed by a compact
-history of all completed turns, without contacting a provider:
+### Compose a prompt
+
+```sh
+lm                           # Compose in $EDITOR
+lm -w -e high                # Compose with write and effort prefilled
+lm -i "Implement the plan"   # Edit this text before sending
+lm --edit -t review tests    # Edit the expanded template
+```
+
+Without a prompt or subcommand, `lm` opens the editor. With a positional prompt
+or `-t NAME`, it still runs immediately unless you pass `-i` / `--edit`.
+The editor (default `vi`) uses the controlling terminal, so `lm > answer.md`
+keeps editor output out of the answer. In automation without a terminal, pass
+a prompt explicitly. `$EDITOR` can contain quoted arguments such as
+`code --wait`; use an editor that waits until you finish saving.
+The draft is stored in a private temporary directory. `TMPDIR` must resolve
+to a location outside the workspace. Interrupting `lm`,
+terminating it, or hanging up during editing cancels the editor job and removes
+the temporary directory without starting a turn. Outside draft preparation,
+`SIGHUP` and `SIGTERM` keep their usual behavior. With shell job control,
+Ctrl-Z suspends the whole job (including a pipeline); `fg` resumes editing.
+The saved draft must be a regular file; editors may replace it when saving.
+
+The draft starts with a YAML settings block. Only explicit options are prefilled;
+the comment is always present. For example:
+
+```markdown
+---
+# Optional settings: template, model, effort, write, to-host, to-guest.
+write: true
+effort: high
+to-host: [5432]
+to-guest: ["8080:3000"]
+---
+Review the changes and run the tests.
+```
+
+The saved header replaces the editable CLI options. Removing `write` restores
+read-only access; removing `model` uses the configured model. `to-host` is `-R`
+(guest listener → host destination); `to-guest` is `-L` (host listener → guest
+destination). `--new`, `--btw`, and attachments remain CLI-only. Only the
+resulting prompt is sent and recorded. If it is blank, the run is cancelled,
+even with attachments. An editor failure or invalid draft also stops before a
+session or sandbox starts.
+
+`lm --edit -t review tests` expands `review` with the CLI arguments before
+opening the editor. It does not set `template:` in the header. Edit the result
+freely: without a template setting, the saved body is sent literally.
+
+To edit the *input* to `review` instead, run `lm` and save a draft like this:
+
+```markdown
+---
+template: review
+---
+API stability
+```
+
+With `template:` set, a blank body supplies no arguments, so template defaults
+apply. A nonblank body is one literal argument (`$1`), including spaces, quotes,
+and any final newline. Adding or changing `template:` over existing prose uses
+that prose as input; you do not need to clear it first. If the template does
+not use the supplied argument, `lm` stops rather than silently dropping it.
+
+### Read session history
+
+`lm history` prints session metadata followed by a compact history of all
+completed turns, without contacting a provider:
 
 ```text
 Session: <session UUID>
@@ -248,8 +313,8 @@ Empty bodies are shown as `(empty)`.
 Both modes show only saved user prompts and final assistant responses, never tool
 calls, tool results, or intermediate assistant prose. They read the current
 session in the nearest context, not every saved session, and do not change the
-log or current-session pointer. No context or no current session produces the
-same metadata-only output as bare `lm`.
+log or current-session pointer. No context or no current session produces
+metadata only.
 
 The `-f` / `--full` option belongs only to `history`. To send the single-word
 prompt `history` instead of invoking the command, use `lm -- history`.
@@ -342,7 +407,7 @@ The first port is always the listener and the second the destination:
 `-L HOST:GUEST`, `-R GUEST:HOST`. A single number uses identical ports.
 Both options are repeatable and can be combined. Listener ports must be unique
 on each side, including across short and long option forms; the same number on opposite sides is
-valid. All ports must be in `1..=65535`, and a prompt is required. Direction is
+valid. All ports must be in `1..=65535`. Direction is
 never inferred from whether a port is occupied.
 
 Listeners bind only to `127.0.0.1`. For `-L`, guest servers should listen on
@@ -382,7 +447,7 @@ LM_FORWARD_TEST_IMAGE=your-forwarding-image:tag \
   cargo test real_microvm_forwards_both_directions -- --ignored
 ```
 
-`--model` (`-m`) accepts the same provider-qualified `<provider>/<model>` value as the `model` configuration key. It overrides the project and global model selections for that prompt only, and does not update configuration or pin the session to a model. Continuing a session with a different model replays the existing history normally. The option requires a prompt and cannot be used with administrative subcommands.
+`--model` (`-m`) accepts the same provider-qualified `<provider>/<model>` value as the `model` configuration key. It overrides the project and global model selections for that prompt only, and does not update configuration or pin the session to a model. Continuing a session with a different model replays the existing history normally. The option cannot be used with administrative subcommands.
 
 `--effort` (`-e`) accepts `none`, `minimal`, `low`, `medium`, `high`, or `xhigh`. It applies only to that invocation and is sent to every model request in its tool loop. If omitted, the provider's default is preserved. Support for a particular effort level depends on the selected model; unsupported combinations are reported as provider errors.
 
@@ -449,7 +514,7 @@ empty; and `${@:N}` or `${@:N:L}` for a one-based slice of arguments. Quote
 multiword arguments in your shell. Use `--` before arguments starting with a
 hyphen. Optional YAML frontmatter is omitted. Substitution happens once, with
 no shell evaluation. Both the file and expanded text are limited to 4 MiB.
-A template that expands to blank text requires at least one `--attach` file.
+When run directly, a template that expands to blank text requires at least one `--attach` file.
 Normal prompt flags and history rules apply; history records the expanded text.
 `lm "review stability"` remains a literal prompt.
 
@@ -613,7 +678,7 @@ One Alpine microVM is created per prompt and shared by all tool calls in that pr
 
 Inside a context, its root is mounted read-only by default at `/workspace` in the guest, with the `.lm` control directory hidden behind an ephemeral mount. Outside a context, the invocation directory is mounted at `/workspace`. Relative paths and shell commands still run from the corresponding directory beneath `/workspace` where `lm` was invoked. With `-w` / `--write`, workspace changes persist on the host and are immediately visible across tools. All tools may access the guest filesystem, including through symlinks; isolation from unmounted host files is enforced by the sandbox. Absolute paths outside the mounted workspace refer to the guest filesystem, are isolated from the host, and disappear when the VM stops.
 
-Pass `-w` / `--write` with a prompt to allow writes to `/workspace` for that invocation only. Without write permission, the mount rejects mutations from both shell commands and file tools, and the system prompt tells the agent to inspect rather than modify workspace files. Writable guest paths such as `/tmp` remain available for ephemeral scratch files; the hidden `.lm` mount remains separate from host control state. Workspace permissions do not affect session persistence or networking: host-side session history still persists normally unless `--btw` is used, and network policy is unchanged. `--write` can be combined with `--new`, `--btw`, `--model`, `--effort`, `-L`, and `-R`, but not with subcommands or status-only invocations. Administrative subcommands such as `init`, `config set`, and `auth login` manage host-side state independently of workspace permissions.
+Pass `-w` / `--write` with a prompt to allow writes to `/workspace` for that invocation only. Without write permission, the mount rejects mutations from both shell commands and file tools, and the system prompt tells the agent to inspect rather than modify workspace files. Writable guest paths such as `/tmp` remain available for ephemeral scratch files; the hidden `.lm` mount remains separate from host control state. Workspace permissions do not affect session persistence or networking: host-side session history still persists normally unless `--btw` is used, and network policy is unchanged. `--write` can be combined with `--new`, `--btw`, `--model`, `--effort`, `-L`, and `-R`, but not with subcommands. Administrative subcommands such as `init`, `config set`, and `auth login` manage host-side state independently of workspace permissions.
 
 Host environment variables, home directories, provider credentials, and global lm configuration are not forwarded or mounted. Provider API and OAuth traffic remains in the host process. Alpine uses BusyBox by default, so host-installed commands are not automatically available in `bash`. Custom images must provide `/bin/sh` and `sync`.
 

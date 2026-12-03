@@ -57,10 +57,15 @@ clap.workspace = true
 tokio.workspace = true
 unicode-width.workspace = true
 uuid.workspace = true
+serde.workspace = true
+serde-saphyr.workspace = true
+serde_json.workspace = true
+shlex = "2.0.1"
+nix = { version = "0.31.4", features = ["signal"] }
+rustix = { workspace = true, features = ["process", "termios"] }
 
 [dev-dependencies]
 assert_cmd.workspace = true
-serde_json.workspace = true
 tempfile.workspace = true
 
 [profile.distribution]

@@ -13,7 +13,10 @@ fn lm(cwd: &Path, home: &Path) -> Command {
 #[test]
 fn global_status_needs_no_context_or_credentials() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
-    let output = lm(temp.path(), temp.path()).output().unwrap();
+    let output = lm(temp.path(), temp.path())
+        .arg("history")
+        .output()
+        .unwrap();
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
@@ -103,7 +106,7 @@ fn project_model_overrides_global_model() {
         "codex/project-model\n"
     );
 
-    let status = lm(&project, temp.path()).output().unwrap();
+    let status = lm(&project, temp.path()).arg("history").output().unwrap();
     assert!(status.status.success());
     assert_eq!(
         String::from_utf8(status.stdout).unwrap(),
@@ -479,6 +482,32 @@ fn seed_status_session(root: &Path, turns: &[(&str, &str)]) -> (std::path::PathB
 }
 
 #[test]
+fn a_blocked_history_writer_keeps_normal_termination_signals() {
+    use rustix::process::{Pid, Signal, kill_process};
+    use std::{io::Read, process::Stdio};
+
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    seed_status_session(tmp.path(), &[("question", &"x".repeat(2 * 1024 * 1024))]);
+    for signal in [Signal::TERM, Signal::HUP] {
+        // Match an ordinary child even when the suite runs under nohup.
+        let normal = Command::new("sh")
+            .args(["-c", &format!("kill -{} $$", signal.as_raw())])
+            .status()
+            .unwrap();
+        let mut child = lm(tmp.path(), tmp.path())
+            .args(["history", "--full"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Output has started, but the transcript cannot fit in the pipe.
+        child.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
+        kill_process(Pid::from_child(&child), signal).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status, normal);
+    }
+}
+
+#[test]
 fn status_shows_numbered_history_without_credentials_or_log_changes() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let long_response = "x".repeat(150);
@@ -491,7 +520,10 @@ fn status_shows_numbered_history_without_credentials_or_log_changes() {
     );
     // Repeated reads keep the same IDs and do not rewrite the session log.
     for _ in 0..2 {
-        let output = lm(temp.path(), temp.path()).output().unwrap();
+        let output = lm(temp.path(), temp.path())
+            .arg("history")
+            .output()
+            .unwrap();
         assert!(output.status.success());
         assert!(output.stderr.is_empty());
         assert_eq!(
@@ -509,7 +541,10 @@ fn status_shows_numbered_history_without_credentials_or_log_changes() {
 fn status_of_empty_session_shows_only_metadata() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let (path, original) = seed_status_session(temp.path(), &[]);
-    let output = lm(temp.path(), temp.path()).output().unwrap();
+    let output = lm(temp.path(), temp.path())
+        .arg("history")
+        .output()
+        .unwrap();
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
     assert_eq!(
@@ -520,7 +555,7 @@ fn status_of_empty_session_shows_only_metadata() {
 }
 
 #[test]
-fn history_matches_status_from_context_subdirectory() {
+fn history_matches_project_root_from_subdirectory() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let nested = temp.path().join("nested");
     std::fs::create_dir(&nested).unwrap();
@@ -533,7 +568,10 @@ fn history_matches_status_from_context_subdirectory() {
     );
     let current = temp.path().join(".lm/current");
     let target = std::fs::read_link(&current).unwrap();
-    let status = lm(&nested, temp.path()).output().unwrap();
+    let status = lm(temp.path(), temp.path())
+        .arg("history")
+        .output()
+        .unwrap();
     assert!(status.status.success());
     for _ in 0..2 {
         let output = lm(&nested, temp.path()).arg("history").output().unwrap();
@@ -601,7 +639,7 @@ fn full_history_prints_only_complete_user_and_final_assistant_messages() {
 }
 
 #[test]
-fn history_handles_absent_and_empty_sessions_like_status() {
+fn full_history_matches_compact_metadata_for_absent_and_empty_sessions() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     // No context, initialized context without a session, and an empty session.
     for state in 0..3 {
@@ -614,13 +652,12 @@ fn history_handles_absent_and_empty_sessions_like_status() {
             2 => Some(seed_status_session(temp.path(), &[])),
             _ => None,
         };
-        let status = lm(temp.path(), temp.path()).output().unwrap();
+        let status = lm(temp.path(), temp.path())
+            .arg("history")
+            .output()
+            .unwrap();
         assert!(status.status.success());
-        for args in [
-            vec!["history"],
-            vec!["history", "-f"],
-            vec!["history", "--full"],
-        ] {
+        for args in [vec!["history", "-f"], vec!["history", "--full"]] {
             let output = lm(temp.path(), temp.path()).args(args).output().unwrap();
             assert!(output.status.success());
             assert!(output.stderr.is_empty());
@@ -1411,3 +1448,7 @@ fn templates_outside_a_context_lists_global_or_empty_without_creating_state() {
     assert!(output.stdout.is_empty());
     assert!(!temp.path().join(".lm").exists());
 }
+
+#[cfg(target_os = "linux")]
+#[path = "cli/editor.rs"]
+mod editor;

@@ -21,6 +21,7 @@ fn agent_fixture() {
     runtime
         .block_on(drive(
             ScreenMode::Alternate,
+            Cancellation::new(),
             |events, cancellation| async move {
                 let answer: String = (0..60).map(|i| format!("transcript line {i}\n")).collect();
                 events.emit(ProgressEvent::TextDelta(answer.clone()));

@@ -12,7 +12,7 @@ use regex::Regex;
 use rustix::fs::{Dir, Mode, OFlags, open, openat};
 use serde::Deserialize;
 
-use crate::{config::ConfigPaths, context::Context};
+use crate::{config::ConfigPaths, context::Context, frontmatter::split_at_closing_delimiter};
 
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 
@@ -111,12 +111,19 @@ fn load<T>(
         .map_err(|e| Error::Message(format!("invalid template {}: {e}", path.display())))
 }
 
+#[derive(Debug)]
+pub struct Expansion {
+    pub text: String,
+    /// Whether a placeholder selected the supplied first argument.
+    pub used_first_arg: bool,
+}
+
 pub fn resolve(
     paths: &ConfigPaths,
     context: Option<&Context>,
     name: &str,
-    args: &[String],
-) -> Result<String> {
+    args: &[&str],
+) -> Result<Expansion> {
     if !valid_name(name) {
         return Err(Error::Message(format!(
             "expected a template name, not a path: {name:?}"
@@ -194,22 +201,16 @@ fn parse(text: &str) -> std::result::Result<(Metadata, &str), String> {
     else {
         return Ok((Metadata::default(), text));
     };
-    let mut offset = 0;
-    for line in rest.split_inclusive('\n') {
-        if line.trim_end() == "---" {
-            let yaml = &rest[..offset];
-            let options = serde_saphyr::options! { no_schema: true, strict_booleans: true };
-            let metadata = serde_saphyr::from_str_with_options::<Option<Metadata>>(yaml, options)
-                .map_err(|e| format!("invalid YAML frontmatter: {e}"))?
-                .unwrap_or_default();
-            return Ok((metadata, &rest[offset + line.len()..]));
-        }
-        offset += line.len();
-    }
-    Err("missing closing frontmatter delimiter".into())
+    let (yaml, body) =
+        split_at_closing_delimiter(rest).ok_or("missing closing frontmatter delimiter")?;
+    let options = serde_saphyr::options! { no_schema: true, strict_booleans: true };
+    let metadata = serde_saphyr::from_str_with_options::<Option<Metadata>>(yaml, options)
+        .map_err(|e| format!("invalid YAML frontmatter: {e}"))?
+        .unwrap_or_default();
+    Ok((metadata, body))
 }
 
-fn expand(text: &str, args: &[String]) -> std::result::Result<String, String> {
+fn expand(text: &str, args: &[&str]) -> std::result::Result<Expansion, String> {
     static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"\$\{(?<target>[0-9]+|ARGUMENTS|@):-(?<default>[^}]*)\}",
@@ -218,36 +219,38 @@ fn expand(text: &str, args: &[String]) -> std::result::Result<String, String> {
         ))
         .expect("valid Pi placeholder grammar")
     });
-    let all = args.join(" ");
     let number = |s: &str| s.parse::<usize>().unwrap_or(usize::MAX);
-    let value = |s: &str| match s {
-        "@" | "ARGUMENTS" => &all,
-        index => number(index)
-            .checked_sub(1)
-            .and_then(|i| args.get(i))
-            .map_or("", String::as_str),
-    };
+    let mut used_first_arg = false;
     let mut output = String::new();
     let mut end = 0;
     for token in TOKENS.captures_iter(text) {
         let span = token.get(0).unwrap();
         output.push_str(&text[end..span.start()]);
-        if let Some(target) = token.name("target") {
-            let arg = value(target.as_str());
-            output.push_str(if arg.is_empty() {
-                &token["default"]
-            } else {
-                arg
-            });
-        } else if let Some(start) = token.name("start") {
-            let start = number(start.as_str()).saturating_sub(1).min(args.len());
-            let length = token
-                .name("length")
-                .map_or(usize::MAX, |n| number(n.as_str()));
-            let stop = start.saturating_add(length).min(args.len());
-            output.push_str(&args[start..stop].join(" "));
+        // Use the same range for substitution and for tracking argument use.
+        let (start, count) = if let Some(start) = token.name("start") {
+            (
+                number(start.as_str()).saturating_sub(1),
+                token
+                    .name("length")
+                    .map_or(usize::MAX, |n| number(n.as_str())),
+            )
         } else {
-            output.push_str(value(&token["simple"]));
+            let target = token
+                .name("target")
+                .or_else(|| token.name("simple"))
+                .unwrap();
+            match target.as_str() {
+                "@" | "ARGUMENTS" => (0, usize::MAX),
+                index => (number(index).checked_sub(1).unwrap_or(usize::MAX), 1),
+            }
+        };
+        let start = start.min(args.len());
+        let selected = &args[start..start.saturating_add(count).min(args.len())];
+        used_first_arg |= start == 0 && !selected.is_empty();
+        match selected {
+            [] | [""] => output.push_str(token.name("default").map_or("", |m| m.as_str())),
+            [arg] => output.push_str(arg),
+            args => output.push_str(&args.join(" ")),
         }
         end = span.end();
         if output.len() > MAX_BYTES {
@@ -258,7 +261,10 @@ fn expand(text: &str, args: &[String]) -> std::result::Result<String, String> {
         return Err("expanded prompt exceeds 4 MiB".into());
     }
     output.push_str(&text[end..]);
-    Ok(output)
+    Ok(Expansion {
+        text: output,
+        used_first_arg,
+    })
 }
 
 #[cfg(test)]
@@ -279,12 +285,11 @@ mod tests {
             "8",
             "9",
             "ten",
-        ]
-        .map(str::to_owned);
+        ];
         let text =
             "$1 [$2] $10 <$11> ${2:-fallback} ${3:-$1} ${@:2:2}|${@:9}|${@:20}|${@:1:0} $HOME\n";
         assert_eq!(
-            expand(text, &args).unwrap(),
+            expand(text, &args).unwrap().text,
             "API stability [$1] ten <> $1 $1 $1 |9 ten|| $HOME\n"
         );
         for token in [
@@ -294,12 +299,35 @@ mod tests {
             "${ARGUMENTS:-none}",
             "${@:0}",
         ] {
-            assert_eq!(expand(token, &args).unwrap(), args.join(" "));
+            assert_eq!(expand(token, &args).unwrap().text, args.join(" "));
         }
         assert_eq!(
-            expand("$1|$@|${1:-correctness}|${@:-all}", &[]).unwrap(),
+            expand("$1|$@|${1:-correctness}|${@:-all}", &[])
+                .unwrap()
+                .text,
             "||correctness|all"
         );
+    }
+
+    #[test]
+    fn reports_whether_substitution_includes_the_first_argument() {
+        let body = "  $2\n";
+        for token in [
+            "$1",
+            "$@",
+            "$ARGUMENTS",
+            "${1:-other}",
+            "${@:-other}",
+            "${@:1:1}",
+            "${@:0}",
+        ] {
+            let expansion = expand(token, &[body]).unwrap();
+            assert!(expansion.used_first_arg, "{token}");
+            assert_eq!(expansion.text, body);
+        }
+        for token in ["plain", "$2", "$0", "${2:-$1}", "${@:2}", "${@:1:0}"] {
+            assert!(!expand(token, &[body]).unwrap().used_first_arg, "{token}");
+        }
     }
 
     #[test]
@@ -403,7 +431,7 @@ mod tests {
         fs::write(global.join("review.md"), "global").unwrap();
         fs::create_dir_all(&local).unwrap();
         let load = || resolve(&paths, Some(&ctx), "review", &[]);
-        assert_eq!(load().unwrap(), "global");
+        assert_eq!(load().unwrap().text, "global");
         let file = local.join("review.md");
         fs::write(
             &file,
@@ -411,11 +439,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            load().unwrap(),
+            load().unwrap().text,
             "Review the staged changes for correctness.\n"
         );
         assert_eq!(
-            resolve(&paths, Some(&ctx), "review", &["API stability".into()]).unwrap(),
+            resolve(&paths, Some(&ctx), "review", &["API stability"])
+                .unwrap()
+                .text,
             "Review the staged changes for API stability.\n"
         );
         fs::write(&file, [0xff]).unwrap();

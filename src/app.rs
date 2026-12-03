@@ -1,10 +1,9 @@
 use std::path::Path;
 
-use crate::cli::{AuthOperation, Cli, Command, ConfigOperation};
+use crate::cli::{AuthOperation, Command, ConfigOperation, PromptOptions};
 use lm_core::{
     Cancellation, EventSink, PortMapping, ReasoningEffort, RemotePortMapping,
     error::{Error, Result},
-    validate_ports, validate_remote_ports,
 };
 use lm_runtime::{self as agent, AgentRequest};
 use lm_state::{
@@ -15,109 +14,67 @@ use lm_state::{
 };
 use lm_terminal::{CommandOutput, SavedTurn};
 
-pub async fn execute(
-    cli: Cli,
-    cwd: &Path,
-    paths: &ConfigPaths,
-    events: EventSink,
-    cancellation: Cancellation,
-) -> Result<CommandOutput> {
-    if let Some(command) = cli.command {
-        if cli.new
-            || cli.btw
-            || cli.model.is_some()
-            || cli.effort.is_some()
-            || cli.allow_writes
-            || !cli.attachments.is_empty()
-            || !cli.ports.is_empty()
-            || !cli.remote_ports.is_empty()
-            || cli.prompt.is_some()
-        {
-            return Err(Error::Message(
-                "--new, --btw, --model, --effort, --write, --attach, -L, -R, and PROMPT cannot be used with a subcommand"
-                    .into(),
-            ));
-        }
-        return execute_command(command, cwd, paths, &events, &cancellation).await;
-    }
+pub struct Invocation {
+    pub context: Option<Context>,
+    pub options: PromptOptions,
+    pub prompt: String,
+}
 
-    validate_ports(&cli.ports).map_err(Error::Message)?;
-    validate_remote_ports(&cli.remote_ports).map_err(Error::Message)?;
-    let mut context = context::discover(cwd)?;
-    match cli.prompt {
-        None => {
-            if cli.new
-                || cli.btw
-                || cli.model.is_some()
-                || cli.effort.is_some()
-                || cli.allow_writes
-                || !cli.attachments.is_empty()
-                || !cli.ports.is_empty()
-                || !cli.remote_ports.is_empty()
-            {
-                return Err(Error::Message(
-                    "--new, --btw, --model, --effort, --write, --attach, -L, and -R require a prompt".into(),
-                ));
-            }
-            status(context.as_ref(), paths, &cancellation, false).await
+impl Invocation {
+    pub async fn execute(
+        self,
+        cwd: &Path,
+        paths: &ConfigPaths,
+        events: EventSink,
+        cancellation: Cancellation,
+    ) -> Result<CommandOutput> {
+        if cancellation.is_cancelled() {
+            return Err(Error::Interrupted);
         }
-        Some(prompt) => {
-            let prompt = if cli.template {
-                let expanded = lm_state::templates::resolve(
-                    paths,
-                    context.as_ref(),
-                    &prompt,
-                    &cli.template_args,
-                )?;
-                if expanded.trim().is_empty() && cli.attachments.is_empty() {
-                    return Err(Error::Message(format!(
-                        "template {prompt:?} expanded to a blank prompt and no attachments were supplied"
-                    )));
-                }
-                expanded
-            } else {
-                prompt
-            };
-            let attachments = cli
-                .attachments
-                .iter()
-                .map(|path| {
-                    let path = if path.is_absolute() {
-                        path.clone()
-                    } else {
-                        cwd.join(path)
-                    };
-                    PreparedAttachment::read(&path)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            // An attachment needs a durable session directory. Outside an
-            // existing context, the invocation directory becomes a project.
-            if context.is_none() && !attachments.is_empty() && !cli.btw {
-                context = Some(context::initialize(cwd)?);
-            }
-            run_prompt(PromptRequest {
-                context: context.as_ref(),
-                paths,
-                cwd,
-                prompt: &prompt,
-                new: cli.new,
-                btw: cli.btw,
-                model: cli.model,
-                effort: cli.effort.map(Into::into),
-                allow_writes: cli.allow_writes,
-                attachments: &attachments,
-                ports: &cli.ports,
-                remote_ports: &cli.remote_ports,
-                events: &events,
-                cancellation,
+        let Self {
+            mut context,
+            options,
+            prompt,
+        } = self;
+        let attachments = options
+            .attachments
+            .iter()
+            .map(|path| {
+                let path = if path.is_absolute() {
+                    path.clone()
+                } else {
+                    cwd.join(path)
+                };
+                PreparedAttachment::read(&path)
             })
-            .await
-            .map(CommandOutput::Text)
+            .collect::<Result<Vec<_>>>()?;
+        // An attachment needs a durable session directory. Outside an
+        // existing context, the invocation directory becomes a project.
+        if context.is_none() && !attachments.is_empty() && !options.btw {
+            context = Some(context::initialize(cwd)?);
         }
+        run_prompt(PromptRequest {
+            context: context.as_ref(),
+            paths,
+            cwd,
+            prompt: &prompt,
+            new: options.new,
+            btw: options.btw,
+            model: options.model,
+            effort: options.effort.map(Into::into),
+            allow_writes: options.allow_writes,
+            attachments: &attachments,
+            ports: &options.ports,
+            remote_ports: &options.remote_ports,
+            events: &events,
+            cancellation,
+        })
+        .await
+        .map(CommandOutput::Text)
     }
 }
 
-async fn execute_command(
+pub async fn execute_command(
     command: Command,
     cwd: &Path,
     paths: &ConfigPaths,
@@ -178,7 +135,7 @@ async fn execute_command(
     Ok(CommandOutput::Text(text))
 }
 
-fn workspace_root<'a>(context: Option<&'a Context>, cwd: &'a Path) -> &'a Path {
+pub(crate) fn workspace_root<'a>(context: Option<&'a Context>, cwd: &'a Path) -> &'a Path {
     context.map_or(cwd, |context| context.root.as_path())
 }
 

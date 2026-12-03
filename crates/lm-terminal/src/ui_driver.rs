@@ -99,11 +99,18 @@ fn terminal_events() -> InputStream {
 }
 
 /// Own application cancellation, input and progress rendering for one invocation.
-pub async fn drive<Start, F>(screen_mode: ScreenMode, start: Start) -> Result<()>
+pub async fn drive<Start, F>(
+    screen_mode: ScreenMode,
+    cancellation: Cancellation,
+    start: Start,
+) -> Result<()>
 where
     Start: FnOnce(EventSink, Cancellation) -> F,
     F: Future<Output = Result<crate::CommandOutput>>,
 {
+    if cancellation.is_cancelled() {
+        return Err(Error::Interrupted);
+    }
     let stdout_is_tty = io::stdout().is_terminal();
     let stderr_is_tty = io::stderr().is_terminal();
     let (width, height) = if stdout_is_tty || stderr_is_tty {
@@ -132,7 +139,7 @@ where
     } else {
         (Box::pin(futures::stream::pending()), None)
     };
-    drive_with_input(screen_mode, start, ui, input, guard).await
+    drive_with_input(screen_mode, cancellation, start, ui, input, guard).await
 }
 
 /// Injectable variant used by existing renderer tests and noninteractive front ends.
@@ -148,11 +155,20 @@ where
     O: Write,
     E: Write,
 {
-    drive_with_input(screen_mode, start, ui, futures::stream::pending(), None).await
+    drive_with_input(
+        screen_mode,
+        Cancellation::new(),
+        start,
+        ui,
+        futures::stream::pending(),
+        None,
+    )
+    .await
 }
 
 async fn drive_with_input<Start, F, O, E, S>(
     screen_mode: ScreenMode,
+    cancellation: Cancellation,
     start: Start,
     ui: Ui<O, E>,
     input: S,
@@ -166,7 +182,6 @@ where
     S: Stream<Item = io::Result<Event>>,
 {
     let (sender, events) = tokio::sync::mpsc::unbounded_channel();
-    let cancellation = Cancellation::new();
     let future = start(EventSink::new(sender), cancellation.clone());
     drive_future(future, events, ui, cancellation, screen_mode, input, guard).await
 }
@@ -218,14 +233,9 @@ where
                 Some(Err(error)) => Err(input_error(error)),
                 None => Err(input_error(io::Error::new(io::ErrorKind::UnexpectedEof, "terminal input closed"))),
             },
-            signal = tokio::signal::ctrl_c() => {
-                let interrupted = match signal {
-                    Ok(()) => Error::Interrupted,
-                    Err(error) => Error::Message(format!("listen for interrupt: {error}")),
-                };
-                cancellation.cancel();
+            _ = cancellation.cancelled() => {
                 let _ = (&mut future).await;
-                break Err(interrupted);
+                break Err(Error::Interrupted);
             },
             _ = ticker.tick() => ui.tick().map_err(render_error),
         };
@@ -258,10 +268,7 @@ where
                         _ => {}
                     }
                 }
-                signal = tokio::signal::ctrl_c() => {
-                    signal.map_err(|error| Error::Message(format!("listen for interrupt: {error}")))?;
-                    break;
-                }
+                _ = cancellation.cancelled() => break,
             }
         }
     }
@@ -409,6 +416,7 @@ mod tests {
                 let response = output.clone();
                 let driver = drive_with_input(
                     ScreenMode::Alternate,
+                    Cancellation::new(),
                     move |events, _| async move {
                         events.emit(ProgressEvent::FinalResponse(response.clone()));
                         Ok(response.into())
@@ -454,6 +462,7 @@ mod tests {
         {
             let driver = drive_with_input(
                 ScreenMode::Alternate,
+                Cancellation::new(),
                 |events, _| async move {
                     events.emit(ProgressEvent::FinalResponse("answer".into()));
                     completion.await.unwrap();
@@ -494,6 +503,7 @@ mod tests {
         let ui = review_ui(&mut stdout, &mut stderr);
         let driver = drive_with_input(
             ScreenMode::Alternate,
+            Cancellation::new(),
             |_, _| async { Err(Error::Message("application failed".into())) },
             ui,
             input,
@@ -520,6 +530,7 @@ mod tests {
         let input = futures::stream::iter([Err(io::Error::other("input failed"))]);
         let error = drive_with_input(
             ScreenMode::Alternate,
+            Cancellation::new(),
             move |_, cancellation| async move {
                 cancellation.cancelled().await;
                 application_cleaned.store(true, Ordering::SeqCst);
@@ -548,6 +559,7 @@ mod tests {
         )))]);
         let error = drive_with_input(
             ScreenMode::Alternate,
+            Cancellation::new(),
             move |_, cancellation| async move {
                 cancellation.cancelled().await;
                 application_cleaned.store(true, Ordering::SeqCst);

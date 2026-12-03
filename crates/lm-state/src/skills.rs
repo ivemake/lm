@@ -117,21 +117,7 @@ fn prepare_in(
         return Ok(None);
     }
 
-    // Microsandbox refuses bind paths containing symlinks. Create the private
-    // parent using the same resolved TMPDIR checked against the workspace.
-    let canonical = |p: &Path| p.canonicalize().map_err(|e| Error::io("resolve", p, e));
-    let tmp = canonical(tmp)?;
-    if tmp.starts_with(canonical(workspace)?) {
-        return Err(invalid(
-            &tmp,
-            "use a TMPDIR outside the workspace for the skill snapshot",
-        ));
-    }
-    let private_parent = tempfile::Builder::new()
-        .prefix("lm-skills-")
-        .permissions(Permissions::from_mode(0o700))
-        .tempdir_in(&tmp)
-        .map_err(|e| Error::io("create skill snapshot in", &tmp, e))?;
+    let private_parent = crate::tempdir::outside_workspace(tmp, workspace, "lm-skills-")?;
     let directory = private_parent.path().join("skills");
     create_guest_dir(&directory)?;
     let mut catalog = Vec::with_capacity(winners.len());
