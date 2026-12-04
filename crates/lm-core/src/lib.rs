@@ -6,8 +6,8 @@ mod invocation;
 pub use cancellation::Cancellation;
 pub use error::{Error, Result};
 pub use event::{
-    BashReport, BashStatus, BashStream, EditSnapshot, EventSink, Outcome, ProgressEvent,
-    ToolCallUpdate,
+    BashReport, BashStatus, BashStream, EditSnapshot, EventSink, InvocationHeading, Outcome,
+    ProgressEvent, ToolCallUpdate,
 };
 pub use invocation::{
     PortMapping, ReasoningEffort, RemotePortMapping, validate_ports, validate_remote_ports,

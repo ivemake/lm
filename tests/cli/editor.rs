@@ -75,6 +75,27 @@ impl Pty {
 }
 
 #[test]
+fn sandbox_startup_failure_does_not_show_the_heading() {
+    let Some(pty) = Pty::new() else { return };
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let output = pty
+        .command(r#""$LM_BIN" -m openai/test -L "$PORT" PRIVATE_PROMPT >answer"#)
+        .env("PORT", &port)
+        .output()
+        .unwrap();
+    let tty = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{tty}");
+    assert!(
+        tty.contains(&format!("publish TCP port {port}:{port}")),
+        "{tty}"
+    );
+    assert!(!tty.contains("Context:"), "{tty}");
+    assert!(!tty.contains("PRIVATE_PROMPT"), "{tty}");
+    assert!(pty.read("answer").is_empty());
+}
+
+#[test]
 fn editor_owns_tty_and_validates_replacement_before_starting_a_turn() {
     let Some(pty) = Pty::new() else { return };
     let templates = pty.root().join(".config/lm/templates");
@@ -236,7 +257,7 @@ printf 'editor-on-tty\n'
 printf '%s' "$2" > draft-path
 cp "$2" seed
 case "$ACTION" in
-  rename) printf '%s\n' '---' 'to-host: ["1:2", "1:3"]' '---' 'edited' > "$2.new"; mv "$2.new" "$2";;
+  rename) printf '%s\n' '---' 'to-guest: ["1:2", "1:3"]' '---' 'edited' > "$2.new"; mv "$2.new" "$2";;
   template) rm .config/lm/templates/implement.md; printf '%s\n' 'Additional text $1' >> "$2";;
   select) printf '%s\n' '---' 'template: missing' '---' 'input' > "$2";;
   blank) : > "$2";;

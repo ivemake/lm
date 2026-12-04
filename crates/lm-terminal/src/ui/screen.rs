@@ -170,6 +170,9 @@ impl Screen {
             self.retry = None;
         }
         match event {
+            UiEvent::InvocationHeading(heading) => {
+                self.push(ActiveItem::Heading(heading::lines(&heading)));
+            }
             UiEvent::CompletionCall => {
                 self.tools.clear();
                 self.prose = None;
@@ -369,6 +372,7 @@ impl Screen {
 
     fn row_characters(row: &RenderedRow) -> usize {
         let line = match row {
+            RenderedRow::Markdown(row) => return row.content_len().max(1),
             RenderedRow::Plain(line) | RenderedRow::Card { line, .. } => line,
         };
         line.iter()
@@ -382,23 +386,7 @@ impl Screen {
         let mut count = 0;
         for entry in &mut self.entries {
             if entry.dirty {
-                entry.rows = match &entry.item {
-                    ActiveItem::Prose(text) => render_prose(text, self.width)
-                        .into_iter()
-                        .map(RenderedRow::Plain)
-                        .collect(),
-                    ActiveItem::Tool(tool) => {
-                        let card = tool.render(self.width);
-                        card.lines
-                            .into_iter()
-                            .map(|line| RenderedRow::Card {
-                                line,
-                                background: card.background,
-                                foreground: card.foreground,
-                            })
-                            .collect()
-                    }
-                };
+                entry.rows = entry.item.render(self.width);
                 entry.dirty = false;
             }
             self.offsets.push(count);
@@ -538,12 +526,58 @@ mod tests {
             .visible_rows()
             .iter()
             .map(|row| match row {
+                Some(RenderedRow::Markdown(row)) => row.text().collect(),
                 Some(RenderedRow::Plain(line) | RenderedRow::Card { line, .. }) => {
                     line.iter().map(|span| span.text.as_str()).collect()
                 }
                 None => String::new(),
             })
             .collect()
+    }
+
+    #[test]
+    fn invocation_heading_scrolls_and_reflows_with_the_transcript() {
+        let mut screen = Screen::new(80, 10);
+        let heading = super::super::tests::invocation_heading();
+        screen.handle(UiEvent::InvocationHeading(Box::new(heading)));
+        screen.handle(UiEvent::TextDelta(text_rows(20)));
+        let tail = visible(&mut screen);
+        assert!(tail.iter().any(|row| row == "line 19"));
+        assert!(!tail.iter().any(|row| row.contains("Context:")));
+
+        screen.scroll(isize::MIN);
+        let wide = visible(&mut screen);
+        assert_eq!(wide.first().unwrap(), "Context: /project");
+        assert!(wide.iter().any(|row| row == "Expanded prompt"));
+        let wide_rows = screen.entries[0].rows.len();
+
+        screen.resize(18, 8);
+        assert_eq!(visible(&mut screen).first().unwrap(), "Context: /project");
+        assert!(screen.entries[0].rows.len() > wide_rows);
+        assert!(!screen.following);
+    }
+
+    #[test]
+    fn resizing_a_wrapped_quote_keeps_the_same_prompt_text_in_view() {
+        let mut screen = Screen::new(28, 5);
+        let mut heading = super::super::tests::invocation_heading();
+        let words: String = (0..100).map(|i| format!("p{i:03} ")).collect();
+        heading.prompt = format!("> {words}");
+        screen.handle(UiEvent::InvocationHeading(Box::new(heading)));
+        screen.handle(UiEvent::TextDelta(text_rows(20)));
+        screen.scroll(isize::MIN);
+        while !visible(&mut screen)[0].starts_with("│ p050 ") {
+            assert!(
+                !screen.following,
+                "could not scroll to the middle of the quote"
+            );
+            screen.scroll(1);
+        }
+
+        screen.resize(18, 5);
+        let rows = visible(&mut screen);
+        assert!(rows[0].contains("p050"), "{rows:?}");
+        assert!(!screen.following);
     }
 
     #[test]

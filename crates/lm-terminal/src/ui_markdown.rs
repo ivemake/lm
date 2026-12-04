@@ -2,7 +2,7 @@ use std::io::{self, Write};
 
 use crate::{
     ui_layout::sanitize,
-    ui_text::{LineWrapper, display_width},
+    ui_text::{character_width, clip_to_width, display_width},
 };
 use crossterm::{
     queue,
@@ -51,18 +51,39 @@ struct Span {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Line {
+pub(crate) struct Line {
     spans: Vec<Span>,
-    continuation: Vec<Span>,
+    prefix: String,
+    continuation: String,
 }
 
 impl Line {
+    pub(crate) fn plain(text: &str) -> Self {
+        let mut line = Self::default();
+        line.push(text, Style::default());
+        line
+    }
+
+    pub(crate) fn labeled(label: &str, value: &str) -> Self {
+        let mut line = Self::default();
+        line.push(
+            label,
+            Style {
+                dim: true,
+                ..Style::default()
+            },
+        );
+        line.push(" ", Style::default());
+        line.push(value, Style::default());
+        line
+    }
+
     fn push(&mut self, text: impl AsRef<str>, style: Style) {
         push_span(&mut self.spans, text.as_ref(), style);
     }
 
     fn is_empty(&self) -> bool {
-        self.spans.is_empty()
+        self.spans.is_empty() && self.prefix.is_empty()
     }
 }
 
@@ -151,6 +172,9 @@ impl Document {
                 } else {
                     break;
                 }
+            }
+            if line.spans.is_empty() {
+                line.prefix.truncate(line.prefix.trim_end().len());
             }
             if line.is_empty() {
                 self.lines.pop();
@@ -243,25 +267,51 @@ impl Table {
 /// Model-provided controls are removed before parsing, and terminal state is
 /// reset after the document so styling cannot leak into subsequent output.
 pub(crate) fn write(writer: &mut impl Write, markdown: &str, width: usize) -> io::Result<()> {
-    let document = parse(markdown);
-    if document.lines.is_empty() {
-        return Ok(());
-    }
-
-    // Leave the final terminal column unused so an explicit newline cannot
-    // combine with terminal autowrap to produce an extra display row.
-    let width = width.saturating_sub(1).max(1);
-    for line in document.lines {
-        for row in wrap_line(line, width) {
-            for span in row {
-                apply_style(writer, span.style)?;
-                writer.write_all(span.text.as_bytes())?;
-            }
-            queue!(writer, SetAttribute(Attribute::Reset))?;
-            writer.write_all(b"\n")?;
-        }
+    for row in rows(&parse_lines(markdown), width) {
+        row.write(writer, usize::MAX)?;
+        writeln!(writer)?;
     }
     Ok(())
+}
+
+pub(crate) fn parse_lines(markdown: &str) -> Vec<Line> {
+    parse(markdown).lines
+}
+
+pub(crate) fn rows(lines: &[Line], width: usize) -> impl Iterator<Item = Row> {
+    // Leave the final column unused to avoid terminal autowrap.
+    let width = width.saturating_sub(1).max(1);
+    lines.iter().flat_map(move |line| wrap_line(line, width))
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Row {
+    spans: Vec<Span>,
+    /// Excludes structural prefixes, which repeat when a line wraps.
+    content_len: usize,
+}
+
+impl Row {
+    #[cfg(test)]
+    pub(crate) fn text(&self) -> impl Iterator<Item = &str> {
+        self.spans.iter().map(|span| span.text.as_str())
+    }
+
+    pub(crate) fn content_len(&self) -> usize {
+        self.content_len
+    }
+
+    pub(crate) fn write(&self, out: &mut impl Write, mut remaining: usize) -> io::Result<()> {
+        for span in &self.spans {
+            apply_style(out, span.style)?;
+            let text = clip_to_width(&span.text, &mut remaining);
+            out.write_all(text.as_bytes())?;
+            if text.len() < span.text.len() {
+                break;
+            }
+        }
+        queue!(out, SetAttribute(Attribute::Reset))
+    }
 }
 
 fn apply_style(writer: &mut impl Write, style: Style) -> io::Result<()> {
@@ -287,32 +337,51 @@ fn apply_style(writer: &mut impl Write, style: Style) -> io::Result<()> {
     Ok(())
 }
 
-fn wrap_line(line: Line, width: usize) -> Vec<Vec<Span>> {
-    if line.spans.is_empty() {
-        return vec![Vec::new()];
-    }
-
-    let continuation_width = spans_width(&line.continuation);
-    let mut rows = vec![Vec::new()];
-    let mut wrapper = LineWrapper::by_content(width, continuation_width);
-    for span in line.spans {
-        for character in span.text.chars() {
-            if wrapper.advance(character) {
-                rows.push(line.continuation.clone());
-            }
-            let mut encoded = [0; 4];
+fn wrap_line(line: &Line, width: usize) -> Vec<Row> {
+    let initial = (&line.prefix, display_width(&line.prefix));
+    let continuation = (&line.continuation, display_width(&line.continuation));
+    let mut characters = line
+        .spans
+        .iter()
+        .flat_map(|span| span.text.chars().map(|ch| (ch, span.style)))
+        .peekable();
+    let mut rows = Vec::new();
+    loop {
+        let (prefix, prefix_width) = if rows.is_empty() {
+            initial
+        } else {
+            continuation
+        };
+        let next_width = characters.peek().map_or(0, |&(ch, _)| character_width(ch));
+        let mut row = Row::default();
+        let mut remaining = width;
+        // Drop decoration if it would keep the next character off the row.
+        if prefix_width + next_width <= width {
             push_span(
-                rows.last_mut().expect("one output row"),
-                character.encode_utf8(&mut encoded),
-                span.style,
+                &mut row.spans,
+                prefix,
+                Style {
+                    dim: true,
+                    ..Style::default()
+                },
             );
+            remaining -= prefix_width;
+        }
+        while let Some(&(ch, style)) = characters.peek() {
+            let cells = character_width(ch);
+            if cells > remaining && row.content_len != 0 {
+                break;
+            }
+            characters.next();
+            push_span(&mut row.spans, ch.encode_utf8(&mut [0; 4]), style);
+            row.content_len += 1;
+            remaining = remaining.saturating_sub(cells);
+        }
+        rows.push(row);
+        if characters.peek().is_none() {
+            return rows;
         }
     }
-    rows
-}
-
-fn spans_width(spans: &[Span]) -> usize {
-    spans.iter().map(|span| display_width(&span.text)).sum()
 }
 
 fn parse(markdown: &str) -> Document {
@@ -355,15 +424,8 @@ impl Renderer {
             return;
         }
 
-        let dim = Style {
-            dim: true,
-            ..Style::default()
-        };
-        let mut initial = Vec::new();
-        let mut continuation = Vec::new();
-        let quote = "│ ".repeat(self.quote_depth);
-        push_span(&mut initial, &quote, dim);
-        push_span(&mut continuation, &quote, dim);
+        let mut initial = "│ ".repeat(self.quote_depth);
+        let mut continuation = initial.clone();
 
         let pending_level = self
             .pending_item_marker
@@ -376,17 +438,17 @@ impl Renderer {
                     .pending_item_marker
                     .as_deref()
                     .expect("pending level has a marker");
-                push_span(&mut initial, marker, dim);
-                push_span(&mut continuation, &" ".repeat(display_width(marker)), dim);
-            } else if width > 0 {
-                let indentation = " ".repeat(width);
-                push_span(&mut initial, &indentation, dim);
-                push_span(&mut continuation, &indentation, dim);
+                initial.push_str(marker);
+                continuation.extend(std::iter::repeat_n(' ', display_width(marker)));
+            } else {
+                initial.extend(std::iter::repeat_n(' ', width));
+                continuation.extend(std::iter::repeat_n(' ', width));
             }
         }
         self.pending_item_marker = None;
-        self.document.current_mut().spans = initial;
-        self.document.current_mut().continuation = continuation;
+        let line = self.document.current_mut();
+        line.prefix = initial;
+        line.continuation = continuation;
     }
 
     fn push_text(&mut self, text: &str, style: Style) {
@@ -753,6 +815,15 @@ mod tests {
     fn wrapping_repeats_structural_prefixes_and_respects_wide_characters() {
         let (_, plain) = render("> - ab界cd", 9);
         assert_eq!(plain, "│ • ab界\n│   cd\n");
+    }
+
+    #[test]
+    fn narrow_rows_drop_prefixes_that_would_hide_text() {
+        let (_, plain) = render("> > > > > > Read this", 12);
+        assert_eq!(plain, "Read this\n");
+
+        let (_, plain) = render("> > a界", 6);
+        assert_eq!(plain, "│ │ a\n界\n");
     }
 
     #[test]

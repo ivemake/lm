@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::cli::{AuthOperation, Command, ConfigOperation, PromptOptions};
 use lm_core::{
@@ -36,17 +36,14 @@ impl Invocation {
             options,
             prompt,
         } = self;
-        let attachments = options
+        let attachment_paths: Vec<_> = options
             .attachments
             .iter()
-            .map(|path| {
-                let path = if path.is_absolute() {
-                    path.clone()
-                } else {
-                    cwd.join(path)
-                };
-                PreparedAttachment::read(&path)
-            })
+            .map(|path| cwd.join(path))
+            .collect();
+        let attachments = attachment_paths
+            .iter()
+            .map(|path| PreparedAttachment::read(path))
             .collect::<Result<Vec<_>>>()?;
         // An attachment needs a durable session directory. Outside an
         // existing context, the invocation directory becomes a project.
@@ -64,6 +61,7 @@ impl Invocation {
             effort: options.effort,
             allow_writes: options.allow_writes,
             attachments: &attachments,
+            attachment_paths: &attachment_paths,
             ports: &options.ports,
             remote_ports: &options.remote_ports,
             events: &events,
@@ -413,6 +411,7 @@ fn history_excerpt(value: &str) -> String {
 }
 
 struct PreparedSession {
+    id: Option<String>,
     guard: Option<SessionWriteGuard>,
     history: Vec<Message>,
 }
@@ -428,6 +427,7 @@ struct PromptRequest<'a> {
     effort: Option<ReasoningEffort>,
     allow_writes: bool,
     attachments: &'a [PreparedAttachment],
+    attachment_paths: &'a [PathBuf],
     ports: &'a [PortMapping],
     remote_ports: &'a [RemotePortMapping],
     events: &'a EventSink,
@@ -464,6 +464,7 @@ async fn run_prompt(request: PromptRequest<'_>) -> Result<String> {
         effort,
         allow_writes,
         attachments,
+        attachment_paths,
         ports,
         remote_ports,
         events,
@@ -481,8 +482,7 @@ async fn run_prompt(request: PromptRequest<'_>) -> Result<String> {
     let started_at = session::now();
 
     let outcome = agent::run(AgentRequest {
-        provider: selection.provider,
-        model: &selection.model,
+        model: &selection,
         workspace_root,
         cwd,
         sandbox: &effective.sandbox,
@@ -491,6 +491,8 @@ async fn run_prompt(request: PromptRequest<'_>) -> Result<String> {
         attachments,
         ports,
         remote_ports,
+        attachment_paths,
+        session_id: prepared.id,
         history: prepared.history,
         project_prompt: project_prompt.as_deref(),
         skills,
@@ -525,6 +527,7 @@ async fn prepare_session(
 ) -> Result<PreparedSession> {
     let Some(context) = context else {
         return Ok(PreparedSession {
+            id: None,
             guard: None,
             history: Vec::new(),
         });
@@ -535,6 +538,7 @@ async fn prepare_session(
         let stored = guard.history()?;
         drop(guard);
         return Ok(PreparedSession {
+            id: Some(current.id),
             guard: None,
             history: stored,
         });
@@ -548,6 +552,7 @@ async fn prepare_session(
     let guard = current.lock_exclusive(cancellation).await?;
     let stored = guard.history()?;
     Ok(PreparedSession {
+        id: Some(current.id),
         guard: Some(guard),
         history: stored,
     })
@@ -579,12 +584,14 @@ mod tests {
             .await
             .unwrap();
         assert!(ephemeral.guard.is_none());
+        assert_eq!(ephemeral.id, None);
         assert!(ephemeral.history.is_empty());
 
         let persistent = prepare_session(Some(&context), true, false, &cancellation)
             .await
             .unwrap();
         let current = session::current(&context).unwrap().unwrap();
+        assert_eq!(persistent.id.as_deref(), Some(current.id.as_str()));
         assert!(
             tokio::time::timeout(
                 std::time::Duration::ZERO,
@@ -604,6 +611,7 @@ mod tests {
             .await
             .unwrap();
         assert!(read_only.guard.is_none());
+        assert_eq!(read_only.id.as_deref(), Some(current.id.as_str()));
         assert_eq!(read_only.history, messages);
         assert!(
             tokio::time::timeout(

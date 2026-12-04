@@ -39,19 +39,19 @@ fn render(options: &PromptOptions, body: &str) -> String {
             format!("\"{listener}:{destination}\"")
         }
     }
-    if !options.remote_ports.is_empty() {
-        let ports: Vec<_> = options
-            .remote_ports
-            .iter()
-            .map(|p| mapping(p.guest, p.host))
-            .collect();
-        writeln!(out, "to-host: [{}]", ports.join(", ")).unwrap();
-    }
     if !options.ports.is_empty() {
         let ports: Vec<_> = options
             .ports
             .iter()
             .map(|p| mapping(p.host, p.guest))
+            .collect();
+        writeln!(out, "to-host: [{}]", ports.join(", ")).unwrap();
+    }
+    if !options.remote_ports.is_empty() {
+        let ports: Vec<_> = options
+            .remote_ports
+            .iter()
+            .map(|p| mapping(p.guest, p.host))
             .collect();
         writeln!(out, "to-guest: [{}]", ports.join(", ")).unwrap();
     }
@@ -111,13 +111,13 @@ fn finish(
     options.model = settings.model;
     options.effort = settings.effort;
     options.remote_ports = settings
-        .to_host
+        .to_guest
         .iter()
         .map(|p| p.parse())
         .collect::<std::result::Result<_, String>>()
         .map_err(Error::Message)?;
     options.ports = settings
-        .to_guest
+        .to_host
         .iter()
         .map(|p| p.parse())
         .collect::<std::result::Result<_, String>>()
@@ -274,11 +274,11 @@ mod tests {
         assert_eq!(settings.model, opts.model);
         assert_eq!(settings.effort, opts.effort);
         assert!(settings.write);
-        assert_eq!(settings.to_host, ["5432"]);
-        assert_eq!(settings.to_guest, ["8080:3000"]);
+        assert_eq!(settings.to_host, ["8080:3000"]);
+        assert_eq!(settings.to_guest, ["5432"]);
 
         let edited =
-            "---\r\nto-host: [\"15432:5432\"]\r\nto-guest: [3000]\r\n---\r\n  Edited $1\r\n";
+            "---\r\nto-guest: [\"15432:5432\"]\r\nto-host: [3000]\r\n---\r\n  Edited $1\r\n";
         assert_eq!(
             finish(edited, &mut opts, no_lookup).unwrap(),
             "  Edited $1\r\n"

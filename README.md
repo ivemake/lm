@@ -226,19 +226,20 @@ the comment is always present. For example:
 # Optional settings: template, model, effort, write, to-host, to-guest.
 write: true
 effort: high
-to-host: [5432]
-to-guest: ["8080:3000"]
+to-host: ["8080:3000"]
+to-guest: [5432]
 ---
 Review the changes and run the tests.
 ```
 
 The saved header replaces the editable CLI options. Removing `write` restores
-read-only access; removing `model` uses the configured model. `to-host` is `-R`
-(guest listener → host destination); `to-guest` is `-L` (host listener → guest
-destination). `--new`, `--btw`, and attachments remain CLI-only. Only the
-resulting prompt is sent and recorded. If it is blank, the run is cancelled,
-even with attachments. An editor failure or invalid draft also stops before a
-session or sandbox starts.
+read-only access; removing `model` uses the configured model. The forwarding
+keys name the listener side: `to-host` is `-L` (host listener → guest destination),
+and `to-guest` is `-R` (guest listener → host destination). Port pairs use
+`listener:destination` order, just like the CLI. `--new`, `--btw`, and attachments
+remain CLI-only. Only the resulting prompt is sent and recorded. If it is blank,
+the run is cancelled, even with attachments. An editor failure or invalid draft
+also stops before a session or sandbox starts.
 
 `lm --edit -t review tests` expands `review` with the CLI arguments before
 opening the editor. It does not set `template:` in the header. Edit the result
@@ -653,6 +654,7 @@ For an agent invocation:
 
 - `stdout`: the completed final assistant response, written once after the final model stream succeeds. For interactive prompt sessions, it is written after application cleanup and after closing the alternate screen; reviewing completed output delays stdout delivery until dismissal, even when stdout is redirected. When stdout is an interactive terminal, the response is rendered as terminal Markdown (headings, emphasis, links, code, quotes, lists, and tables); redirected stdout retains the original Markdown.
 - `stderr`: live provisional assistant prose, intermediate model turns, tool progress, retry notices, warnings, and errors. Interactive prompt progress is rendered in an alternate screen, which is left before the completed response is written to stdout; non-prompt commands stay on the primary screen. Provisional prompt output therefore does not remain underneath or get overlaid by the final answer. Redirected stderr retains the same progress as plain text without terminal control codes.
+- After sandbox startup succeeds, `lm` shows a heading on terminal stderr before any agent progress. It shows the workspace root, session ID (or `none`), effective model, explicit reasoning effort, configured port forwards, whether workspace writes are allowed, and the absolute host paths of any attachments. It also shows a Markdown preview of the prompt after template expansion and editing. The preview is limited to the first 16 KiB, with a notice when shortened; the full prompt is still sent to the model. Forwarding entries describe the configured mappings, not whether the destination service is reachable. The heading is omitted if sandbox startup fails or stderr is redirected.
 - On an interactive terminal, every tool call is shown immediately as a dark gray in-progress card before the provider stream ends. A running `bash` call adds its bounded stdout and stderr to the card; all cards turn green or red when execution succeeds or fails. Redirected stderr retains concise lifecycle summaries without terminal animation.
 - With interactive stdin and stderr, the alternate screen retains the prompt's transcript for scrolling. While following, its footer shows an animated spinner and the elapsed time for the whole prompt run (for example, `⠋ 1m37s`). Use Up/`k` and Down/`j` for one row, Ctrl-U/Ctrl-D for half a screen, Ctrl-B/Ctrl-F or PgUp/PgDown for a full screen, `g` to jump to the beginning, `G` to jump to the end and resume following, or the mouse wheel/trackpad for three rows per wheel event. Terminal resizing reflows the transcript. Scrolling upward pauses following; scrolling back to the last actual output row resumes following automatically.
 - If a prompt finishes while you are reviewing older output, its UI remains open after agent cleanup. Continue scrolling, then press Enter or `q` to exit and publish the final answer. Scrolling to the bottom after completion does not dismiss the UI. If you were already following output when it finished, it closes normally. Enter/`q` do not stop a running agent; Ctrl-C cancels it or exits completed review. Without interactive stdin and stderr, no keyboard/mouse capture or dismissal wait is enabled.

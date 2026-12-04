@@ -1,0 +1,140 @@
+use lm_core::InvocationHeading;
+
+use crate::ui_markdown::{self, Line};
+
+const MAX_PREVIEW_BYTES: usize = 16 * 1024;
+
+pub(super) fn lines(heading: &InvocationHeading) -> Vec<Line> {
+    let mut model = single_line(&heading.model);
+    if let Some(effort) = heading.effort {
+        model.push_str(&format!(" ({})", effort.as_str()));
+    }
+    let mut lines = vec![
+        Line::labeled(
+            "Context:",
+            &single_line(&heading.workspace_root.to_string_lossy()),
+        ),
+        Line::labeled(
+            "Session:",
+            &single_line(heading.session_id.as_deref().unwrap_or("none")),
+        ),
+        Line::labeled("Model:", &model),
+    ];
+    if !heading.remote_ports.is_empty() {
+        lines.push(forwarded(
+            "Host ports forwarded:",
+            "guest",
+            "host",
+            heading.remote_ports.iter().map(|p| (p.guest, p.host)),
+        ));
+    }
+    if !heading.ports.is_empty() {
+        lines.push(forwarded(
+            "Guest ports forwarded:",
+            "host",
+            "guest",
+            heading.ports.iter().map(|p| (p.host, p.guest)),
+        ));
+    }
+    if heading.allow_writes {
+        lines.push(Line::plain("Workspace writes allowed"));
+    }
+    let end = heading.prompt.floor_char_boundary(MAX_PREVIEW_BYTES);
+    let preview = &heading.prompt[..end];
+    let truncated = end < heading.prompt.len();
+    if truncated || !preview.trim().is_empty() {
+        lines.push(Line::default());
+        lines.extend(ui_markdown::parse_lines(preview));
+        if truncated {
+            lines.push(Line::plain(
+                "[Prompt preview truncated; only the display is shortened.]",
+            ));
+        }
+    }
+    if !heading.attachment_paths.is_empty() {
+        lines.push(Line::default());
+        lines.push(Line::plain("Attachments:"));
+        lines.extend(
+            heading
+                .attachment_paths
+                .iter()
+                .map(|path| Line::plain(&format!("- {path:?}"))),
+        );
+    }
+    lines
+}
+
+fn forwarded(
+    label: &str,
+    source: &str,
+    destination: &str,
+    ports: impl Iterator<Item = (u16, u16)>,
+) -> Line {
+    let mappings = ports
+        .map(|(listener, target)| {
+            if listener == target {
+                listener.to_string()
+            } else {
+                format!("{source} {listener} → {destination} {target}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Line::labeled(label, &mappings)
+}
+
+/// Keep metadata on one line without changing ordinary characters.
+fn single_line(text: &str) -> String {
+    let mut escaped = String::new();
+    for ch in text.chars() {
+        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+            escaped.extend(ch.escape_debug());
+        } else {
+            escaped.push(ch);
+        }
+    }
+    escaped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::PathBuf};
+
+    #[test]
+    fn attachment_paths_keep_distinct_bytes_and_escape_line_breaks() {
+        let mut heading = super::super::tests::invocation_heading();
+        heading.attachment_paths = [
+            b"/project/a\x80.pdf".as_slice(),
+            b"/project/a\x81.pdf",
+            b"/project/a\n.pdf",
+            b"/project/a\\n.pdf",
+        ]
+        .map(|path| PathBuf::from(OsStr::from_bytes(path)))
+        .into();
+        let lines = lines(&heading);
+        let rows: Vec<String> = ui_markdown::rows(&lines, 80)
+            .map(|row| row.text().collect())
+            .collect();
+        assert!(rows.ends_with(&[
+            r#"- "/project/a\x80.pdf""#.into(),
+            r#"- "/project/a\x81.pdf""#.into(),
+            r#"- "/project/a\n.pdf""#.into(),
+            r#"- "/project/a\\n.pdf""#.into(),
+        ]));
+    }
+
+    #[test]
+    fn prompt_preview_stops_at_a_utf8_boundary() {
+        let mut heading = super::super::tests::invocation_heading();
+        let prefix = "x".repeat(MAX_PREVIEW_BYTES - 1);
+        heading.prompt = format!("{prefix}界omitted");
+        let lines = lines(&heading);
+        let rows: Vec<String> = ui_markdown::rows(&lines, MAX_PREVIEW_BYTES + 1)
+            .map(|row| row.text().collect())
+            .collect();
+        assert!(rows.windows(2).any(|pair| {
+            pair[0] == prefix && pair[1].starts_with("[Prompt preview truncated;")
+        }));
+    }
+}

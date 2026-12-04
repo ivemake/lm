@@ -4,6 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod heading;
 mod screen;
 use screen::Screen;
 pub(crate) use screen::{InputAction, input_action};
@@ -19,10 +20,12 @@ use crossterm::{
 
 use crate::{
     event::{
-        BashReport, BashStatus, BashStream, EditSnapshot, Outcome, ProgressEvent, ToolCallUpdate,
+        BashReport, BashStatus, BashStream, EditSnapshot, InvocationHeading, Outcome,
+        ProgressEvent, ToolCallUpdate,
     },
     ui_layout::*,
-    ui_text::display_width,
+    ui_markdown,
+    ui_text::{clip_to_width, display_width},
 };
 
 type UiEvent = ProgressEvent;
@@ -123,6 +126,7 @@ struct RenderedCard {
 #[derive(Clone, PartialEq, Eq)]
 enum RenderedRow {
     Plain(Line),
+    Markdown(ui_markdown::Row),
     Card {
         line: Line,
         background: Color,
@@ -133,6 +137,32 @@ enum RenderedRow {
 enum ActiveItem {
     Tool(Box<ActiveTool>),
     Prose(String),
+    Heading(Vec<ui_markdown::Line>),
+}
+
+impl ActiveItem {
+    fn render(&self, width: usize) -> Vec<RenderedRow> {
+        match self {
+            Self::Tool(tool) => {
+                let card = tool.render(width);
+                card.lines
+                    .into_iter()
+                    .map(|line| RenderedRow::Card {
+                        line,
+                        background: card.background,
+                        foreground: card.foreground,
+                    })
+                    .collect()
+            }
+            Self::Prose(prose) => render_prose(prose, width)
+                .into_iter()
+                .map(RenderedRow::Plain)
+                .collect(),
+            Self::Heading(lines) => ui_markdown::rows(lines, width)
+                .map(RenderedRow::Markdown)
+                .collect(),
+        }
+    }
 }
 
 impl ActiveTool {
@@ -285,14 +315,14 @@ impl ActiveTranscript {
     fn tools(&self) -> impl DoubleEndedIterator<Item = &ActiveTool> {
         self.items.iter().filter_map(|item| match item {
             ActiveItem::Tool(tool) => Some(tool.as_ref()),
-            ActiveItem::Prose(_) => None,
+            ActiveItem::Prose(_) | ActiveItem::Heading(_) => None,
         })
     }
 
     fn tools_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut ActiveTool> {
         self.items.iter_mut().filter_map(|item| match item {
             ActiveItem::Tool(tool) => Some(tool.as_mut()),
-            ActiveItem::Prose(_) => None,
+            ActiveItem::Prose(_) | ActiveItem::Heading(_) => None,
         })
     }
 
@@ -452,6 +482,7 @@ impl<O: Write, E: Write> Ui<O, E> {
     /// Absolute positioning and no newlines avoid scrolling at the lower edge.
     fn write_screen_row(&mut self, row: &RenderedRow, width: usize) -> io::Result<()> {
         let (spans, foreground, card) = match row {
+            RenderedRow::Markdown(row) => return row.write(&mut self.stderr, width),
             RenderedRow::Plain(line) => (line.clone(), None, false),
             RenderedRow::Card {
                 line,
@@ -468,29 +499,19 @@ impl<O: Write, E: Write> Ui<O, E> {
                 (spans, Some(*foreground), true)
             }
         };
-        let mut used = 0;
+        let mut remaining = width;
         for span in spans {
             if let Some(foreground) = foreground {
                 apply_style(&mut self.stderr, span.style, foreground)?;
             }
-            let mut end = 0;
-            let mut clipped = false;
-            for (index, character) in span.text.char_indices() {
-                let cells = crate::ui_text::character_width(character);
-                if used + cells > width {
-                    clipped = true;
-                    break;
-                }
-                end = index + character.len_utf8();
-                used += cells;
-            }
-            self.stderr.write_all(&span.text.as_bytes()[..end])?;
-            if clipped {
+            let text = clip_to_width(&span.text, &mut remaining);
+            self.stderr.write_all(text.as_bytes())?;
+            if text.len() < span.text.len() {
                 break;
             }
         }
         if card {
-            self.stderr.write_all(" ".repeat(width - used).as_bytes())?;
+            self.stderr.write_all(" ".repeat(remaining).as_bytes())?;
         }
         Ok(())
     }
@@ -571,6 +592,9 @@ impl<O: Write, E: Write> Ui<O, E> {
     }
 
     pub fn handle(&mut self, event: UiEvent) -> io::Result<()> {
+        if !self.stderr_is_tty && matches!(&event, UiEvent::InvocationHeading(_)) {
+            return Ok(());
+        }
         if let Some(screen) = &mut self.screen {
             screen.handle(event);
             return self.paint_screen();
@@ -581,6 +605,7 @@ impl<O: Write, E: Write> Ui<O, E> {
             self.retry_rows = None;
         }
         match event {
+            UiEvent::InvocationHeading(heading) => self.write_heading(&heading)?,
             UiEvent::CompletionCall => self.redraw(|ui| {
                 ui.finish_active_transcript(false)?;
                 ui.commit_streamed_prose()?;
@@ -690,6 +715,18 @@ impl<O: Write, E: Write> Ui<O, E> {
             })?,
         }
         Ok(())
+    }
+
+    fn write_heading(&mut self, heading: &InvocationHeading) -> io::Result<()> {
+        let lines = heading::lines(heading);
+        self.redraw(|ui| {
+            ui.begin_visible_event()?;
+            for row in ui_markdown::rows(&lines, ui.width) {
+                row.write(&mut ui.stderr, ui.width.saturating_sub(1))?;
+                writeln!(ui.stderr)?;
+            }
+            Ok(())
+        })
     }
 
     pub fn tick(&mut self) -> io::Result<()> {
@@ -917,23 +954,7 @@ impl<O: Write, E: Write> Ui<O, E> {
     fn render_active_transcript(&self) -> Vec<RenderedRow> {
         let mut rows = Vec::new();
         for item in &self.active_transcript.items {
-            let item_rows: Vec<RenderedRow> = match item {
-                ActiveItem::Tool(tool) => {
-                    let card = tool.render(self.width);
-                    card.lines
-                        .into_iter()
-                        .map(|line| RenderedRow::Card {
-                            line,
-                            background: card.background,
-                            foreground: card.foreground,
-                        })
-                        .collect()
-                }
-                ActiveItem::Prose(prose) => render_prose(prose, self.width)
-                    .into_iter()
-                    .map(RenderedRow::Plain)
-                    .collect(),
-            };
+            let item_rows = item.render(self.width);
             if item_rows.is_empty() {
                 continue;
             }
@@ -947,6 +968,7 @@ impl<O: Write, E: Write> Ui<O, E> {
 
     fn write_rendered_row(&mut self, row: &RenderedRow) -> io::Result<()> {
         match row {
+            RenderedRow::Markdown(row) => row.write(&mut self.stderr, self.width),
             RenderedRow::Plain(line) => self.write_plain_line(line),
             RenderedRow::Card {
                 line,

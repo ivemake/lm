@@ -1,4 +1,7 @@
-use std::path::Path;
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+};
 
 use futures::StreamExt;
 use rig::{
@@ -19,11 +22,11 @@ use rig_agent::{
 };
 
 use lm_core::{
-    Cancellation, Error, EventSink, PortMapping, ProgressEvent, ReasoningEffort, RemotePortMapping,
-    Result,
+    Cancellation, Error, EventSink, InvocationHeading, PortMapping, ProgressEvent, ReasoningEffort,
+    RemotePortMapping, Result,
 };
 use lm_state::{
-    config::{EffectiveSandboxConfig, Provider},
+    config::{EffectiveSandboxConfig, ModelSelection, Provider},
     skills::PreparedSkills,
 };
 
@@ -47,8 +50,7 @@ fn preamble(allow_writes: bool) -> String {
 }
 
 pub struct AgentRequest<'a> {
-    pub provider: Provider,
-    pub model: &'a str,
+    pub model: &'a ModelSelection,
     pub workspace_root: &'a Path,
     pub cwd: &'a Path,
     pub sandbox: &'a EffectiveSandboxConfig,
@@ -61,6 +63,8 @@ pub struct AgentRequest<'a> {
     pub skills: Option<PreparedSkills>,
     pub prompt: &'a str,
     pub attachments: &'a [lm_state::session::PreparedAttachment],
+    pub attachment_paths: &'a [PathBuf],
+    pub session_id: Option<String>,
     pub events: EventSink,
     pub cancellation: Cancellation,
 }
@@ -88,32 +92,62 @@ pub async fn run(request: AgentRequest<'_>) -> Result<AgentOutcome> {
         _ = request.cancellation.cancelled() => return Err(Error::Interrupted),
     };
 
-    let future = run_provider(
-        request.provider,
-        request.model,
-        sandbox.clone(),
-        request.effort,
-        InvocationPrompt {
-            history: request.history,
-            project: request.project_prompt,
-            skill_catalog: catalog.as_deref(),
-            user: request.prompt,
-            attachments: request.attachments,
+    let heading = InvocationHeading {
+        workspace_root: request.workspace_root.to_owned(),
+        session_id: request.session_id,
+        model: request.model.to_string(),
+        effort: request.effort,
+        allow_writes: request.allow_writes,
+        ports: request.ports.to_vec(),
+        remote_ports: request.remote_ports.to_vec(),
+        prompt: request.prompt.to_owned(),
+        attachment_paths: request.attachment_paths.to_vec(),
+    };
+    run_started(
+        sandbox,
+        heading,
+        request.events,
+        request.cancellation,
+        |sandbox, events| {
+            run_provider(
+                request.model,
+                sandbox,
+                request.effort,
+                InvocationPrompt {
+                    history: request.history,
+                    project: request.project_prompt,
+                    skill_catalog: catalog.as_deref(),
+                    user: request.prompt,
+                    attachments: request.attachments,
+                },
+                events,
+            )
         },
-        request.events.clone(),
-    );
+    )
+    .await
+}
+
+async fn run_started<F: Future<Output = Result<AgentOutcome>>>(
+    sandbox: SandboxTurn,
+    heading: InvocationHeading,
+    events: EventSink,
+    cancellation: Cancellation,
+    run: impl FnOnce(SandboxTurn, EventSink) -> F,
+) -> Result<AgentOutcome> {
+    events.emit(ProgressEvent::InvocationHeading(Box::new(heading)));
+    let future = run(sandbox.clone(), events.clone());
     tokio::pin!(future);
 
     let result = tokio::select! {
         result = &mut future => result,
-        _ = request.cancellation.cancelled() => {
+        _ = cancellation.cancelled() => {
             sandbox.cancel_active().await;
             Err(Error::Interrupted)
         }
     };
 
     if let Err(error) = sandbox.shutdown().await {
-        request.events.emit(ProgressEvent::Warning(format!(
+        events.emit(ProgressEvent::Warning(format!(
             "failed to clean up sandbox: {error}"
         )));
     }
@@ -129,14 +163,14 @@ fn skill_context(skills: &PreparedSkills) -> String {
 }
 
 async fn run_provider(
-    provider: Provider,
-    model_name: &str,
+    selection: &ModelSelection,
     sandbox: SandboxTurn,
     effort: Option<ReasoningEffort>,
     prompt: InvocationPrompt<'_>,
     events: EventSink,
 ) -> Result<AgentOutcome> {
-    match provider {
+    let model_name = &selection.model;
+    match selection.provider {
         Provider::Openai => {
             let client = openai::OpenAI::from_env()
                 .map_err(|error| Error::Agent(format!("configure OpenAI: {error}")))?;
@@ -269,6 +303,40 @@ mod tests {
         assert_eq!(preamble(true), PREAMBLE);
     }
 
+    fn heading(workspace: &Path) -> InvocationHeading {
+        InvocationHeading {
+            workspace_root: workspace.to_owned(),
+            session_id: None,
+            model: "openai/test".into(),
+            effort: Some(ReasoningEffort::High),
+            allow_writes: false,
+            ports: Vec::new(),
+            remote_ports: Vec::new(),
+            prompt: "Read the note".into(),
+            attachment_paths: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn heading_is_kept_on_provider_setup_failure_after_startup() {
+        let temp = tempfile::tempdir().unwrap();
+        let expected = heading(temp.path());
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let result = run_started(
+            SandboxTurn::for_test(temp.path()),
+            expected.clone(),
+            EventSink::new(sender),
+            Cancellation::new(),
+            |_, _| async { Err(Error::Agent("provider setup failed".into())) },
+        )
+        .await;
+        assert!(matches!(result, Err(Error::Agent(message)) if message == "provider setup failed"));
+        assert!(
+            matches!(events.try_recv(), Ok(ProgressEvent::InvocationHeading(actual)) if *actual == expected)
+        );
+        assert!(events.try_recv().is_err());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn executes_a_tool_and_returns_new_history() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
@@ -309,18 +377,27 @@ mod tests {
         ]);
         let request_log = model.clone();
         let (progress, mut events) = tokio::sync::mpsc::unbounded_channel();
-        let outcome = run_with_model(
-            model,
+        let expected = heading(temp.path());
+        let outcome = run_started(
             SandboxTurn::for_test(temp.path()),
-            Some(ReasoningEffort::High),
-            InvocationPrompt {
-                history: Vec::new(),
-                project: Some("Follow the repository rules."),
-                skill_catalog: None,
-                user: "Read the note",
-                attachments: &[],
-            },
+            expected.clone(),
             EventSink::new(progress),
+            Cancellation::new(),
+            |sandbox, events| {
+                run_with_model(
+                    model,
+                    sandbox,
+                    expected.effort,
+                    InvocationPrompt {
+                        history: Vec::new(),
+                        project: Some("Follow the repository rules."),
+                        skill_catalog: None,
+                        user: &expected.prompt,
+                        attachments: &[],
+                    },
+                    events,
+                )
+            },
         )
         .await
         .unwrap();
@@ -354,6 +431,14 @@ mod tests {
         assert!(!preamble(false).contains("Follow the repository rules."));
         assert!(!outcome.messages.is_empty());
         let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(
+            matches!(events.first(), Some(ProgressEvent::InvocationHeading(actual)) if **actual == expected)
+        );
+        assert!(
+            !events[1..]
+                .iter()
+                .any(|event| matches!(event, ProgressEvent::InvocationHeading(_)))
+        );
         assert_eq!(
             events
                 .iter()

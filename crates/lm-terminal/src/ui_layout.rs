@@ -2,7 +2,7 @@ use std::io::{self, Write};
 
 use crate::{
     event::{BashReport, BashStatus, EditSnapshot, Outcome},
-    ui_text::LineWrapper,
+    ui_text::character_width,
 };
 use crossterm::{
     queue,
@@ -511,7 +511,7 @@ pub(crate) fn wrap_line(line: Line, width: usize) -> Vec<Line> {
         return vec![Vec::new()];
     }
     let mut output = vec![Vec::new()];
-    let mut wrapper = LineWrapper::by_cells(width, 0);
+    let mut used = 0;
     for source in line {
         let mut current = String::new();
         for character in source.text.chars() {
@@ -523,10 +523,12 @@ pub(crate) fn wrap_line(line: Line, width: usize) -> Vec<Line> {
                         .push(span(std::mem::take(&mut current), source.style));
                 }
                 output.push(Vec::new());
-                wrapper.hard_break();
+                used = 0;
                 continue;
             }
-            if wrapper.advance(character) {
+            let cells = character_width(character);
+            if used > 0 && used + cells > width {
+                used = 0;
                 if !current.is_empty() {
                     output
                         .last_mut()
@@ -535,6 +537,7 @@ pub(crate) fn wrap_line(line: Line, width: usize) -> Vec<Line> {
                 }
                 output.push(Vec::new());
             }
+            used += cells;
             current.push(character);
         }
         if !current.is_empty() {

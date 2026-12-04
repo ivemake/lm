@@ -603,6 +603,91 @@ fn final_response_is_printed_when_turn_has_no_deltas() {
     assert_eq!(String::from_utf8(stdout).unwrap(), "final only\n");
 }
 
+pub(super) fn invocation_heading() -> InvocationHeading {
+    InvocationHeading {
+        workspace_root: "/project".into(),
+        session_id: Some("session-id".into()),
+        model: "codex/test".into(),
+        effort: Some(lm_core::ReasoningEffort::High),
+        allow_writes: true,
+        ports: vec!["8080:3000".parse().unwrap()],
+        remote_ports: vec!["1234".parse().unwrap(), "15432:5432".parse().unwrap()],
+        prompt: "# Expanded prompt\n\nReview **API stability**.\x1b[31m\n".into(),
+        attachment_paths: vec!["/project/input.pdf".into(), "/project/a\n\x1b.pdf".into()],
+    }
+}
+
+#[tokio::test]
+async fn redirected_stderr_omits_heading_but_keeps_progress() {
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let ui = Ui::new(&mut stdout, &mut stderr, false, 80);
+    drive_with_ui(
+        ScreenMode::Alternate,
+        |events, _| async move {
+            events.emit(UiEvent::InvocationHeading(Box::new(invocation_heading())));
+            events.emit(UiEvent::TextDelta("Answer".into()));
+            events.emit(UiEvent::FinalResponse("Answer".into()));
+            Ok("Answer".to_owned().into())
+        },
+        ui,
+    )
+    .await
+    .unwrap();
+    assert_eq!(stdout, b"Answer\n");
+    assert_eq!(stderr, b"Answer\n");
+}
+
+#[test]
+fn attachment_only_heading_omits_empty_sections() {
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut ui = Ui::new(&mut stdout, &mut stderr, true, 80);
+    ui.handle(UiEvent::InvocationHeading(Box::new(InvocationHeading {
+        session_id: None,
+        effort: None,
+        allow_writes: false,
+        ports: Vec::new(),
+        remote_ports: Vec::new(),
+        prompt: " \n".into(),
+        attachment_paths: vec!["/project/input.pdf".into()],
+        ..invocation_heading()
+    })))
+    .unwrap();
+    ui.finish(None).unwrap();
+    drop(ui);
+    assert!(stdout.is_empty());
+    assert_eq!(
+        strip_ansi(&stderr),
+        "Context: /project\nSession: none\nModel: codex/test\n\nAttachments:\n- \"/project/input.pdf\"\n"
+    );
+}
+
+#[test]
+fn terminal_without_input_renders_heading_markdown_and_dim_labels() {
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut ui = Ui::new(&mut stdout, &mut stderr, true, 80);
+    ui.handle(UiEvent::InvocationHeading(Box::new(invocation_heading())))
+        .unwrap();
+    ui.handle(UiEvent::TextDelta("Answer".into())).unwrap();
+    ui.finish(Some("Answer")).unwrap();
+    drop(ui);
+    let raw = String::from_utf8_lossy(&stderr);
+    assert!(raw.contains("\x1b[2mContext:"));
+    assert!(raw.contains("\x1b[1mAPI stability"));
+    let plain = strip_ansi(&stderr);
+    assert!(
+        plain.contains("Expanded prompt\n\nReview API stability."),
+        "{plain}"
+    );
+    assert!(plain.contains("Host ports forwarded: 1234, guest 15432 → host 5432\n"));
+    assert!(plain.contains("Guest ports forwarded: host 8080 → guest 3000\n"));
+    assert!(plain.contains("Workspace writes allowed\n"));
+    assert!(plain.find("Attachments:").unwrap() < plain.find("Answer").unwrap());
+    assert_eq!(stdout, b"Answer\n");
+}
+
 #[tokio::test]
 async fn driver_emits_the_final_response_once() {
     let mut stdout = Vec::new();

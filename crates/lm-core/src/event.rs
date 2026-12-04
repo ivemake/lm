@@ -1,6 +1,8 @@
-use std::ops::Range;
+use std::{ops::Range, path::PathBuf};
 
 use tokio::sync::mpsc::UnboundedSender;
+
+use crate::{PortMapping, ReasoningEffort, RemotePortMapping};
 
 /// Fire-and-forget progress transport. A closed renderer never changes the
 /// outcome of the operation producing an event.
@@ -110,8 +112,23 @@ pub enum ToolCallUpdate {
     Arguments(String),
 }
 
+/// Display metadata for a prompt whose sandbox has started successfully.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InvocationHeading {
+    pub workspace_root: PathBuf,
+    pub session_id: Option<String>,
+    pub model: String,
+    pub effort: Option<ReasoningEffort>,
+    pub allow_writes: bool,
+    pub ports: Vec<PortMapping>,
+    pub remote_ports: Vec<RemotePortMapping>,
+    pub prompt: String,
+    pub attachment_paths: Vec<PathBuf>,
+}
+
 #[derive(Clone, Debug)]
 pub enum ProgressEvent {
+    InvocationHeading(Box<InvocationHeading>),
     CompletionCall,
     LlmRequestRetry {
         attempt: u64,
