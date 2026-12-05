@@ -6,6 +6,7 @@ fn snapshot(paths: &ConfigPaths, workspace: &Path) -> Result<Option<PreparedSkil
         paths,
         workspace,
         &std::env::temp_dir(),
+        &BindMounts::default(),
         &Cancellation::new(),
     )
 }
@@ -230,7 +231,7 @@ fn resolves_temp_path_and_only_exposes_traversable_child() {
     let linked = temp.path().join("linked-tmp");
     symlink(temp.path(), &linked).unwrap();
     let token = Cancellation::new();
-    let snapshot = prepare_in(&paths, &workspace, &linked, &token)
+    let snapshot = prepare_in(&paths, &workspace, &linked, &BindMounts::default(), &token)
         .unwrap()
         .unwrap();
     let mount = snapshot.directory();
@@ -247,10 +248,18 @@ fn resolves_temp_path_and_only_exposes_traversable_child() {
     }
     drop(snapshot);
     assert!(!parent.exists());
+    let mount = format!("{}:/other", temp.path().display()).parse().unwrap();
+    let mounts = BindMounts::prepare(&[mount], &workspace, &workspace, false).unwrap();
+    assert!(
+        prepare_in(&paths, &workspace, &linked, &mounts, &token)
+            .unwrap_err()
+            .to_string()
+            .contains("outside bind mount source")
+    );
     fs::remove_file(&linked).unwrap();
     symlink(&workspace, &linked).unwrap();
     assert!(
-        prepare_in(&paths, &workspace, &linked, &token)
+        prepare_in(&paths, &workspace, &linked, &BindMounts::default(), &token)
             .unwrap_err()
             .to_string()
             .contains("outside the workspace")

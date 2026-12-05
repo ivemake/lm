@@ -22,8 +22,8 @@ use rig_agent::{
 };
 
 use lm_core::{
-    Cancellation, Error, EventSink, InvocationHeading, PortMapping, ProgressEvent, ReasoningEffort,
-    RemotePortMapping, Result,
+    BindMounts, Cancellation, Error, EventSink, InvocationHeading, PortMapping, ProgressEvent,
+    ReasoningEffort, RemotePortMapping, Result,
 };
 use lm_state::{
     config::{EffectiveSandboxConfig, ModelSelection, Provider},
@@ -32,7 +32,7 @@ use lm_state::{
 
 use crate::{
     progress::{ProgressCalls, ProgressHook},
-    sandbox::SandboxTurn,
+    sandbox::{SandboxStart, SandboxTurn},
     tools,
 };
 
@@ -49,6 +49,27 @@ fn preamble(allow_writes: bool) -> String {
     }
 }
 
+fn mount_preamble(allow_writes: bool, mounts: &BindMounts) -> String {
+    if mounts.entries().is_empty() {
+        return preamble(allow_writes);
+    }
+    let mut text = PREAMBLE.to_owned();
+    if !allow_writes {
+        text.push_str("\n\nThe mount at `/workspace` is read-only. Only explicitly granted writable mounts may be used for persistent host changes.");
+    }
+    let guest_modes: Vec<_> = mounts
+        .entries()
+        .iter()
+        .map(|mount| (mount.guest(), mount.mode().as_str()))
+        .collect();
+    text.push_str("\n\nExtra bind mounts (guest path, mode):\n");
+    text.push_str(
+        &serde_json::to_string(&guest_modes).expect("mount metadata contains only strings"),
+    );
+    text.push_str("\nRead-only mounts cannot be changed. Changes through writable binds persist on the host. Unmounted writable guest paths are ephemeral.");
+    text
+}
+
 pub struct AgentRequest<'a> {
     pub model: &'a ModelSelection,
     pub workspace_root: &'a Path,
@@ -58,6 +79,7 @@ pub struct AgentRequest<'a> {
     pub allow_writes: bool,
     pub ports: &'a [PortMapping],
     pub remote_ports: &'a [RemotePortMapping],
+    pub mounts: &'a BindMounts,
     pub history: Vec<Message>,
     pub project_prompt: Option<&'a str>,
     pub skills: Option<PreparedSkills>,
@@ -88,7 +110,7 @@ struct InvocationPrompt<'a> {
 pub async fn run(request: AgentRequest<'_>) -> Result<AgentOutcome> {
     let catalog = request.skills.as_ref().map(skill_context);
     let sandbox = tokio::select! {
-        result = SandboxTurn::start_with_forwards(request.sandbox, request.workspace_root, request.cwd, request.allow_writes, request.ports, request.remote_ports, request.skills) => result?,
+        result = SandboxTurn::start_configured(SandboxStart { config: request.sandbox, workspace_root: request.workspace_root, cwd: request.cwd, allow_writes: request.allow_writes, ports: request.ports, remote_ports: request.remote_ports, skills: request.skills, mounts: request.mounts }) => result?,
         _ = request.cancellation.cancelled() => return Err(Error::Interrupted),
     };
 
@@ -102,6 +124,7 @@ pub async fn run(request: AgentRequest<'_>) -> Result<AgentOutcome> {
         remote_ports: request.remote_ports.to_vec(),
         prompt: request.prompt.to_owned(),
         attachment_paths: request.attachment_paths.to_vec(),
+        mounts: request.mounts.entries().to_vec(),
     };
     run_started(
         sandbox,
@@ -230,7 +253,7 @@ async fn run_with_model(
     tool_server.add_tools(tools::default_tools(sandbox.clone(), events.clone()));
     let mut builder = AgentBuilder::over_handlers(handlers, "lm", model_key)
         .name("lm")
-        .preamble(preamble(sandbox.allow_writes()))
+        .preamble(mount_preamble(sandbox.allow_writes(), sandbox.mounts()))
         .tool_server_handle(tool_server)
         .default_max_turns(MAX_TURNS)
         .add_hook(ProgressHook::new(events.clone(), progress_calls));
@@ -314,6 +337,7 @@ mod tests {
             remote_ports: Vec::new(),
             prompt: "Read the note".into(),
             attachment_paths: Vec::new(),
+            mounts: Vec::new(),
         }
     }
 

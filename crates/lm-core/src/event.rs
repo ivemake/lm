@@ -2,7 +2,7 @@ use std::{ops::Range, path::PathBuf};
 
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::{PortMapping, ReasoningEffort, RemotePortMapping};
+use crate::{BindMount, PortMapping, ReasoningEffort, RemotePortMapping};
 
 /// Fire-and-forget progress transport. A closed renderer never changes the
 /// outcome of the operation producing an event.
@@ -124,6 +124,7 @@ pub struct InvocationHeading {
     pub remote_ports: Vec<RemotePortMapping>,
     pub prompt: String,
     pub attachment_paths: Vec<PathBuf>,
+    pub mounts: Vec<BindMount>,
 }
 
 #[derive(Clone, Debug)]

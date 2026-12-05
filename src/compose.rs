@@ -19,7 +19,8 @@ mod editor;
 
 use crate::cli::PromptOptions;
 
-const COMMENT: &str = "# Optional settings: template, model, effort, write, to-host, to-guest.";
+const COMMENT: &str =
+    "# Optional settings: template, model, effort, write, to-host, to-guest, mounts.";
 
 fn render(options: &PromptOptions, body: &str) -> String {
     let mut out = format!("---\n{COMMENT}\n");
@@ -55,6 +56,14 @@ fn render(options: &PromptOptions, body: &str) -> String {
             .collect();
         writeln!(out, "to-guest: [{}]", ports.join(", ")).unwrap();
     }
+    if !options.mounts.is_empty() {
+        let values = options
+            .mounts
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        writeln!(out, "mounts: {}", serde_json::json!(values)).unwrap();
+    }
     out.push_str("---\n");
     out.push_str(body);
     out
@@ -69,6 +78,7 @@ struct Settings {
     write: bool,
     to_host: Vec<String>,
     to_guest: Vec<String>,
+    mounts: Vec<String>,
 }
 
 fn parse(text: &str) -> Result<(Settings, &str)> {
@@ -120,6 +130,12 @@ fn finish(
         .to_host
         .iter()
         .map(|p| p.parse())
+        .collect::<std::result::Result<_, String>>()
+        .map_err(Error::Message)?;
+    options.mounts = settings
+        .mounts
+        .iter()
+        .map(|m| m.parse())
         .collect::<std::result::Result<_, String>>()
         .map_err(Error::Message)?;
     Ok(body)
@@ -241,6 +257,32 @@ mod tests {
             })
         });
         assert!(matches!(result, Err(Error::Interrupted)));
+    }
+
+    #[test]
+    fn mount_settings_round_trip_and_replace_the_cli_list() {
+        let mut opts = options(&[
+            "lm",
+            "-v",
+            "./notes #1:/input a",
+            "--mount",
+            "out:/output:rw",
+        ]);
+        let draft = render(&opts, "do work");
+        let (settings, _) = parse(&draft).unwrap();
+        assert_eq!(
+            settings.mounts,
+            ["./notes #1:/input a:ro", "out:/output:rw"]
+        );
+        let old = opts.mounts.clone();
+        assert_eq!(finish(&draft, &mut opts, no_lookup).unwrap(), "do work");
+        assert_eq!(opts.mounts, old);
+        let edited = "---\nmounts: [\"somewhere:/else\"]\n---\nnew body";
+        assert_eq!(finish(edited, &mut opts, no_lookup).unwrap(), "new body");
+        assert_eq!(opts.mounts, ["somewhere:/else:ro".parse().unwrap()]);
+        assert!(finish("---\nmounts: [bad]\n---\nbody", &mut opts, no_lookup).is_err());
+        finish("no settings", &mut opts, no_lookup).unwrap();
+        assert!(opts.mounts.is_empty());
     }
 
     #[test]

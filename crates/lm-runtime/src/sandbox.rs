@@ -15,7 +15,8 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use lm_core::{
-    Error, PortMapping, RemotePortMapping, Result, validate_ports, validate_remote_ports,
+    BindMounts, Error, MountMode, PortMapping, RESERVED_MOUNT_DIRS, RemotePortMapping, Result,
+    validate_ports, validate_remote_ports,
 };
 use lm_state::{
     config::EffectiveSandboxConfig,
@@ -51,6 +52,7 @@ struct Inner {
     shutdown_lock: Mutex<()>,
     stopped: AtomicBool,
     allow_writes: bool,
+    mounts: BindMounts,
     forwards: Mutex<Option<crate::sandbox_forward::ReverseForwards>>,
 }
 
@@ -105,6 +107,17 @@ pub(crate) struct FileMetadata {
     pub size: u64,
 }
 
+pub(crate) struct SandboxStart<'a> {
+    pub config: &'a EffectiveSandboxConfig,
+    pub workspace_root: &'a Path,
+    pub cwd: &'a Path,
+    pub allow_writes: bool,
+    pub ports: &'a [PortMapping],
+    pub remote_ports: &'a [RemotePortMapping],
+    pub skills: Option<PreparedSkills>,
+    pub mounts: &'a BindMounts,
+}
+
 impl SandboxTurn {
     #[cfg(test)]
     pub async fn start(
@@ -114,18 +127,30 @@ impl SandboxTurn {
         allow_writes: bool,
         ports: &[PortMapping],
     ) -> Result<Self> {
-        Self::start_with_forwards(config, workspace_root, cwd, allow_writes, ports, &[], None).await
+        Self::start_configured(SandboxStart {
+            config,
+            workspace_root,
+            cwd,
+            allow_writes,
+            ports,
+            remote_ports: &[],
+            skills: None,
+            mounts: &BindMounts::default(),
+        })
+        .await
     }
 
-    pub async fn start_with_forwards(
-        config: &EffectiveSandboxConfig,
-        workspace_root: &Path,
-        cwd: &Path,
-        allow_writes: bool,
-        ports: &[PortMapping],
-        remote_ports: &[RemotePortMapping],
-        skills: Option<PreparedSkills>,
-    ) -> Result<Self> {
+    pub async fn start_configured(start: SandboxStart<'_>) -> Result<Self> {
+        let SandboxStart {
+            config,
+            workspace_root,
+            cwd,
+            allow_writes,
+            ports,
+            remote_ports,
+            skills,
+            mounts,
+        } = start;
         validate_remote_ports(remote_ports).map_err(Error::Sandbox)?;
         validate_ports(ports).map_err(Error::Sandbox)?;
         check_host_ports(ports)?;
@@ -178,6 +203,7 @@ impl SandboxTurn {
         let local_backend = backend.as_local().ok_or_else(|| {
             Error::Sandbox("selected local microsandbox context is unavailable".into())
         })?;
+        protect_backend_paths(local_backend, mounts)?;
         let image = crate::sandbox_image::resolve(local_backend, &config.image)
             .await
             .map_err(Error::Sandbox)?;
@@ -187,7 +213,7 @@ impl SandboxTurn {
         // between validation and creation.
         let mut builder = Sandbox::ctx(backend.as_ref())
             .builder(&name)
-            .image(image.reference)
+            .image_with(|root| root.oci(image.reference))
             .cpus(config.vcpus)
             .memory(config.memory_mib)
             .security(microsandbox::sandbox::SecurityProfile::Restricted)
@@ -209,6 +235,9 @@ impl SandboxTurn {
                 }
             })
             .ephemeral(true);
+        if !mounts.entries().is_empty() {
+            builder = add_bind_mounts(builder, mounts);
+        }
         if image.cached_only {
             // Containerfile images are loaded into Microsandbox directly and
             // have no registry to fall back to.
@@ -246,7 +275,7 @@ impl SandboxTurn {
             None
         } else {
             Some(
-                crate::sandbox_forward::ReverseForwards::prepare(remote_ports)
+                crate::sandbox_forward::ReverseForwards::prepare(remote_ports, mounts)
                     .map_err(Error::Sandbox)?,
             )
         };
@@ -286,6 +315,7 @@ impl SandboxTurn {
                 shutdown_lock: Mutex::new(()),
                 stopped: AtomicBool::new(false),
                 allow_writes,
+                mounts: mounts.clone(),
             }),
         })
     }
@@ -308,12 +338,17 @@ impl SandboxTurn {
                 shutdown_lock: Mutex::new(()),
                 stopped: AtomicBool::new(false),
                 allow_writes,
+                mounts: BindMounts::default(),
             }),
         }
     }
 
     pub(crate) fn allow_writes(&self) -> bool {
         self.inner.allow_writes
+    }
+
+    pub(crate) fn mounts(&self) -> &BindMounts {
+        &self.inner.mounts
     }
 
     pub async fn shutdown(&self) -> std::result::Result<(), String> {
@@ -371,6 +406,85 @@ fn guest_path(path: &Path) -> std::result::Result<String, String> {
     path.to_str()
         .map(ToOwned::to_owned)
         .ok_or_else(|| format!("path must be valid UTF-8: {}", path.display()))
+}
+
+// Some SDK directories are created during provisioning. Resolve their deepest
+// existing ancestor, so a new directory below a host symlink is checked too.
+fn resolve_future_path(path: &Path) -> std::io::Result<PathBuf> {
+    match path.canonicalize() {
+        Ok(resolved) => Ok(resolved),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                return Err(error);
+            };
+            if path.symlink_metadata().is_ok() {
+                return Err(error);
+            }
+            Ok(resolve_future_path(parent)?.join(name))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn protect_backend_paths(local: &microsandbox::LocalContext, mounts: &BindMounts) -> Result<()> {
+    if mounts.entries().is_empty() {
+        return Ok(());
+    }
+    for path in [
+        local.config().home(),
+        local.sandboxes_dir(),
+        local.cache_dir(),
+    ] {
+        let path = std::path::absolute(&path)
+            .map_err(|e| Error::io("resolve Microsandbox storage", &path, e))?;
+        let resolved = resolve_future_path(&path)
+            .map_err(|e| Error::io("resolve Microsandbox storage", &path, e))?;
+        if let Some(source) = mounts.overlapping_source(&resolved) {
+            return Err(Error::Sandbox(format!(
+                "bind mount source {} overlaps private Microsandbox storage {}",
+                source.display(),
+                resolved.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn add_bind_mounts(
+    mut builder: microsandbox::sandbox::SandboxBuilder,
+    mounts: &BindMounts,
+) -> microsandbox::sandbox::SandboxBuilder {
+    // Microsandbox 0.8.3 applies OCI patches to the private root disk before
+    // guest init attaches any shares. Its OCI mkdir and text patches reject
+    // non-directory parents, including symlinks. Mkdir also rejects a symlink
+    // at its leaf; a replace-text patch installs a regular file at that exact
+    // leaf without following the image's old entry. Prepare system mountpoints
+    // too, so one of those mounts cannot land *on* a prepared user target.
+    builder = builder.root_disk_with(|disk| disk).patch(|mut patch| {
+        for path in RESERVED_MOUNT_DIRS {
+            patch = patch.mkdir(*path, None);
+        }
+        for mount in mounts.entries() {
+            patch = if mount.is_file() {
+                patch.text(mount.guest(), "", Some(0o644), true)
+            } else {
+                patch.mkdir(mount.guest(), None)
+            };
+        }
+        patch
+    });
+    for mount in mounts.entries() {
+        builder = builder.volume(mount.guest(), |volume| {
+            let volume = volume
+                .bind(mount.host())
+                .stat_virtualization(microsandbox::sandbox::StatVirtualization::Off);
+            match mount.mode() {
+                MountMode::ReadOnly => volume.readonly(),
+                MountMode::ReadWrite => volume,
+            }
+        });
+    }
+    builder
 }
 
 #[cfg(test)]

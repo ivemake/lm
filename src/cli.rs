@@ -2,7 +2,7 @@ use clap::{
     Args, Parser, Subcommand,
     builder::{PossibleValuesParser, TypedValueParser},
 };
-use lm_core::ReasoningEffort;
+use lm_core::{BindMountSpec, ReasoningEffort};
 use lm_state::config::ModelSelection;
 
 pub use lm_core::{PortMapping, RemotePortMapping};
@@ -70,6 +70,11 @@ pub struct PromptOptions {
     /// Attach a file to the prompt through the model API (repeatable).
     #[arg(short = 'a', long = "attach", value_name = "PATH")]
     pub attachments: Vec<std::path::PathBuf>,
+
+    /// Bind a host directory or file for this invocation (repeatable; defaults to ro).
+    /// Only directories can be mounted rw.
+    #[arg(short = 'v', long = "mount", value_name = "HOST:GUEST[:ro|rw]")]
+    pub mounts: Vec<BindMountSpec>,
 
     /// Publish a TCP port on 127.0.0.1 for this invocation (repeatable).
     /// A single number uses the same host and guest port.

@@ -126,15 +126,16 @@ async fn real_microvm_forwards_both_directions() {
     drop(available);
     // Exercise reverse-only (IP NIC disabled) as well as both directions.
     for ports in [vec![], vec![local]] {
-        let sandbox = SandboxTurn::start_with_forwards(
-            &config,
-            temp.path(),
-            temp.path(),
-            false,
-            &ports,
-            &[remote],
-            None,
-        )
+        let sandbox = SandboxTurn::start_configured(SandboxStart {
+            config: &config,
+            workspace_root: temp.path(),
+            cwd: temp.path(),
+            allow_writes: false,
+            ports: &ports,
+            remote_ports: &[remote],
+            skills: None,
+            mounts: &BindMounts::default(),
+        })
         .await
         .unwrap();
         let exercise = async {
@@ -194,8 +195,11 @@ async fn real_microvm_forwards_both_directions() {
             // A second listener on the occupied guest port must not report
             // readiness or connect to the service as a startup probe.
             if let Runtime::Microsandbox(vm) = &sandbox.inner.runtime {
-                let mut duplicate =
-                    crate::sandbox_forward::ReverseForwards::prepare(&[remote]).unwrap();
+                let mut duplicate = crate::sandbox_forward::ReverseForwards::prepare(
+                    &[remote],
+                    &BindMounts::default(),
+                )
+                .unwrap();
                 let error = duplicate.start_guest(vm, &[remote]).await.unwrap_err();
                 assert!(error.contains("15432"));
             }
@@ -510,15 +514,16 @@ async fn real_microvm_skill_snapshot_is_executable_and_read_only_with_write_enab
         vcpus: 1,
         network_allowlist: vec![],
     };
-    let sandbox = SandboxTurn::start_with_forwards(
-        &config,
-        workspace.path(),
-        workspace.path(),
-        true,
-        &[],
-        &[],
+    let sandbox = SandboxTurn::start_configured(SandboxStart {
+        config: &config,
+        workspace_root: workspace.path(),
+        cwd: workspace.path(),
+        allow_writes: true,
+        ports: &[],
+        remote_ports: &[],
         skills,
-    )
+        mounts: &BindMounts::default(),
+    })
     .await
     .unwrap();
     let output = sandbox.run_shell(
@@ -538,4 +543,174 @@ su -s /bin/sh -c 'test "$(id -u)" != 0 && cat /skills/demo/SKILL.md >/dev/null &
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(output.stdout, b"ok");
+}
+
+#[tokio::test]
+#[ignore = "requires the microsandbox runtime and hardware virtualization"]
+async fn real_microvm_enforces_bind_modes_and_keeps_workspace_readonly() {
+    use crate::tools::files::{self, ReadArgs, WriteArgs};
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let workspace = root.path().join("project");
+    let inputs = root.path().join("inputs");
+    std::fs::create_dir_all(workspace.join("out")).unwrap();
+    std::fs::create_dir_all(workspace.join(".lm")).unwrap();
+    std::fs::create_dir_all(&inputs).unwrap();
+    std::fs::write(workspace.join(".lm/state"), "private").unwrap();
+    std::fs::write(inputs.join("note"), "original").unwrap();
+    std::fs::write(inputs.join("neighbor"), "not shared through the file bind").unwrap();
+    let specs = [
+        "../inputs/note:/single/note",
+        "../inputs:/fixture:ro",
+        "out:/output:rw",
+    ]
+    .map(|s| s.parse().unwrap());
+    let mounts = BindMounts::prepare(&specs, &workspace, &workspace, false).unwrap();
+    let config = EffectiveSandboxConfig {
+        image: SandboxImageSource::Oci("alpine".into()),
+        memory_mib: 512,
+        vcpus: 1,
+        network_allowlist: vec![],
+    };
+    let sandbox = SandboxTurn::start_configured(SandboxStart {
+        config: &config,
+        workspace_root: &workspace,
+        cwd: &workspace,
+        allow_writes: false,
+        ports: &[],
+        remote_ports: &[],
+        skills: None,
+        mounts: &mounts,
+    })
+    .await
+    .unwrap();
+    let exercise = async {
+        let result = sandbox
+            .run_shell(
+                r#"set -eu
+[ "$(cat /single/note)" = original ]
+[ "$(cat /fixture/note)" = original ]
+[ ! -e /single/neighbor ]
+[ ! -e /workspace/.lm/state ]
+if (printf bad > /single/note); then exit 1; fi
+if (printf bad > /fixture/note); then exit 1; fi
+printf report > /output/report
+[ "$(cat /workspace/out/report)" = report ]
+if (printf bad > /workspace/out/report); then exit 1; fi
+"#,
+                Duration::from_secs(10),
+                4096,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.code,
+            0,
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        for path in ["/single/note", "/fixture/note", "/workspace/out/report"] {
+            assert!(
+                files::write(
+                    &sandbox,
+                    WriteArgs {
+                        path: path.into(),
+                        content: "bad".into()
+                    }
+                )
+                .await
+                .is_err(),
+                "{path}"
+            );
+        }
+        files::write(
+            &sandbox,
+            WriteArgs {
+                path: "/output/tool-report".into(),
+                content: "tool".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let read = files::read(
+            &sandbox,
+            ReadArgs {
+                path: "/single/note".into(),
+                offset: 1,
+                limit: 1,
+            },
+            lm_state::session::MAX_READ_IMAGE_BYTES,
+        )
+        .await
+        .unwrap();
+        assert_eq!(read, files::ReadOutput::Text("original".into()));
+    };
+    let result = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(exercise)).await;
+    sandbox.shutdown().await.unwrap();
+    result.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("out/report")).unwrap(),
+        "report"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("out/tool-report")).unwrap(),
+        "tool"
+    );
+    assert_eq!(
+        std::fs::read_to_string(inputs.join("note")).unwrap(),
+        "original"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires hardware virtualization and Docker or Podman"]
+async fn real_microvm_rejects_symlinked_bind_parents_before_mounting() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let workspace = root.path().join("project");
+    let source = root.path().join("source");
+    std::fs::create_dir_all(workspace.join("out")).unwrap();
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("file"), "contents").unwrap();
+    let containerfile = root.path().join("Containerfile");
+    std::fs::write(
+        &containerfile,
+        "FROM alpine\nRUN ln -s /workspace/out /mount-alias\n",
+    )
+    .unwrap();
+    let config = EffectiveSandboxConfig {
+        image: SandboxImageSource::Containerfile(containerfile),
+        memory_mib: 512,
+        vcpus: 1,
+        network_allowlist: vec![],
+    };
+    for spec in [
+        "../source:/mount-alias:ro",
+        "../source/file:/mount-alias/file:ro",
+    ] {
+        let mounts =
+            BindMounts::prepare(&[spec.parse().unwrap()], &workspace, &workspace, false).unwrap();
+        let result = SandboxTurn::start_configured(SandboxStart {
+            config: &config,
+            workspace_root: &workspace,
+            cwd: &workspace,
+            allow_writes: true,
+            ports: &[],
+            remote_ports: &[],
+            skills: None,
+            mounts: &mounts,
+        })
+        .await;
+        let error = match result {
+            Err(error) => error.to_string(),
+            Ok(sandbox) => {
+                sandbox.shutdown().await.unwrap();
+                panic!("accepted symlink in {spec}");
+            }
+        };
+        assert!(
+            error.contains("/mount-alias") && error.contains("symlink"),
+            "{error}"
+        );
+        assert!(!workspace.join("out/file").exists());
+    }
 }

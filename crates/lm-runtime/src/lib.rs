@@ -12,3 +12,5 @@ mod tools;
 
 pub use agent::{AgentOutcome, AgentRequest, run};
 pub use oauth::login as login_codex;
+
+pub use sandbox_forward::validate_forward_staging;

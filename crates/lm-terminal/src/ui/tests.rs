@@ -614,6 +614,7 @@ pub(super) fn invocation_heading() -> InvocationHeading {
         remote_ports: vec!["1234".parse().unwrap(), "15432:5432".parse().unwrap()],
         prompt: "# Expanded prompt\n\nReview **API stability**.\x1b[31m\n".into(),
         attachment_paths: vec!["/project/input.pdf".into(), "/project/a\n\x1b.pdf".into()],
+        mounts: Vec::new(),
     }
 }
 

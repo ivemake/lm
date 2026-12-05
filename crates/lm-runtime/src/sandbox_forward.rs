@@ -1,6 +1,10 @@
 //! Reverse forwarding uses dedicated vsock routes, never guest IP egress.
 //! Each host socket has exactly one destination; the guest cannot choose it.
-use std::{net::Ipv4Addr, path::PathBuf, time::Duration};
+use std::{
+    net::Ipv4Addr,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use microsandbox::{ExecEvent, Sandbox};
 use tokio::{
@@ -8,7 +12,29 @@ use tokio::{
     task::JoinSet,
 };
 
-use lm_core::RemotePortMapping;
+use lm_core::{BindMounts, Error, RemotePortMapping, Result};
+
+fn staging_parent(mounts: &BindMounts) -> Result<PathBuf> {
+    let tmp = Path::new("/tmp");
+    let tmp = tmp
+        .canonicalize()
+        .map_err(|e| Error::io("resolve forwarding staging", tmp, e))?;
+    if let Some(source) = mounts.covering_source(&tmp) {
+        return Err(Error::Sandbox(format!(
+            "cannot stage reverse forwarding sockets: bind mount source {} covers {}",
+            source.display(),
+            tmp.display()
+        )));
+    }
+    Ok(tmp)
+}
+
+pub fn validate_forward_staging(mounts: &BindMounts) -> Result<()> {
+    if !mounts.entries().is_empty() {
+        staging_parent(mounts)?;
+    }
+    Ok(())
+}
 
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONNECTIONS: usize = 256;
@@ -21,11 +47,14 @@ pub(crate) struct ReverseForwards {
 }
 
 impl ReverseForwards {
-    pub fn prepare(ports: &[RemotePortMapping]) -> Result<Self, String> {
+    pub fn prepare(
+        ports: &[RemotePortMapping],
+        mounts: &BindMounts,
+    ) -> std::result::Result<Self, String> {
         // A private, short absolute path also fits macOS's Unix socket limit.
         let directory = tempfile::Builder::new()
             .prefix("lm-forward-")
-            .tempdir_in("/tmp")
+            .tempdir_in(staging_parent(mounts).map_err(|e| e.to_string())?)
             .map_err(|e| format!("create forwarding directory: {e}"))?;
         let mut forwards = Self {
             tasks: JoinSet::new(),
@@ -50,7 +79,7 @@ impl ReverseForwards {
         &mut self,
         sandbox: &Sandbox,
         ports: &[RemotePortMapping],
-    ) -> Result<(), String> {
+    ) -> std::result::Result<(), String> {
         for (mapping, (_, vsock_port)) in ports.iter().zip(&self.routes) {
             // Use exec, not a background shell: retain the stream and let VM
             // teardown kill the listener and all forked connection processes.
@@ -146,10 +175,13 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), async {
             let host = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             let host_port = host.local_addr().unwrap().port();
-            let mut forwards = ReverseForwards::prepare(&[RemotePortMapping {
-                guest: 5432,
-                host: host_port,
-            }])
+            let mut forwards = ReverseForwards::prepare(
+                &[RemotePortMapping {
+                    guest: 5432,
+                    host: host_port,
+                }],
+                &BindMounts::default(),
+            )
             .unwrap();
             let path = forwards.routes[0].0.clone();
             let directory = forwards.directory.path().to_path_buf();

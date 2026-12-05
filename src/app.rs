@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use crate::cli::{AuthOperation, Command, ConfigOperation, PromptOptions};
 use lm_core::{
-    Cancellation, EventSink, PortMapping, ReasoningEffort, RemotePortMapping,
+    BindMounts, Cancellation, EventSink, PortMapping, ReasoningEffort, RemotePortMapping,
     error::{Error, Result},
 };
 use lm_runtime::{self as agent, AgentRequest};
@@ -32,7 +32,7 @@ impl Invocation {
             return Err(Error::Interrupted);
         }
         let Self {
-            mut context,
+            context,
             options,
             prompt,
         } = self;
@@ -45,10 +45,15 @@ impl Invocation {
             .iter()
             .map(|path| PreparedAttachment::read(path))
             .collect::<Result<Vec<_>>>()?;
-        // An attachment needs a durable session directory. Outside an
-        // existing context, the invocation directory becomes a project.
-        if context.is_none() && !attachments.is_empty() && !options.btw {
-            context = Some(context::initialize(cwd)?);
+        let initialize = context.is_none() && !attachments.is_empty() && !options.btw;
+        let mounts = BindMounts::prepare(
+            &options.mounts,
+            cwd,
+            workspace_root(context.as_ref(), cwd),
+            initialize,
+        )?;
+        if !options.remote_ports.is_empty() {
+            agent::validate_forward_staging(&mounts)?;
         }
         run_prompt(PromptRequest {
             context: context.as_ref(),
@@ -64,6 +69,8 @@ impl Invocation {
             attachment_paths: &attachment_paths,
             ports: &options.ports,
             remote_ports: &options.remote_ports,
+            mounts: &mounts,
+            initialize,
             events: &events,
             cancellation,
         })
@@ -430,6 +437,8 @@ struct PromptRequest<'a> {
     attachment_paths: &'a [PathBuf],
     ports: &'a [PortMapping],
     remote_ports: &'a [RemotePortMapping],
+    mounts: &'a BindMounts,
+    initialize: bool,
     events: &'a EventSink,
     cancellation: Cancellation,
 }
@@ -467,17 +476,27 @@ async fn run_prompt(request: PromptRequest<'_>) -> Result<String> {
         attachment_paths,
         ports,
         remote_ports,
+        mounts,
+        initialize,
         events,
         cancellation,
     } = request;
-    if (new || btw) && context.is_none() {
+    if (new || btw) && context.is_none() && !initialize {
         return Err(Error::NoContext);
     }
     let effective = config::effective(paths, context)?;
     let selection = resolve_model(model, effective.model)?;
     let workspace_root = workspace_root(context, cwd);
     let project_prompt = load_project_prompt(workspace_root)?;
-    let skills = lm_state::skills::prepare(paths, workspace_root, &cancellation).await?;
+    let skills =
+        lm_state::skills::prepare_with_mounts(paths, workspace_root, mounts, &cancellation).await?;
+    // Attachments need durable storage; do not initialize until preflight passes.
+    let initialized = if initialize {
+        Some(context::initialize(cwd)?)
+    } else {
+        None
+    };
+    let context = context.or(initialized.as_ref());
     let prepared = prepare_session(context, new, btw, &cancellation).await?;
     let started_at = session::now();
 
@@ -491,6 +510,7 @@ async fn run_prompt(request: PromptRequest<'_>) -> Result<String> {
         attachments,
         ports,
         remote_ports,
+        mounts,
         attachment_paths,
         session_id: prepared.id,
         history: prepared.history,

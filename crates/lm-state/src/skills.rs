@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use lm_core::{Cancellation, Error, Result};
+use lm_core::{BindMounts, Cancellation, Error, Result};
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat};
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
@@ -69,12 +69,28 @@ pub async fn prepare(
     workspace: &Path,
     cancellation: &Cancellation,
 ) -> Result<Option<PreparedSkills>> {
+    prepare_with_mounts(paths, workspace, &BindMounts::default(), cancellation).await
+}
+
+pub async fn prepare_with_mounts(
+    paths: &ConfigPaths,
+    workspace: &Path,
+    mounts: &BindMounts,
+    cancellation: &Cancellation,
+) -> Result<Option<PreparedSkills>> {
     let paths = paths.clone();
     let workspace = workspace.to_owned();
     let worker_cancel = cancellation.clone();
+    let mounts = mounts.clone();
     // Await the worker even on interruption so its partial snapshot is cleaned up.
     let result = tokio::task::spawn_blocking(move || {
-        prepare_in(&paths, &workspace, &std::env::temp_dir(), &worker_cancel)
+        prepare_in(
+            &paths,
+            &workspace,
+            &std::env::temp_dir(),
+            &mounts,
+            &worker_cancel,
+        )
     })
     .await
     .map_err(|e| Error::Message(format!("skill preparation worker failed: {e}")))?;
@@ -94,6 +110,7 @@ fn prepare_in(
     paths: &ConfigPaths,
     workspace: &Path,
     tmp: &Path,
+    mounts: &BindMounts,
     cancellation: &Cancellation,
 ) -> Result<Option<PreparedSkills>> {
     check_cancel(cancellation)?;
@@ -120,7 +137,7 @@ fn prepare_in(
         return Ok(None);
     }
 
-    let private_parent = crate::tempdir::outside_workspace(tmp, workspace, "lm-skills-")?;
+    let private_parent = crate::tempdir::outside_mounts(tmp, workspace, mounts, "lm-skills-")?;
     let directory = private_parent.path().join("skills");
     create_guest_dir(&directory)?;
     let mut catalog = Vec::with_capacity(winners.len());

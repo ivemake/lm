@@ -106,7 +106,8 @@ fn editor_owns_tty_and_validates_replacement_before_starting_a_turn() {
     )
     .unwrap();
 
-    let header = "---\n# Optional settings: template, model, effort, write, to-host, to-guest.\n";
+    let header =
+        "---\n# Optional settings: template, model, effort, write, to-host, to-guest, mounts.\n";
     for (args, action, diagnostic, expected_seed) in [
         ("", "blank", "empty prompt", "---\n"),
         (

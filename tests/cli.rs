@@ -1452,3 +1452,104 @@ fn templates_outside_a_context_lists_global_or_empty_without_creating_state() {
 #[cfg(target_os = "linux")]
 #[path = "cli/editor.rs"]
 mod editor;
+
+#[test]
+fn bind_mounts_resolve_relative_to_cwd_and_fail_before_session_setup() {
+    use std::{
+        fs,
+        os::unix::{fs::symlink, net::UnixListener},
+    };
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let cwd = tmp.path().join("child");
+    fs::create_dir(&cwd).unwrap();
+    assert!(
+        lm(tmp.path(), tmp.path())
+            .arg("init")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    fs::write(cwd.join("note"), "contents").unwrap();
+    fs::create_dir(cwd.join("out")).unwrap();
+    symlink(tmp.path().join(".lm"), cwd.join("alias")).unwrap();
+    let _socket = UnixListener::bind(cwd.join("socket")).unwrap();
+
+    for (specs, expected) in [
+        (
+            vec!["./note:/note:rw"],
+            "regular files can only be mounted read-only",
+        ),
+        (vec!["./missing:/input"], "resolve host source"),
+        (vec!["./socket:/socket"], "regular file or directory"),
+        (vec!["./alias:/input"], "overlaps the workspace's .lm"),
+        (vec!["..:/input"], "overlaps the workspace's .lm"),
+        (vec!["/:/input"], "host filesystem root"),
+        (vec!["./note:/workspace/note"], "reserved path /workspace"),
+        (vec!["./note:/skills"], "reserved path /skills"),
+        (vec!["./out:/.msb/file-mounts"], "reserved path /.msb"),
+        (
+            vec!["./out:/exports", "./note://exports/./"],
+            "guest target overlaps /exports",
+        ),
+        (
+            vec!["./note:/exports/file", "./out:/exports"],
+            "guest target overlaps /exports/file",
+        ),
+    ] {
+        let mut cmd = lm(&cwd, tmp.path());
+        for spec in specs {
+            cmd.args(["-v", spec]);
+        }
+        let output = cmd.args(["--new", "prompt"]).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains(expected),
+            "{stderr}"
+        );
+        assert!(output.stdout.is_empty());
+        assert!(!tmp.path().join(".lm/current").exists());
+    }
+
+    // Accepted without a model or VM: both paths exist relative to cwd only.
+    let output = lm(&cwd, tmp.path())
+        .args(["-v", "./note:/note", "--mount=./out:/output:rw", "prompt"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no model configured"));
+    for subcommand in ["init", "history"] {
+        let output = lm(&cwd, tmp.path())
+            .args([subcommand, "-v", "./note:/note"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+    }
+}
+
+#[test]
+fn attachment_does_not_create_context_when_bind_would_expose_it() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    std::fs::write(temp.path().join("note.pdf"), "%PDF-1.0\n").unwrap();
+    let output = lm(temp.path(), temp.path())
+        .args(["-a", "note.pdf", "-v", ".:/extra", "prompt"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("overlaps the workspace's .lm"), "{stderr}");
+    assert!(!temp.path().join(".lm").exists());
+}
+
+#[test]
+fn bind_mount_cannot_expose_forwarding_staging() {
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let output = lm(tmp.path(), tmp.path())
+        .args(["-R5432", "-v", "/tmp:/host-temp", "prompt"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cannot stage reverse forwarding sockets"),
+        "{stderr}"
+    );
+    assert!(!tmp.path().join(".lm").exists());
+}

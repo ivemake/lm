@@ -39,6 +39,17 @@ pub(super) fn lines(heading: &InvocationHeading) -> Vec<Line> {
     if heading.allow_writes {
         lines.push(Line::plain("Workspace writes allowed"));
     }
+    if !heading.mounts.is_empty() {
+        lines.push(Line::plain("Bind mounts:"));
+        lines.extend(heading.mounts.iter().map(|mount| {
+            Line::plain(&single_line(&format!(
+                "- {:?} → {:?} ({})",
+                mount.host(),
+                mount.guest(),
+                mount.mode().as_str()
+            )))
+        }));
+    }
     let end = heading.prompt.floor_char_boundary(MAX_PREVIEW_BYTES);
     let preview = &heading.prompt[..end];
     let truncated = end < heading.prompt.len();
@@ -122,6 +133,24 @@ mod tests {
             r#"- "/project/a\n.pdf""#.into(),
             r#"- "/project/a\\n.pdf""#.into(),
         ]));
+    }
+
+    #[test]
+    fn bind_mounts_display_the_effective_mode_and_escape_paths() {
+        let mut heading = super::super::tests::invocation_heading();
+        let cwd = std::env::current_dir().unwrap();
+        let spec = "Cargo.toml:/input\nfile".parse().unwrap();
+        let mounts = lm_core::BindMounts::prepare(&[spec], &cwd, &cwd, false).unwrap();
+        heading.mounts = mounts.entries().to_vec();
+        let rows: Vec<String> = ui_markdown::rows(&lines(&heading), 4096)
+            .map(|row| row.text().collect())
+            .collect();
+        assert!(
+            rows.windows(2).any(|pair| {
+                pair[0] == "Bind mounts:" && pair[1].ends_with(r#" → "/input\nfile" (ro)"#)
+            }),
+            "{rows:?}"
+        );
     }
 
     #[test]
