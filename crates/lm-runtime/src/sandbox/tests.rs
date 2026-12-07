@@ -714,3 +714,237 @@ async fn real_microvm_rejects_symlinked_bind_parents_before_mounting() {
         assert!(!workspace.join("out/file").exists());
     }
 }
+
+#[tokio::test]
+#[ignore = "requires the microsandbox runtime and hardware virtualization"]
+async fn real_microvm_bash_log_is_guest_scratch_in_a_read_only_workspace() {
+    use lm_core::BASH_LOG_DIR;
+
+    use crate::tools::bash::{BashArgs, run};
+
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    // Cross multiple exec flow-control windows, including with binary bytes
+    // in the omitted prefix. The model still only receives the final lines.
+    let input = [
+        vec![b'x'; 2 * 1024 * 1024].as_slice(),
+        b"\x80\x00\n",
+        &b"row\n".repeat(2_000),
+    ]
+    .concat();
+    std::fs::write(temp.path().join("input.txt"), &input).unwrap();
+    let config = EffectiveSandboxConfig {
+        image: SandboxImageSource::Oci("alpine".into()),
+        memory_mib: 512,
+        vcpus: 1,
+        network_allowlist: Vec::new(),
+    };
+    let sandbox = SandboxTurn::start(&config, temp.path(), temp.path(), false, &[])
+        .await
+        .unwrap();
+    let result: std::result::Result<PathBuf, String> = async {
+        let small = run(
+            &sandbox,
+            BashArgs {
+                command: format!("test ! -e {BASH_LOG_DIR} && printf small"),
+                timeout_seconds: 10,
+            },
+            None,
+        )
+        .await?;
+        if !small.ends_with("small") || sandbox.stat(Path::new(BASH_LOG_DIR), false).await.is_ok() {
+            return Err("unexpected result for small output".into());
+        }
+        let output = run(
+            &sandbox,
+            BashArgs {
+                command: "cat input.txt".into(),
+                timeout_seconds: 10,
+            },
+            None,
+        )
+        .await?;
+        let prefix = format!(
+            "status: 0\noutput:\n{}[Showing lines 2-2001 of 2001. Full output: ",
+            "row\n".repeat(2_000)
+        );
+        let path = Path::new(
+            output
+                .strip_prefix(&prefix)
+                .and_then(|text| text.strip_suffix(']'))
+                .ok_or_else(|| format!("unexpected notice: {:?}", output.lines().last()))?,
+        );
+        if !path.starts_with(BASH_LOG_DIR) {
+            return Err(format!("unexpected guest log location: {}", path.display()));
+        }
+        if sandbox.read_bytes_limited(path, input.len()).await? != input {
+            return Err("saved log differs from the original output".into());
+        }
+        let output = sandbox
+            .run_shell(
+                &format!(
+                    "! grep -q ' {BASH_LOG_DIR} ' /proc/self/mountinfo && printf changed > {}",
+                    path.display()
+                ),
+                Duration::from_secs(10),
+                100,
+                None,
+            )
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        if output.code != 0 || sandbox.read_bytes_limited(path, 7).await? != b"changed" {
+            return Err("guest cannot mutate a published scratch log".into());
+        }
+        let timed_out = run(
+            &sandbox,
+            BashArgs {
+                command: "cat input.txt; sleep 30".into(),
+                timeout_seconds: 2,
+            },
+            None,
+        )
+        .await;
+        if !timed_out.is_err_and(|text| text.contains("discarded after timeout")) {
+            return Err("expected a timed-out command to discard output".into());
+        }
+        let check = run(
+            &sandbox,
+            BashArgs {
+                command: format!("ls -A {BASH_LOG_DIR}"),
+                timeout_seconds: 10,
+            },
+            None,
+        )
+        .await?;
+        if check
+            != format!(
+                "status: 0\noutput:\n{}\n",
+                path.file_name().unwrap().display()
+            )
+        {
+            return Err("timed-out command left a partial log".into());
+        }
+        Ok(path.to_owned())
+    }
+    .await;
+    sandbox.shutdown().await.unwrap();
+    let path = result.unwrap();
+
+    let fresh = SandboxTurn::start(&config, temp.path(), temp.path(), false, &[])
+        .await
+        .unwrap();
+    let result = fresh
+        .run_shell(
+            &format!("test ! -e {}", path.display()),
+            Duration::from_secs(10),
+            100,
+            None,
+        )
+        .await;
+    fresh.shutdown().await.unwrap();
+    assert_eq!(
+        result.unwrap().code,
+        0,
+        "fresh VM has a previous prompt's log"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires the microsandbox runtime and hardware virtualization"]
+async fn real_microvm_bash_log_saves_on_ram_backed_tmpfs() {
+    // Use the SDK directly: lm's extra-bind setup selects a managed root disk.
+    let backend = microsandbox::configured_context();
+    let sandbox = Sandbox::ctx(backend.as_ref())
+        .builder(format!("lm-test-{}", Uuid::new_v4().simple()))
+        .image_with(|root| root.oci("alpine").root_disk_with(|disk| disk.tmpfs()))
+        .memory(512)
+        .cpus(1)
+        .security(microsandbox::sandbox::SecurityProfile::Restricted)
+        .disable_network()
+        .ephemeral(true)
+        .create()
+        .await
+        .unwrap();
+    let result: std::result::Result<(), String> = async {
+        let mount = sandbox
+            .exec(
+                "awk",
+                [
+                    r#"$5 == "/tmp" && / - tmpfs / { found = 1 } END { exit !found }"#,
+                    "/proc/self/mountinfo",
+                ],
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        if !mount.status().success {
+            return Err("expected a separate tmpfs mount at /tmp".into());
+        }
+
+        let input = b"row\x00\x80\xff\n".repeat(2_001);
+        let mut spool = bash_log_guest::GuestSpool::new(&sandbox);
+        spool.write(&input).await?;
+        let path = guest_path(&spool.publish().await?)?;
+        let output = sandbox
+            .exec("cat", [path])
+            .await
+            .map_err(|error| error.to_string())?;
+        if !output.status().success || output.stdout_bytes().as_ref() != input.as_slice() {
+            return Err("saved tmpfs log differs from the original output".into());
+        }
+        Ok(())
+    }
+    .await;
+    sandbox.stop_with_timeout(CLEANUP_TIMEOUT).await.unwrap();
+    result.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires the microsandbox runtime and hardware virtualization"]
+async fn real_microvm_bash_log_refuses_redirect_into_writable_bind() {
+    use lm_core::BASH_LOG_DIR;
+
+    use crate::tools::bash::{BashArgs, run};
+
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let workspace = temp.path().join("project");
+    let shared = temp.path().join("shared");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::write(workspace.join("input.txt"), "row\n".repeat(2_001)).unwrap();
+    let mounts = BindMounts::prepare(
+        &["../shared:/shared:rw".parse().unwrap()],
+        &workspace,
+        &workspace,
+        false,
+    )
+    .unwrap();
+    let config = EffectiveSandboxConfig {
+        image: SandboxImageSource::Oci("alpine".into()),
+        memory_mib: 512,
+        vcpus: 1,
+        network_allowlist: Vec::new(),
+    };
+    let sandbox = SandboxTurn::start_configured(SandboxStart {
+        config: &config,
+        workspace_root: &workspace,
+        cwd: &workspace,
+        allow_writes: false,
+        ports: &[],
+        remote_ports: &[],
+        skills: None,
+        mounts: &mounts,
+    })
+    .await
+    .unwrap();
+    let result = run(
+        &sandbox,
+        BashArgs {
+            command: format!("ln -s /shared {BASH_LOG_DIR} && cat input.txt"),
+            timeout_seconds: 10,
+        },
+        None,
+    )
+    .await;
+    sandbox.shutdown().await.unwrap();
+    assert!(result.unwrap().contains("Could not save the full output"));
+    assert!(std::fs::read_dir(shared).unwrap().next().is_none());
+}

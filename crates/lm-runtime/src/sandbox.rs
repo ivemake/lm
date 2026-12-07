@@ -1,3 +1,6 @@
+mod bash_log_guest;
+mod bash_logs;
+mod bash_tail;
 mod exec;
 mod fs;
 
@@ -25,6 +28,10 @@ use lm_state::{
 
 use crate::sandbox_network::network_policy;
 
+use bash_logs::LogStore;
+#[cfg(test)]
+pub(crate) use exec::CommandCapture;
+
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 const GUEST_WORKSPACE_ROOT: &str = "/workspace";
 
@@ -46,6 +53,7 @@ impl std::fmt::Debug for SandboxTurn {
 struct Inner {
     // Own the host snapshot for the lifetime of its guest mount.
     _skills: Option<PreparedSkills>,
+    bash_logs: std::result::Result<LogStore, String>,
     runtime: Runtime,
     cwd: PathBuf,
     active_exec: Mutex<Option<ExecControl>>,
@@ -90,6 +98,7 @@ pub(crate) struct CommandOutput {
     pub stderr: Vec<u8>,
     pub stdout_truncated: bool,
     pub stderr_truncated: bool,
+    pub model_output: Option<String>,
 }
 
 #[derive(Debug)]
@@ -309,6 +318,7 @@ impl SandboxTurn {
             inner: Arc::new(Inner {
                 forwards: Mutex::new(forwards),
                 _skills: startup.skills.take(),
+                bash_logs: Ok(LogStore::guest()),
                 runtime: Runtime::Microsandbox(Box::new(sandbox)),
                 cwd: guest_cwd,
                 active_exec: Mutex::new(None),
@@ -332,6 +342,7 @@ impl SandboxTurn {
             inner: Arc::new(Inner {
                 runtime: Runtime::Host,
                 _skills: None,
+                bash_logs: LogStore::host(),
                 forwards: Mutex::new(None),
                 cwd: cwd.to_path_buf(),
                 active_exec: Mutex::new(None),
@@ -370,6 +381,11 @@ impl SandboxTurn {
         };
         if result.is_ok() {
             self.inner.stopped.store(true, Ordering::SeqCst);
+        }
+        #[cfg(test)]
+        if let Ok(logs) = &self.inner.bash_logs {
+            logs.close()
+                .map_err(|error| format!("remove test bash logs: {error}"))?;
         }
         result
     }

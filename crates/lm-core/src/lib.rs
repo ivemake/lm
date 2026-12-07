@@ -14,4 +14,6 @@ pub use invocation::{
     PortMapping, ReasoningEffort, RemotePortMapping, validate_ports, validate_remote_ports,
 };
 
-pub use mounts::{BindMount, BindMountSpec, BindMounts, MountMode, RESERVED_MOUNT_DIRS};
+pub use mounts::{
+    BASH_LOG_DIR, BindMount, BindMountSpec, BindMounts, MountMode, RESERVED_MOUNT_DIRS,
+};

@@ -751,6 +751,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bash_tail_is_sent_to_the_provider_and_returned_in_history() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let input = format!("OMITTED_PREFIX\n{}TAIL_END", "row\n".repeat(1_999));
+        std::fs::write(temp.path().join("large.txt"), input).unwrap();
+        let model = MockCompletionModel::from_stream_turns([
+            vec![
+                MockStreamEvent::tool_call(
+                    "call-1",
+                    "bash",
+                    serde_json::json!({"command":"cat large.txt"}),
+                ),
+                MockStreamEvent::final_response_with_total_tokens(0),
+            ],
+            vec![
+                MockStreamEvent::text("Done."),
+                MockStreamEvent::final_response_with_total_tokens(0),
+            ],
+        ]);
+        let request_log = model.clone();
+        let (progress, _) = tokio::sync::mpsc::unbounded_channel();
+        let sandbox = SandboxTurn::for_test(temp.path());
+        let outcome = run_with_model(
+            model,
+            sandbox.clone(),
+            None,
+            InvocationPrompt {
+                history: Vec::new(),
+                project: None,
+                skill_catalog: None,
+                user: "Show the log",
+                attachments: &[],
+            },
+            EventSink::new(progress),
+        )
+        .await
+        .unwrap();
+        sandbox.shutdown().await.unwrap();
+
+        let requests = request_log.requests();
+        assert_eq!(requests.len(), 2);
+        for history in [
+            serde_json::to_string(&requests[1].chat_history).unwrap(),
+            serde_json::to_string(&outcome.messages).unwrap(),
+        ] {
+            assert!(!history.contains("OMITTED_PREFIX"));
+            assert!(history.contains("TAIL_END"));
+            assert!(history.contains("[Showing lines 2-2001 of 2001. Full output: "));
+        }
+    }
+
+    #[tokio::test]
     async fn omits_reasoning_params_when_effort_is_not_set() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         let model = MockCompletionModel::from_stream_turns([vec![

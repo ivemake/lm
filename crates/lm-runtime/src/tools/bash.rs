@@ -7,7 +7,6 @@ use lm_core::{BashReport, BashStatus, EventSink, ProgressEvent};
 
 use crate::sandbox::{CommandError, SandboxTurn};
 
-const MAX_OUTPUT_BYTES: usize = 50 * 1024;
 const DEFAULT_TIMEOUT_SECONDS: u64 = 120;
 const MAX_TIMEOUT_SECONDS: u64 = 3_600;
 
@@ -39,69 +38,50 @@ pub async fn run(
     }
 
     let output = sandbox
-        .run_shell(
+        .run_bash_shell(
             &args.command,
             Duration::from_secs(args.timeout_seconds),
-            MAX_OUTPUT_BYTES,
             events,
         )
         .await;
-    let report = match output {
-        Ok(output) => BashReport {
-            status: if output.code < 0 {
-                BashStatus::Signaled
-            } else {
-                BashStatus::Exited(output.code)
+    let (report, text) = match output {
+        Ok(output) => (
+            BashReport {
+                status: if output.code < 0 {
+                    BashStatus::Signaled
+                } else {
+                    BashStatus::Exited(output.code)
+                },
+                stdout: output.stdout,
+                stderr: output.stderr,
+                stdout_truncated: output.stdout_truncated,
+                stderr_truncated: output.stderr_truncated,
             },
-            stdout: output.stdout,
-            stderr: output.stderr,
-            stdout_truncated: output.stdout_truncated,
-            stderr_truncated: output.stderr_truncated,
-        },
-        Err(CommandError::Timeout) => BashReport {
-            status: BashStatus::TimedOut {
-                seconds: args.timeout_seconds,
+            output.model_output.expect("bash collects model output"),
+        ),
+        Err(CommandError::Timeout) => (
+            BashReport {
+                status: BashStatus::TimedOut {
+                    seconds: args.timeout_seconds,
+                },
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                stdout_truncated: false,
+                stderr_truncated: false,
             },
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-            stdout_truncated: false,
-            stderr_truncated: false,
-        },
+            "[discarded after timeout]".into(),
+        ),
         Err(CommandError::Message(message)) => return Err(message),
     };
-    if let Some(events) = events {
-        events.emit(ProgressEvent::BashFinished(report.clone()));
-    }
-    format_report(&report)
-}
-
-fn format_report(report: &BashReport) -> std::result::Result<String, String> {
-    let succeeded = matches!(report.status, BashStatus::Exited(0));
-    let mut result = match report.status {
-        BashStatus::Exited(code) => format!("status: {code}\n"),
-        BashStatus::Signaled => "status: terminated by signal\n".to_owned(),
-        BashStatus::TimedOut { seconds } => format!("status: timed out after {seconds}s\n"),
+    let status = match report.status {
+        BashStatus::Exited(code) => code.to_string(),
+        BashStatus::Signaled => "terminated by signal".into(),
+        BashStatus::TimedOut { seconds } => format!("timed out after {seconds}s"),
     };
-    result.push_str("stdout:\n");
-    if matches!(report.status, BashStatus::TimedOut { .. }) {
-        result.push_str("[discarded after timeout]");
-    } else {
-        result.push_str(&String::from_utf8_lossy(&report.stdout));
-    }
-    if report.stdout_truncated {
-        result.push_str("\n[stdout truncated]");
-    }
-    if !result.ends_with('\n') {
-        result.push('\n');
-    }
-    result.push_str("stderr:\n");
-    if matches!(report.status, BashStatus::TimedOut { .. }) {
-        result.push_str("[discarded after timeout]");
-    } else {
-        result.push_str(&String::from_utf8_lossy(&report.stderr));
-    }
-    if report.stderr_truncated {
-        result.push_str("\n[stderr truncated]");
+    let result = format!("status: {status}\noutput:\n{text}");
+    let succeeded = matches!(report.status, BashStatus::Exited(0));
+    if let Some(events) = events {
+        events.emit(ProgressEvent::BashFinished(report));
     }
     if succeeded { Ok(result) } else { Err(result) }
 }
@@ -179,7 +159,8 @@ mod tests {
         .await
         .unwrap_err();
         assert!(output.contains("status: 7"));
-        assert!(output.contains("stdout:\nout"));
-        assert!(output.contains("stderr:\nerr"));
+        assert!(output.starts_with("status: 7\noutput:\n"));
+        assert!(output.contains("out\n"));
+        assert!(output.contains("err\n"));
     }
 }

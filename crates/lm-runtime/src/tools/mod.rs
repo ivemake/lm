@@ -158,10 +158,10 @@ impl Tool for BashTool {
     const NAME: &'static str = "bash";
     type Error = ToolExecutionError;
     type Args = BashArgs;
-    type Output = String;
+    type Output = ToolOutput;
 
     fn description(&self) -> String {
-        "Execute a command with /bin/sh -lc in the sandbox invocation directory. Output is bounded and the guest process is killed on timeout.".into()
+        "Execute a command with /bin/sh -lc in the sandbox invocation directory. The model receives a combined stdout/stderr tail in receive order, capped at 2,000 lines and 50 KiB. A truncation notice points to the full log when saved; the log is accessible only during this prompt. The guest process is killed on timeout.".into()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -175,6 +175,7 @@ impl Tool for BashTool {
     ) -> Result<Self::Output, Self::Error> {
         run_bash(&self.sandbox, args, Some(&self.events))
             .await
+            .map(ToolOutput::text)
             .map_err(ToolExecutionError::other)
     }
 }

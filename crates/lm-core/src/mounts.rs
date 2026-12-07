@@ -89,7 +89,12 @@ impl FromStr for BindMountSpec {
 /// Keep the entire subtree of a reserved directory and ancestors of reserved files free.
 pub const RESERVED_MOUNT_DIRS: &[&str] =
     &["/workspace", "/skills", "/.msb", "/dev", "/proc", "/sys"];
+
+/// Invocation-scoped bash logs in guest scratch storage.
+pub const BASH_LOG_DIR: &str = "/tmp/lm-bash-logs";
+
 const RESERVED_RUNTIME_PATHS: &[&str] = &[
+    BASH_LOG_DIR,
     "/run/microsandbox",
     "/usr/local/share/ca-certificates",
     "/etc/pki/ca-trust/source/anchors",
@@ -233,6 +238,20 @@ impl BindMounts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bash_log_directory_cannot_be_shadowed() {
+        let workspace = std::env::current_dir().unwrap();
+        for path in [BASH_LOG_DIR.to_owned(), format!("{BASH_LOG_DIR}/file")] {
+            let spec = format!(".:{path}:ro").parse().unwrap();
+            let error = BindMounts::prepare(&[spec], &workspace, &workspace, false).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("reserved path {BASH_LOG_DIR}"))
+            );
+        }
+    }
 
     #[test]
     fn syntax_is_strict_and_normalizes_targets() {

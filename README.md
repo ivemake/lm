@@ -712,7 +712,19 @@ One Alpine microVM is created per prompt and shared by all tool calls in that pr
   supported by this tool (host files can still be supplied with `--attach`).
 - `write`: atomically create or completely overwrite a file. Symlinks are followed and preserved within the guest filesystem.
 - `edit`: atomically replace text that occurs exactly once (files up to 32 MiB). Symlinks are followed and preserved as with `write`.
-- `bash`: run Alpine `/bin/sh -lc` with bounded output and a timeout.
+- `bash`: run Alpine `/bin/sh -lc` with a timeout. The model receives stdout and
+  stderr together in receive order, up to 2,000 lines and 50 KiB (51,200 UTF-8
+  bytes) of command output per call. If either limit is exceeded, the result
+  keeps the last complete lines that fit, or the end of the last line if that
+  line alone is too large. A notice gives the retained line range and the full
+  log path, or explains why the log could not be saved. Logs are available only
+  during the current prompt, as writable scratch files under `/tmp/lm-bash-logs`
+  in the guest. Full logs have a cumulative 64 MiB budget per prompt. Deleting
+  or shrinking a saved log does not restore that budget. If the full log cannot
+  be saved, a completed command still returns its tail and a notice. `lm` does
+  not mount a host directory for these files. The path is reserved and cannot
+  be used as a bind-mount target. Saving full logs uses `cat`, `mkdir`, `mktemp`,
+  `mv`, and `rm` from the guest image (provided by default on Alpine).
 
 Inside a context, its root is mounted read-only by default at `/workspace` in the guest, with the `.lm` control directory hidden behind an ephemeral mount. Outside a context, the invocation directory is mounted at `/workspace`. Relative paths and shell commands still run from the corresponding directory beneath `/workspace` where `lm` was invoked. With `-w` / `--write`, workspace changes persist on the host and are immediately visible across tools. All tools may access the guest filesystem, including through symlinks; isolation from unmounted host files is enforced by the sandbox. Other guest paths are isolated from the host and disappear when the VM stops, except for explicitly added bind mounts.
 
