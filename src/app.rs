@@ -1,13 +1,13 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::cli::{AuthOperation, Command, ConfigOperation, PromptOptions};
 use lm_core::{
-    BindMounts, Cancellation, EventSink, PortMapping, ReasoningEffort, RemotePortMapping,
+    BindMounts, Cancellation, EventSink,
     error::{Error, Result},
 };
 use lm_runtime::{self as agent, AgentRequest};
 use lm_state::{
-    config::{self, ConfigPaths, ModelSelection},
+    config::{self, CODEX_PROVIDER, ConfigPaths, EffectiveSandboxConfig},
     context::{self, Context},
     history::Message,
     session::{self, PreparedAttachment, SessionWriteGuard, Turn},
@@ -15,12 +15,34 @@ use lm_state::{
 use lm_terminal::{CommandOutput, SavedTurn};
 
 pub struct Invocation {
-    pub context: Option<Context>,
-    pub options: PromptOptions,
-    pub prompt: String,
+    context: Option<Context>,
+    options: PromptOptions,
+    prompt: String,
+    sandbox: EffectiveSandboxConfig,
 }
 
 impl Invocation {
+    pub fn prepare(
+        context: Option<Context>,
+        mut options: PromptOptions,
+        prompt: String,
+        paths: &ConfigPaths,
+    ) -> Result<Self> {
+        let effective = config::effective(paths, context.as_ref())?;
+        options.model = options.model.or(effective.model);
+        if let Some(model) = &options.model {
+            agent::validate_model_reference(model)?;
+        }
+        lm_core::validate_ports(&options.ports).map_err(Error::Message)?;
+        lm_core::validate_remote_ports(&options.remote_ports).map_err(Error::Message)?;
+        Ok(Self {
+            context,
+            options,
+            prompt,
+            sandbox: effective.sandbox,
+        })
+    }
+
     pub async fn execute(
         self,
         cwd: &Path,
@@ -35,7 +57,9 @@ impl Invocation {
             context,
             options,
             prompt,
+            sandbox,
         } = self;
+        let workspace_root = workspace_root(context.as_ref(), cwd);
         let attachment_paths: Vec<_> = options
             .attachments
             .iter()
@@ -46,36 +70,66 @@ impl Invocation {
             .map(|path| PreparedAttachment::read(path))
             .collect::<Result<Vec<_>>>()?;
         let initialize = context.is_none() && !attachments.is_empty() && !options.btw;
-        let mounts = BindMounts::prepare(
-            &options.mounts,
-            cwd,
-            workspace_root(context.as_ref(), cwd),
-            initialize,
-        )?;
+        let mounts = BindMounts::prepare(&options.mounts, cwd, workspace_root, initialize)?;
         if !options.remote_ports.is_empty() {
             agent::validate_forward_staging(&mounts)?;
         }
-        run_prompt(PromptRequest {
-            context: context.as_ref(),
-            paths,
+        if (options.new || options.btw) && context.is_none() && !initialize {
+            return Err(Error::NoContext);
+        }
+        let selection = options.model.ok_or(Error::ModelNotConfigured)?;
+        let project_prompt = load_project_prompt(workspace_root)?;
+        let skills =
+            lm_state::skills::prepare_with_mounts(paths, workspace_root, &mounts, &cancellation)
+                .await?;
+        // Attachments need durable storage; do not initialize until preflight passes.
+        let initialized = if initialize {
+            Some(context::initialize(cwd)?)
+        } else {
+            None
+        };
+        let context = context.as_ref().or(initialized.as_ref());
+        let prepared = prepare_session(context, options.new, options.btw, &cancellation).await?;
+        let started_at = session::now();
+
+        let outcome = agent::run(AgentRequest {
+            model: &selection,
+            workspace_root,
             cwd,
-            prompt: &prompt,
-            new: options.new,
-            btw: options.btw,
-            model: options.model,
+            sandbox: &sandbox,
             effort: options.effort,
             allow_writes: options.allow_writes,
             attachments: &attachments,
-            attachment_paths: &attachment_paths,
             ports: &options.ports,
             remote_ports: &options.remote_ports,
             mounts: &mounts,
-            initialize,
-            events: &events,
+            attachment_paths: &attachment_paths,
+            session_id: prepared.id,
+            history: prepared.history,
+            project_prompt: project_prompt.as_deref(),
+            skills,
+            prompt: &prompt,
+            events,
             cancellation,
         })
-        .await
-        .map(CommandOutput::Text)
+        .await?;
+
+        if let Some(guard) = prepared.guard {
+            let attachment_refs = guard.store_attachments(&attachments)?;
+            let messages = guard.store_messages(outcome.messages)?;
+            let (provider, model) = selection.parts();
+            guard.append(Turn {
+                started_at,
+                completed_at: session::now(),
+                provider: provider.to_owned(),
+                model: model.to_owned(),
+                prompt,
+                attachments: attachment_refs,
+                response: outcome.output.clone(),
+                messages,
+            })?;
+        }
+        Ok(CommandOutput::Text(outcome.output))
     }
 }
 
@@ -125,7 +179,7 @@ pub async fn execute_command(
             }
         }
         Command::Auth(args) => match args.operation {
-            AuthOperation::Login { provider } if provider == "codex" => {
+            AuthOperation::Login { provider } if provider == CODEX_PROVIDER => {
                 tokio::select! {
                     result = lm_runtime::login_codex(events) => result?,
                     _ = cancellation.cancelled() => return Err(Error::Interrupted),
@@ -423,26 +477,6 @@ struct PreparedSession {
     history: Vec<Message>,
 }
 
-struct PromptRequest<'a> {
-    context: Option<&'a Context>,
-    paths: &'a ConfigPaths,
-    cwd: &'a Path,
-    prompt: &'a str,
-    new: bool,
-    btw: bool,
-    model: Option<ModelSelection>,
-    effort: Option<ReasoningEffort>,
-    allow_writes: bool,
-    attachments: &'a [PreparedAttachment],
-    attachment_paths: &'a [PathBuf],
-    ports: &'a [PortMapping],
-    remote_ports: &'a [RemotePortMapping],
-    mounts: &'a BindMounts,
-    initialize: bool,
-    events: &'a EventSink,
-    cancellation: Cancellation,
-}
-
 fn load_project_prompt(workspace_root: &Path) -> Result<Option<String>> {
     let path = workspace_root.join("AGENTS.md");
     match std::fs::read_to_string(&path) {
@@ -450,93 +484,6 @@ fn load_project_prompt(workspace_root: &Path) -> Result<Option<String>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(Error::io("read", path, error)),
     }
-}
-
-fn resolve_model(
-    override_model: Option<ModelSelection>,
-    configured_model: Option<ModelSelection>,
-) -> Result<ModelSelection> {
-    override_model
-        .or(configured_model)
-        .ok_or(Error::ModelNotConfigured)
-}
-
-async fn run_prompt(request: PromptRequest<'_>) -> Result<String> {
-    let PromptRequest {
-        context,
-        paths,
-        cwd,
-        prompt,
-        new,
-        btw,
-        model,
-        effort,
-        allow_writes,
-        attachments,
-        attachment_paths,
-        ports,
-        remote_ports,
-        mounts,
-        initialize,
-        events,
-        cancellation,
-    } = request;
-    if (new || btw) && context.is_none() && !initialize {
-        return Err(Error::NoContext);
-    }
-    let effective = config::effective(paths, context)?;
-    let selection = resolve_model(model, effective.model)?;
-    let workspace_root = workspace_root(context, cwd);
-    let project_prompt = load_project_prompt(workspace_root)?;
-    let skills =
-        lm_state::skills::prepare_with_mounts(paths, workspace_root, mounts, &cancellation).await?;
-    // Attachments need durable storage; do not initialize until preflight passes.
-    let initialized = if initialize {
-        Some(context::initialize(cwd)?)
-    } else {
-        None
-    };
-    let context = context.or(initialized.as_ref());
-    let prepared = prepare_session(context, new, btw, &cancellation).await?;
-    let started_at = session::now();
-
-    let outcome = agent::run(AgentRequest {
-        model: &selection,
-        workspace_root,
-        cwd,
-        sandbox: &effective.sandbox,
-        effort,
-        allow_writes,
-        attachments,
-        ports,
-        remote_ports,
-        mounts,
-        attachment_paths,
-        session_id: prepared.id,
-        history: prepared.history,
-        project_prompt: project_prompt.as_deref(),
-        skills,
-        prompt,
-        events: events.clone(),
-        cancellation,
-    })
-    .await?;
-
-    if let Some(guard) = prepared.guard {
-        let attachment_refs = guard.store_attachments(attachments)?;
-        let messages = guard.store_messages(outcome.messages)?;
-        guard.append(Turn {
-            started_at,
-            completed_at: session::now(),
-            provider: selection.provider,
-            model: selection.model,
-            prompt: prompt.to_owned(),
-            attachments: attachment_refs,
-            response: outcome.output.clone(),
-            messages,
-        })?;
-    }
-    Ok(outcome.output)
 }
 
 async fn prepare_session(
@@ -586,7 +533,7 @@ mod tests {
         Turn {
             started_at: String::new(),
             completed_at: String::new(),
-            provider: config::Provider::Openai,
+            provider: "openai".into(),
             model: "test-model".into(),
             prompt: prompt.into(),
             attachments: Vec::new(),
@@ -642,24 +589,6 @@ mod tests {
             .unwrap()
             .is_ok()
         );
-    }
-
-    #[test]
-    fn prompt_model_override_wins_without_changing_the_configured_selection() {
-        let configured = ModelSelection::parse("openai/configured").unwrap();
-        let override_model = ModelSelection::parse("codex/override").unwrap();
-        assert_eq!(
-            resolve_model(Some(override_model.clone()), Some(configured.clone())).unwrap(),
-            override_model
-        );
-        assert_eq!(
-            resolve_model(None, Some(configured.clone())).unwrap(),
-            configured
-        );
-        assert!(matches!(
-            resolve_model(None, None),
-            Err(Error::ModelNotConfigured)
-        ));
     }
 
     #[test]

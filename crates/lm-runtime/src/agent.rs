@@ -10,10 +10,6 @@ use rig::{
     effect::HandlerKey,
     message::UserContent,
     operation::Completion,
-    providers::{
-        chatgpt,
-        openai::{self, OpenAIConfig, wire::CallerIdentity},
-    },
 };
 use rig_agent::{
     agent::{AgentBuilder, MultiTurnStreamItem},
@@ -26,11 +22,12 @@ use lm_core::{
     ReasoningEffort, RemotePortMapping, Result,
 };
 use lm_state::{
-    config::{EffectiveSandboxConfig, ModelSelection, Provider},
+    config::{EffectiveSandboxConfig, ModelSelection},
     skills::PreparedSkills,
 };
 
 use crate::{
+    model,
     progress::{ProgressCalls, ProgressHook},
     sandbox::{SandboxStart, SandboxTurn},
     tools,
@@ -131,9 +128,10 @@ pub async fn run(request: AgentRequest<'_>) -> Result<AgentOutcome> {
         heading,
         request.events,
         request.cancellation,
-        |sandbox, events| {
-            run_provider(
-                request.model,
+        |sandbox, events| async move {
+            let model = model::connect(request.model).await?;
+            run_with_model(
+                model,
                 sandbox,
                 request.effort,
                 InvocationPrompt {
@@ -145,6 +143,7 @@ pub async fn run(request: AgentRequest<'_>) -> Result<AgentOutcome> {
                 },
                 events,
             )
+            .await
         },
     )
     .await
@@ -183,47 +182,6 @@ fn skill_context(skills: &PreparedSkills) -> String {
     format!(
         "Available skills (name, description, guest path):\n{entries}\nWhen a skill matches the task, read its SKILL.md at the listed path before using it. Resolve bundled resources relative to that file. Skills do not grant additional permissions."
     )
-}
-
-async fn run_provider(
-    selection: &ModelSelection,
-    sandbox: SandboxTurn,
-    effort: Option<ReasoningEffort>,
-    prompt: InvocationPrompt<'_>,
-    events: EventSink,
-) -> Result<AgentOutcome> {
-    let model_name = &selection.model;
-    match selection.provider {
-        Provider::Openai => {
-            let client = openai::OpenAI::from_env()
-                .map_err(|error| Error::Agent(format!("configure OpenAI: {error}")))?;
-            run_with_model(
-                client.completion(model_name),
-                sandbox,
-                effort,
-                prompt,
-                events,
-            )
-            .await
-        }
-        Provider::Codex => {
-            let access = crate::oauth::access().await?;
-            let mut config = OpenAIConfig::with_key(&chatgpt::DIALECT, access.access_token);
-            config.account_id = access.account_id;
-            config.identity = Some(CallerIdentity {
-                originator: "lm".into(),
-                user_agent: format!("lm/{}", env!("CARGO_PKG_VERSION")),
-            });
-            run_with_model(
-                config.client().completion(model_name),
-                sandbox,
-                effort,
-                prompt,
-                events,
-            )
-            .await
-        }
-    }
 }
 
 async fn run_with_model(

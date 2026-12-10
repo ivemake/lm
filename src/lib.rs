@@ -83,13 +83,7 @@ async fn execute(cli: cli::Cli, cancellation: Cancellation) -> Result<()> {
         )
         .await?;
     }
-    lm_core::validate_ports(&options.ports).map_err(Error::Message)?;
-    lm_core::validate_remote_ports(&options.remote_ports).map_err(Error::Message)?;
-    let invocation = app::Invocation {
-        context,
-        options,
-        prompt,
-    };
+    let invocation = app::Invocation::prepare(context, options, prompt, &paths)?;
     drive(
         ScreenMode::Alternate,
         cancellation,

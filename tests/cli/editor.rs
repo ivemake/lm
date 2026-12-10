@@ -142,6 +142,23 @@ fn editor_owns_tty_and_validates_replacement_before_starting_a_turn() {
 }
 
 #[test]
+fn provider_check_uses_the_model_saved_by_the_editor() {
+    let Some(pty) = Pty::new() else { return };
+    pty.assert_draft_exit(
+        "--edit --model openai/test seed",
+        "model",
+        1,
+        "unknown model provider \"typo-provider\"",
+    );
+    pty.assert_draft_exit(
+        "--edit --model typo-provider/test seed",
+        "clear-model",
+        1,
+        "no model configured",
+    );
+}
+
+#[test]
 fn editor_cancellation_kills_descendants_and_restores_tty() {
     let Some(pty) = Pty::new() else { return };
     for signal in ["INT", "TERM", "HUP"] {
@@ -261,6 +278,8 @@ case "$ACTION" in
   rename) printf '%s\n' '---' 'to-guest: ["1:2", "1:3"]' '---' 'edited' > "$2.new"; mv "$2.new" "$2";;
   template) rm .config/lm/templates/implement.md; printf '%s\n' 'Additional text $1' >> "$2";;
   select) printf '%s\n' '---' 'template: missing' '---' 'input' > "$2";;
+  model) printf '%s\n' '---' 'model: typo-provider/test' '---' 'edited' > "$2";;
+  clear-model) printf '%s\n' 'edited' > "$2";;
   blank) : > "$2";;
   fail) exit 7;;
   INT|TERM|HUP)

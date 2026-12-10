@@ -84,7 +84,9 @@ lm init
 lm config set model codex/gpt-5.3-codex
 ```
 
-The `model` value must be `<provider>/<model>`, where the provider is `openai` or `codex`; model IDs may contain additional `/` characters. A project model selection overrides the complete global selection. For one prompt, `--model` can override either configured selection without changing configuration.
+The `model` value must be `<provider>/<model>`. Use `codex` for Codex CLI credentials, or a completion provider registered by the bundled version of [Rig](https://github.com/0xPlaygrounds/rig), such as `openai`, `anthropic`, `openrouter`, or `ollama`. Model IDs may contain additional `/` characters. Rig can connect to unlisted model IDs, though some providers need catalog metadata to send requests. For Rig providers, Rig also interprets the legacy `<provider>/<format>:<model>` spelling.
+
+A project model selection overrides the complete global selection. For one prompt, `--model` can override either configured selection without changing configuration. `lm` checks the selected provider and any explicit request format before preparing a turn. These checks do not require credentials or a catalog entry for the model. Credentials and model availability are checked separately when connecting or sending a request.
 
 Global configuration is stored at `$XDG_CONFIG_HOME/lm/config.toml`, falling back to `$HOME/.config/lm/config.toml`, and supports both `model` and sandbox settings. Shareable project sandbox settings are stored in `.lm/config.toml`. Personal project model selection is stored in `.lm/config.local.toml`, which is gitignored and supports only `model`:
 
@@ -130,15 +132,17 @@ lm config set sandbox.network_allowlist '["api.example.com:443"]'
 
 The allowlist accepts exact DNS names, IP addresses, and leftmost `*.` DNS wildcards, with an optional TCP port. An omitted port permits that destination on any TCP port. `*.example.com` permits subdomains but not the apex `example.com`. An empty list disables the VM's network interface unless `-L` is used; with published ports, outbound access remains denied. DNS and direct-IP traffic are enforced by microsandbox's deny-by-default network policy; private, link-local, host, and metadata destinations remain denied unless their IP is explicitly listed.
 
-### OpenAI API key
+### Provider credentials
 
-The OpenAI provider uses the Responses API through Rig. Set:
+Rig reads each provider's environment settings. For example, OpenAI uses the Responses API by default and reads:
 
 ```sh
 export OPENAI_API_KEY=...
 # Optional:
 export OPENAI_BASE_URL=...
 ```
+
+For Anthropic, use `ANTHROPIC_API_KEY` and a model such as `anthropic/claude-opus-5-5`. Other Rig providers use their own environment variables; local providers such as Ollama may not need a key. `lm auth login` manages Codex credentials only, not environment credentials for other providers.
 
 ### Codex OAuth
 
@@ -663,11 +667,11 @@ Project-owned configuration remains shareable: `.lm/config.toml` and an optional
 Existing contexts must add `/config.local.toml` to `.lm/.gitignore` themselves;
 ignore rules and old model settings are not automatically migrated.
 
-Session IDs are random UUIDs. Logs contain a versioned header followed by completed turns. A turn stores the user prompt, final response, tool calls, tool results needed to reconstruct Rig history, and the exact provider and model used for that turn. Failed or interrupted turns, transient `--btw` requests, and one-shot requests outside a context do not add a turn record.
+Session IDs are random UUIDs. Logs contain a versioned header followed by completed turns. A turn stores the user prompt, final response, tool calls, tool results needed to reconstruct Rig history, and the provider and model selected for that turn. Older versions of `lm` cannot read turns whose provider names they do not recognize. Failed or interrupted turns, transient `--btw` requests, and one-shot requests outside a context do not add a turn record.
 
 The model selection is resolved on every prompt, with `--model` taking precedence over `.lm/config.local.toml` and that file taking precedence over global configuration. It is parsed internally and recorded as separate `provider` and `model` values, but is **not pinned to a session**. History is currently replayed without truncation or summarization.
 
-Session updates are locked and atomically replaced. Assistant text is displayed after each successful model response, before required persistence completes. A newly selected session remains current if its invocation fails or is interrupted, but no failed turn is appended.
+Session updates are locked and atomically replaced. Assistant text is displayed after each successful model response, before required persistence completes. An unknown or unsupported provider or an invalid request format is rejected before the current session can change. Once a new session is selected, it remains current if its invocation fails or is interrupted, but no failed turn is appended.
 
 ### Session format
 
@@ -678,7 +682,7 @@ rewriting or deleting their logs; schema-v4 sessions require an older lm binary.
 
 ### LLM request retries
 
-Both OpenAI and Codex retry transient LLM request failures within the same agent run, including the initial request and requests after tool execution. Rig's structured error classification determines retryability: network and transport failures, truncated streams, HTTP 408, 425, 429, 5xx responses, and provider errors explicitly marked as transient are retried. Invalid requests, unsupported models or reasoning efforts, authentication and authorization failures, missing resources, refusals, and other permanent errors fail immediately. Retries preserve the request history and existing sandbox; completed tools are not replayed. Request retries do not consume the agent's model-turn budget.
+`lm` retries transient LLM request failures within the same agent run, including the initial request and requests after tool execution. Rig's structured error classification determines retryability: network and transport failures, truncated streams, HTTP 408, 425, 429, 5xx responses, and provider errors explicitly marked as transient are retried. Invalid requests, unsupported models or reasoning efforts, authentication and authorization failures, missing resources, refusals, and other permanent errors fail immediately. Retries preserve the request history and existing sandbox; completed tools are not replayed. Request retries do not consume the agent's model-turn budget.
 
 There is no retry-count limit. Backoff starts at 1 second, doubles to a maximum delay of 60 seconds, and resets after each successful response. On interactive terminals, consecutive retries update a single stderr notice with the latest retry number, delay, and safe error category instead of adding new messages. Redirected output emits only the first notice per retry sequence, without terminal control codes. Permanent failures do not emit a retry notice or wait; press Ctrl-C to stop a retryable request or backoff wait and clean up the sandbox. Configuration, authentication setup, tool, and persistence failures are not covered by this policy.
 

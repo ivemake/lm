@@ -70,6 +70,76 @@ fn invalid_attachment_fails_before_model_setup_or_implicit_context_creation() {
 }
 
 #[test]
+fn unknown_provider_fails_before_attachments_mounts_or_implicit_init() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let run = |args: &[&str]| lm(temp.path(), temp.path()).args(args).output().unwrap();
+    assert!(
+        run(&["config", "--global", "set", "model", "typo-provider/test"])
+            .status
+            .success()
+    );
+    std::fs::write(temp.path().join("note.pdf"), "%PDF-1.0\n").unwrap();
+    for args in [
+        &["--attach", "missing.pdf", "prompt"][..],
+        &["--mount", "./missing:/input", "prompt"],
+        &["--attach", "note.pdf", "prompt"],
+    ] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("unknown model provider \"typo-provider\""),
+            "{stderr}"
+        );
+        assert!(!temp.path().join(".lm").exists());
+    }
+    // A valid override bypasses the configured typo, without changing config.
+    let output = run(&["-m", "anthropic/test", "--attach", "notes.txt", "prompt"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("unsupported attachment extension"),
+        "{stderr}"
+    );
+    assert_eq!(
+        run(&["config", "get", "model"]).stdout,
+        b"typo-provider/test\n"
+    );
+}
+
+#[test]
+fn invalid_model_reference_does_not_create_or_switch_the_current_session() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let (log, contents) = seed_status_session(temp.path(), &[]);
+    let current = temp.path().join(".lm/current");
+    let original = std::fs::read_link(&current).unwrap();
+    for (model, expected) in [
+        ("typo-provider/test", "unknown model provider"),
+        (
+            "anthropic/openai:claude-opus-5-5",
+            "does not support request format",
+        ),
+    ] {
+        let output = lm(temp.path(), temp.path())
+            .args(["--new", "--model", model, "prompt"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{model}: {stderr}");
+        assert_eq!(std::fs::read_link(&current).unwrap(), original);
+        assert_eq!(
+            std::fs::read_dir(temp.path().join(".lm/sessions"))
+                .unwrap()
+                .count(),
+            1
+        );
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), contents);
+    }
+}
+
+#[test]
 fn project_model_overrides_global_model() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let project = temp.path().join("project");

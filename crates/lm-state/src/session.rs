@@ -19,7 +19,6 @@ use lm_core::{
 };
 
 use crate::{
-    config::Provider,
     context::Context,
     history::{PREVIOUS_SCHEMA_VERSION, SCHEMA_VERSION, StoredHistory},
     private_fs::{LockMode, atomic_replace, lock_file},
@@ -184,7 +183,7 @@ pub struct AttachmentRef {
 pub struct Turn {
     pub started_at: String,
     pub completed_at: String,
-    pub provider: Provider,
+    pub provider: String,
     pub model: String,
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

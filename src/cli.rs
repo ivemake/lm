@@ -579,15 +579,15 @@ mod tests {
         for flag in ["--model", "-m"] {
             let cli = parse(&["lm", flag, "openai/gpt-5.2", "prompt"]).unwrap();
             let model = cli.options.model.unwrap();
-            assert_eq!(model.provider, lm_state::config::Provider::Openai);
-            assert_eq!(model.model, "gpt-5.2");
+            assert_eq!(model.parts(), ("openai", "gpt-5.2"));
 
             assert!(parse(&["lm", flag, "openai/org/model", "prompt"]).is_ok());
             assert!(parse(&["lm", flag, "openai/gpt-5.2"]).is_ok());
             assert!(parse(&["lm", "history", flag, "openai/gpt-5.2"]).is_err());
         }
         assert!(parse(&["lm", "prompt", "--model=codex/gpt-5.3-codex"]).is_ok());
-        for value in ["gpt-5.2", "/gpt-5.2", "openai/", "anthropic/claude"] {
+        assert!(parse(&["lm", "--model", "anthropic/claude", "prompt"]).is_ok());
+        for value in ["gpt-5.2", "/gpt-5.2", "openai/"] {
             assert!(parse(&["lm", "--model", value, "prompt"]).is_err());
         }
 

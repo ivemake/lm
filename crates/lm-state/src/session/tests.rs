@@ -43,7 +43,7 @@ async fn stores_deduplicates_across_sessions_and_rehydrates_attachments() {
         .append(Turn {
             started_at: now(),
             completed_at: now(),
-            provider: Provider::Openai,
+            provider: "openai".into(),
             model: "test-model".into(),
             prompt: "describe it".into(),
             attachments: first.clone(),
@@ -121,8 +121,8 @@ async fn appends_and_roundtrips_a_complete_turn() {
         .append(Turn {
             started_at: now(),
             completed_at: now(),
-            provider: Provider::Openai,
-            model: "test-model".into(),
+            provider: "openrouter".into(),
+            model: "anthropic/test-model".into(),
             prompt: "hello".into(),
             attachments: Vec::new(),
             response: "world".into(),
@@ -132,20 +132,21 @@ async fn appends_and_roundtrips_a_complete_turn() {
 
     let loaded = guard.load().unwrap();
     assert_eq!(loaded.turns.len(), 1);
+    assert_eq!(loaded.turns[0].provider, "openrouter");
     assert_eq!(loaded.turns[0].response, "world");
     assert_eq!(loaded.turns[0].messages.values()[0]["role"], "user");
 
     let encoded = std::fs::read_to_string(&session.log_path).unwrap();
     let turn: serde_json::Value = serde_json::from_str(encoded.lines().nth(1).unwrap()).unwrap();
-    assert_eq!(turn["provider"], "openai");
-    assert_eq!(turn["model"], "test-model");
+    assert_eq!(turn["provider"], "openrouter");
+    assert_eq!(turn["model"], "anthropic/test-model");
 }
 
 fn next_turn() -> Turn {
     Turn {
         started_at: now(),
         completed_at: now(),
-        provider: Provider::Openai,
+        provider: "codex".into(),
         model: "test-model".into(),
         prompt: "next".into(),
         attachments: Vec::new(),

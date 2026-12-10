@@ -11,37 +11,10 @@ use lm_core::error::{Error, Result};
 
 use crate::{context::Context, private_fs::atomic_replace};
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Provider {
-    Openai,
-    Codex,
-}
-
-impl Provider {
-    pub fn parse(value: &str) -> Result<Self> {
-        match value {
-            "openai" => Ok(Self::Openai),
-            "codex" | "codex-oauth" => Ok(Self::Codex),
-            _ => Err(Error::Message(format!(
-                "unsupported provider {value:?}; expected `openai` or `codex`"
-            ))),
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Openai => "openai",
-            Self::Codex => "codex",
-        }
-    }
-}
+pub const CODEX_PROVIDER: &str = "codex";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ModelSelection {
-    pub provider: Provider,
-    pub model: String,
-}
+pub struct ModelSelection(String);
 
 impl ModelSelection {
     pub fn parse(value: &str) -> Result<Self> {
@@ -60,16 +33,21 @@ impl ModelSelection {
                 "invalid model {value:?}; model cannot be empty"
             )));
         }
-        Ok(Self {
-            provider: Provider::parse(provider)?,
-            model: model.to_owned(),
-        })
+        Ok(Self(value.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn parts(&self) -> (&str, &str) {
+        self.0.split_once('/').expect("validated model selection")
     }
 }
 
 impl fmt::Display for ModelSelection {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}/{}", self.provider.as_str(), self.model)
+        formatter.write_str(self.as_str())
     }
 }
 
@@ -78,7 +56,7 @@ impl Serialize for ModelSelection {
     where
         S: Serializer,
     {
-        serializer.serialize_str(&self.to_string())
+        serializer.serialize_str(self.as_str())
     }
 }
 
@@ -655,31 +633,21 @@ mod tests {
 
     #[test]
     fn parses_qualified_models() {
-        assert_eq!(
-            ModelSelection::parse("openai/gpt-5.6").unwrap(),
-            ModelSelection {
-                provider: Provider::Openai,
-                model: "gpt-5.6".into(),
-            }
-        );
-        assert_eq!(
-            ModelSelection::parse("codex/org/model").unwrap(),
-            ModelSelection {
-                provider: Provider::Codex,
-                model: "org/model".into(),
-            }
-        );
-        assert_eq!(
-            ModelSelection::parse("codex-oauth/gpt-5.3-codex")
-                .unwrap()
-                .to_string(),
-            "codex/gpt-5.3-codex"
-        );
+        for (reference, provider, model) in [
+            ("openai/gpt-5.6", "openai", "gpt-5.6"),
+            ("openrouter/org/model", "openrouter", "org/model"),
+            ("ollama/qwen3:4b", "ollama", "qwen3:4b"),
+            ("codex/org/model", CODEX_PROVIDER, "org/model"),
+        ] {
+            let selection = ModelSelection::parse(reference).unwrap();
+            assert_eq!(selection.parts(), (provider, model));
+            assert_eq!(selection.as_str(), format!("{provider}/{model}"));
+        }
     }
 
     #[test]
     fn rejects_invalid_qualified_models() {
-        for value in ["gpt-5.6", "/gpt-5.6", "openai/", "anthropic/claude"] {
+        for value in ["gpt-5.6", "/gpt-5.6", "openai/"] {
             assert!(ModelSelection::parse(value).is_err(), "accepted {value:?}");
         }
     }
@@ -688,8 +656,7 @@ mod tests {
     fn config_serializes_model_as_one_string() {
         let config: Config = toml::from_str("model = \"openai/gpt-5.6\"\n").unwrap();
         let selection = config.model.as_ref().unwrap();
-        assert_eq!(selection.provider, Provider::Openai);
-        assert_eq!(selection.model, "gpt-5.6");
+        assert_eq!(selection.parts(), ("openai", "gpt-5.6"));
         assert_eq!(
             toml::to_string_pretty(&config).unwrap(),
             "model = \"openai/gpt-5.6\"\n"
@@ -723,10 +690,7 @@ mod tests {
         let merged = effective(&paths, Some(&context)).unwrap();
         assert_eq!(
             merged.model,
-            Some(ModelSelection {
-                provider: Provider::Codex,
-                model: "local-model".into(),
-            })
+            Some(ModelSelection::parse("codex/local-model").unwrap())
         );
     }
 

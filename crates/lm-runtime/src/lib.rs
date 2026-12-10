@@ -1,4 +1,5 @@
 mod agent;
+mod model;
 mod oauth;
 mod progress;
 mod retry;
@@ -11,6 +12,7 @@ mod sandbox_network;
 mod tools;
 
 pub use agent::{AgentOutcome, AgentRequest, run};
+pub use model::validate_model_reference;
 pub use oauth::login as login_codex;
 
 pub use sandbox_forward::validate_forward_staging;
