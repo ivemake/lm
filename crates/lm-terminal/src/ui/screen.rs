@@ -548,6 +548,7 @@ mod tests {
         screen.scroll(isize::MIN);
         let wide = visible(&mut screen);
         assert_eq!(wide.first().unwrap(), "Context: /project");
+        assert_eq!(wide[1], "Session: session-id (new)");
         assert!(wide.iter().any(|row| row == "Expanded prompt"));
         let wide_rows = screen.entries[0].rows.len();
 

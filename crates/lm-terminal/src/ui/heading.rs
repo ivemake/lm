@@ -5,6 +5,16 @@ use crate::ui_markdown::{self, Line};
 const MAX_PREVIEW_BYTES: usize = 16 * 1024;
 
 pub(super) fn lines(heading: &InvocationHeading) -> Vec<Line> {
+    let session = match &heading.session {
+        Some(session) => {
+            let mut value = single_line(&session.id);
+            if session.created {
+                value.push_str(" (new)");
+            }
+            value
+        }
+        None => "none".into(),
+    };
     let mut model = single_line(&heading.model);
     if let Some(effort) = heading.effort {
         model.push_str(&format!(" ({})", effort.as_str()));
@@ -14,10 +24,7 @@ pub(super) fn lines(heading: &InvocationHeading) -> Vec<Line> {
             "Context:",
             &single_line(&heading.workspace_root.to_string_lossy()),
         ),
-        Line::labeled(
-            "Session:",
-            &single_line(heading.session_id.as_deref().unwrap_or("none")),
-        ),
+        Line::labeled("Session:", &session),
         Line::labeled("Model:", &model),
     ];
     if !heading.remote_ports.is_empty() {
@@ -111,6 +118,19 @@ fn single_line(text: &str) -> String {
 mod tests {
     use super::*;
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::PathBuf};
+
+    #[test]
+    fn existing_session_has_no_suffix() {
+        let mut heading = super::super::tests::invocation_heading();
+        heading.session.as_mut().unwrap().created = false;
+        let lines = lines(&heading);
+        let session_row: String = ui_markdown::rows(&lines, 80)
+            .nth(1)
+            .unwrap()
+            .text()
+            .collect();
+        assert_eq!(session_row, "Session: session-id");
+    }
 
     #[test]
     fn attachment_paths_keep_distinct_bytes_and_escape_line_breaks() {

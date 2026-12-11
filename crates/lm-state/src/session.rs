@@ -649,13 +649,17 @@ pub async fn switch(context: &Context, id: &str, cancellation: &Cancellation) ->
     Ok(session)
 }
 
-pub async fn current_or_create(context: &Context, cancellation: &Cancellation) -> Result<Session> {
+/// Return the current session and whether this call created it.
+pub async fn current_or_create(
+    context: &Context,
+    cancellation: &Cancellation,
+) -> Result<(Session, bool)> {
     validate_store(context)?;
     let _context_lock =
         lock_session_dir(&context.lm_dir, LockMode::Exclusive, cancellation).await?;
     match current(context)? {
-        Some(session) => Ok(session),
-        None => create_locked(context),
+        Some(session) => Ok((session, false)),
+        None => Ok((create_locked(context)?, true)),
     }
 }
 

@@ -2,7 +2,7 @@ use std::path::Path;
 
 use crate::cli::{AuthOperation, Command, ConfigOperation, PromptOptions};
 use lm_core::{
-    BindMounts, Cancellation, EventSink,
+    BindMounts, Cancellation, EventSink, InvocationSession,
     error::{Error, Result},
 };
 use lm_runtime::{self as agent, AgentRequest};
@@ -104,7 +104,7 @@ impl Invocation {
             remote_ports: &options.remote_ports,
             mounts: &mounts,
             attachment_paths: &attachment_paths,
-            session_id: prepared.id,
+            session: prepared.session,
             history: prepared.history,
             project_prompt: project_prompt.as_deref(),
             skills,
@@ -472,7 +472,7 @@ fn history_excerpt(value: &str) -> String {
 }
 
 struct PreparedSession {
-    id: Option<String>,
+    session: Option<InvocationSession>,
     guard: Option<SessionWriteGuard>,
     history: Vec<Message>,
 }
@@ -494,7 +494,7 @@ async fn prepare_session(
 ) -> Result<PreparedSession> {
     let Some(context) = context else {
         return Ok(PreparedSession {
-            id: None,
+            session: None,
             guard: None,
             history: Vec::new(),
         });
@@ -505,21 +505,27 @@ async fn prepare_session(
         let stored = guard.history()?;
         drop(guard);
         return Ok(PreparedSession {
-            id: Some(current.id),
+            session: Some(InvocationSession {
+                id: current.id,
+                created: false,
+            }),
             guard: None,
             history: stored,
         });
     }
 
-    let current = if new {
-        session::create_current(context, cancellation).await?
+    let (current, created) = if new {
+        (session::create_current(context, cancellation).await?, true)
     } else {
         session::current_or_create(context, cancellation).await?
     };
     let guard = current.lock_exclusive(cancellation).await?;
     let stored = guard.history()?;
     Ok(PreparedSession {
-        id: Some(current.id),
+        session: Some(InvocationSession {
+            id: current.id,
+            created,
+        }),
         guard: Some(guard),
         history: stored,
     })
@@ -551,14 +557,20 @@ mod tests {
             .await
             .unwrap();
         assert!(ephemeral.guard.is_none());
-        assert_eq!(ephemeral.id, None);
+        assert_eq!(ephemeral.session, None);
         assert!(ephemeral.history.is_empty());
 
         let persistent = prepare_session(Some(&context), true, false, &cancellation)
             .await
             .unwrap();
         let current = session::current(&context).unwrap().unwrap();
-        assert_eq!(persistent.id.as_deref(), Some(current.id.as_str()));
+        assert_eq!(
+            persistent.session,
+            Some(InvocationSession {
+                id: current.id.clone(),
+                created: true,
+            })
+        );
         assert!(
             tokio::time::timeout(
                 std::time::Duration::ZERO,
@@ -578,7 +590,13 @@ mod tests {
             .await
             .unwrap();
         assert!(read_only.guard.is_none());
-        assert_eq!(read_only.id.as_deref(), Some(current.id.as_str()));
+        assert_eq!(
+            read_only.session,
+            Some(InvocationSession {
+                id: current.id.clone(),
+                created: false,
+            })
+        );
         assert_eq!(read_only.history, messages);
         assert!(
             tokio::time::timeout(
@@ -589,6 +607,40 @@ mod tests {
             .unwrap()
             .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn only_the_prompt_that_creates_a_session_marks_it_new() {
+        let temp = tempfile::tempdir().unwrap();
+        let context = context::initialize(temp.path()).unwrap();
+        let cancellation = Cancellation::new();
+        let first = prepare_session(Some(&context), false, false, &cancellation)
+            .await
+            .unwrap();
+        let first_session = first.session.unwrap();
+        assert!(first_session.created);
+        // Simulate an invocation ending without saving a turn.
+        drop(first.guard);
+
+        let reused = prepare_session(Some(&context), false, false, &cancellation)
+            .await
+            .unwrap();
+        assert!(reused.history.is_empty());
+        assert_eq!(
+            reused.session,
+            Some(InvocationSession {
+                id: first_session.id.clone(),
+                created: false,
+            })
+        );
+        drop(reused.guard);
+
+        let forced = prepare_session(Some(&context), true, false, &cancellation)
+            .await
+            .unwrap();
+        let forced_session = forced.session.unwrap();
+        assert!(forced_session.created);
+        assert_ne!(forced_session.id, first_session.id);
     }
 
     #[test]

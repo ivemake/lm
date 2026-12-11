@@ -112,11 +112,19 @@ pub enum ToolCallUpdate {
     Arguments(String),
 }
 
+/// Session metadata for the invocation heading.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InvocationSession {
+    pub id: String,
+    /// Whether this invocation created the session.
+    pub created: bool,
+}
+
 /// Display metadata for a prompt whose sandbox has started successfully.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InvocationHeading {
     pub workspace_root: PathBuf,
-    pub session_id: Option<String>,
+    pub session: Option<InvocationSession>,
     pub model: String,
     pub effort: Option<ReasoningEffort>,
     pub allow_writes: bool,

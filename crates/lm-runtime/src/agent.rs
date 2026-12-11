@@ -18,8 +18,8 @@ use rig_agent::{
 };
 
 use lm_core::{
-    BindMounts, Cancellation, Error, EventSink, InvocationHeading, PortMapping, ProgressEvent,
-    ReasoningEffort, RemotePortMapping, Result,
+    BindMounts, Cancellation, Error, EventSink, InvocationHeading, InvocationSession, PortMapping,
+    ProgressEvent, ReasoningEffort, RemotePortMapping, Result,
 };
 use lm_state::{
     config::{EffectiveSandboxConfig, ModelSelection},
@@ -83,7 +83,7 @@ pub struct AgentRequest<'a> {
     pub prompt: &'a str,
     pub attachments: &'a [lm_state::session::PreparedAttachment],
     pub attachment_paths: &'a [PathBuf],
-    pub session_id: Option<String>,
+    pub session: Option<InvocationSession>,
     pub events: EventSink,
     pub cancellation: Cancellation,
 }
@@ -113,7 +113,7 @@ pub async fn run(request: AgentRequest<'_>) -> Result<AgentOutcome> {
 
     let heading = InvocationHeading {
         workspace_root: request.workspace_root.to_owned(),
-        session_id: request.session_id,
+        session: request.session,
         model: request.model.to_string(),
         effort: request.effort,
         allow_writes: request.allow_writes,
@@ -287,7 +287,7 @@ mod tests {
     fn heading(workspace: &Path) -> InvocationHeading {
         InvocationHeading {
             workspace_root: workspace.to_owned(),
-            session_id: None,
+            session: None,
             model: "openai/test".into(),
             effort: Some(ReasoningEffort::High),
             allow_writes: false,

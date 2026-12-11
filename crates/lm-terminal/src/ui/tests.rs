@@ -1,5 +1,5 @@
 use super::*;
-use crate::error::Error;
+use crate::{error::Error, event::InvocationSession};
 
 impl<O: Write, E: Write> Ui<O, E> {
     fn finish(&mut self, output: Option<&str>) -> io::Result<()> {
@@ -606,7 +606,10 @@ fn final_response_is_printed_when_turn_has_no_deltas() {
 pub(super) fn invocation_heading() -> InvocationHeading {
     InvocationHeading {
         workspace_root: "/project".into(),
-        session_id: Some("session-id".into()),
+        session: Some(InvocationSession {
+            id: "session-id".into(),
+            created: true,
+        }),
         model: "codex/test".into(),
         effort: Some(lm_core::ReasoningEffort::High),
         allow_writes: true,
@@ -645,7 +648,7 @@ fn attachment_only_heading_omits_empty_sections() {
     let mut stderr = Vec::new();
     let mut ui = Ui::new(&mut stdout, &mut stderr, true, 80);
     ui.handle(UiEvent::InvocationHeading(Box::new(InvocationHeading {
-        session_id: None,
+        session: None,
         effort: None,
         allow_writes: false,
         ports: Vec::new(),
@@ -684,6 +687,7 @@ fn terminal_without_input_renders_heading_markdown_and_dim_labels() {
     );
     assert!(plain.contains("Host ports forwarded: 1234, guest 15432 → host 5432\n"));
     assert!(plain.contains("Guest ports forwarded: host 8080 → guest 3000\n"));
+    assert!(plain.contains("Session: session-id (new)\n"));
     assert!(plain.contains("Workspace writes allowed\n"));
     assert!(plain.find("Attachments:").unwrap() < plain.find("Answer").unwrap());
     assert_eq!(stdout, b"Answer\n");
