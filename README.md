@@ -1,6 +1,16 @@
-# lm
+<p align="center">
+  <img src="https://github.com/user-attachments/assets/b9acc6a4-6b83-4f13-ba25-39bdd212459c" width="210" alt="lm">
+</p>
 
-**A minimalist, sandboxed coding agent for the command line.**
+<h3 align="center">
+  A minimalist, sandboxed coding agent for the command line.
+</h3>
+
+<p align="center">
+  Token efficiency · Strong isolation · Autonomous execution · Unix composability
+</p>
+
+---
 
 ```sh
 lm "Review this codebase"
