@@ -2,8 +2,6 @@
 
 **A minimalist, sandboxed coding agent for the command line.**
 
-`lm` is built around four principles: token efficiency, strong isolation, autonomous execution, and Unix composability.
-
 ```sh
 lm "Review this codebase"
 lm -w "Fix the failing tests"
@@ -67,7 +65,7 @@ lm -w "Implement the feature and verify it with tests"
 ```sh
 lm "Explain this project"          # Read-only
 lm -w "Fix the bug"                # Read-write
-lm                                 # Prompt in $EDITOR
+lm                                 # Compose in $EDITOR
 
 lm --new "Explore alternatives"    # New session
 lm --btw "Explain this decision"    # Without modifying history
@@ -80,16 +78,30 @@ lm -m openai/gpt-5.2 "Review this"  # Model override
 lm -t review security              # Prompt template
 ```
 
-The workspace is mounted automatically. Additional filesystem access and port forwarding can be granted per invocation:
+Running `lm` without a prompt opens your editor with a Markdown draft. Options such as model, reasoning effort, and sandbox permissions are editable as YAML frontmatter:
+
+```markdown
+---
+write: true
+effort: high
+---
+
+Refactor the authentication module and verify it with tests.
+```
+
+The workspace is mounted automatically. Additional bind mounts and port forwarding can be configured per invocation:
 
 ```sh
-# Mount an additional host directory
-lm -v ~/datasets:/data:ro "Analyze the dataset"
+# Share an external dataset (read-only by default)
+lm -v ~/datasets:/data "Analyze the dataset"
 
-# Forward a guest service to the host
+# Grant write access to a specific directory
+lm -v ./reports:/output:rw "Generate a report in /output"
+
+# Expose a guest service on the host
 lm -L 8080:3000 "Run the development server"
 
-# Make a host service available inside the sandbox
+# Access a host service from the guest
 lm -R 5432 "Run the database integration tests"
 ```
 
