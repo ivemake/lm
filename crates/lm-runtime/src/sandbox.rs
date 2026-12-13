@@ -227,12 +227,6 @@ impl SandboxTurn {
             .memory(config.memory_mib)
             .security(microsandbox::sandbox::SecurityProfile::Restricted)
             .workdir(guest_cwd_utf8)
-            .network(|config| {
-                // FIXME: remove after fixing host issues
-                config
-                    .strict(false)
-                    .dns(|config| config.rebind_protection(false))
-            })
             .volume(guest_root_utf8, |mount| {
                 let mount = mount
                     .bind(&workspace_root)
@@ -271,9 +265,15 @@ impl SandboxTurn {
             let policy = network_policy(&config.network_allowlist, ports).map_err(|message| {
                 Error::Sandbox(format!("configure network policy: {message}"))
             })?;
-            // Microsandbox 0.8 supports hostname allowlists in strict mode;
-            // retain its strict and DNS rebinding-protection defaults.
-            builder = builder.network(|network| network.policy(policy));
+            builder = builder.network(|network| {
+                // Keep hostname-allowlisted HTTPS working without TLS interception.
+                let network = network.policy(policy).strict(false);
+                if config.dns_nameservers.is_empty() {
+                    network
+                } else {
+                    network.dns(|dns| dns.nameservers(config.dns_nameservers.iter().copied()))
+                }
+            });
         }
 
         for port in ports {

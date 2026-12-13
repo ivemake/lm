@@ -363,6 +363,60 @@ fn sandbox_config_merges_project_fields_over_global_defaults() {
 }
 
 #[test]
+fn dns_nameservers_are_global_only_and_can_be_reset() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let run = |args: &[&str]| lm(temp.path(), temp.path()).args(args).output().unwrap();
+    let key = "sandbox.dns_nameservers";
+    let raw = r#"["127.0.0.1:5353","[::1]:5354"]"#;
+    assert!(run(&["init"]).status.success());
+    let output = run(&["config", "get", key]);
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"[]\n");
+    let output = run(&["config", "--global", "get", key]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("is not set globally"));
+
+    let project_path = temp.path().join(".lm/config.toml");
+    let original_project = std::fs::read(&project_path).unwrap();
+    let output = run(&["config", "set", key, raw]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--global"));
+    assert_eq!(std::fs::read(&project_path).unwrap(), original_project);
+
+    assert!(
+        run(&["config", "--global", "set", key, raw])
+            .status
+            .success()
+    );
+    for args in [
+        vec!["config", "--global", "get", key],
+        vec!["config", "get", key],
+    ] {
+        let output = run(&args);
+        assert!(output.status.success());
+        assert_eq!(output.stdout, format!("{raw}\n").as_bytes());
+    }
+
+    for path in [project_path, temp.path().join(".lm/config.local.toml")] {
+        std::fs::write(&path, "[sandbox]\ndns_nameservers = []\n").unwrap();
+        let output = run(&["config", "get", key]);
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(path.to_str().unwrap()), "{error}");
+        std::fs::write(path, "").unwrap();
+    }
+
+    assert!(
+        run(&["config", "--global", "set", key, "[]"])
+            .status
+            .success()
+    );
+    let output = run(&["config", "get", key]);
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"[]\n");
+}
+
+#[test]
 fn sandbox_image_conflicts_with_containerfile_in_the_same_scope() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let project = temp.path().join("project");

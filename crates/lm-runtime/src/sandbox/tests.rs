@@ -26,6 +26,116 @@ fn occupied_host_port_fails_with_mapping_context() {
 
 #[tokio::test]
 #[ignore = "requires the microsandbox runtime and hardware virtualization"]
+async fn real_microvm_uses_configured_dns_without_relaxing_policy() {
+    enum Query {
+        Public,
+        Private,
+        Denied,
+    }
+
+    async fn serve_dns_fixture(
+        resolver: &tokio::net::UdpSocket,
+        observed: &mut Vec<Query>,
+    ) -> std::io::Result<()> {
+        let mut packet = [0; 512];
+        loop {
+            let (len, peer) = resolver.recv_from(&mut packet).await?;
+            // Match the A/IN questions from the fixture, ignoring any EDNS data.
+            let questions = [
+                (
+                    &b"\x06public\x07example\0\0\x01\0\x01"[..],
+                    Query::Public,
+                    [93, 184, 216, 34],
+                ),
+                (
+                    &b"\x07private\x07example\0\0\x01\0\x01"[..],
+                    Query::Private,
+                    [10, 23, 45, 67],
+                ),
+                (
+                    &b"\x06denied\x07example\0\0\x01\0\x01"[..],
+                    Query::Denied,
+                    [93, 184, 216, 34],
+                ),
+            ];
+            let Some((question, query, addr)) = questions.into_iter().find(|(question, _, _)| {
+                packet[..len]
+                    .get(12..)
+                    .is_some_and(|body| body.starts_with(question))
+            }) else {
+                continue;
+            };
+            observed.push(query);
+            let mut answer = packet[..2].to_vec(); // Keep the transaction ID.
+            answer.extend_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+            answer.extend_from_slice(question);
+            // Pointer to the question name, A/IN, TTL 60, four address bytes.
+            answer.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+            answer.extend_from_slice(&addr);
+            resolver.send_to(&answer, peer).await?;
+        }
+    }
+
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let resolver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut config = EffectiveSandboxConfig {
+        image: SandboxImageSource::Oci("alpine".into()),
+        memory_mib: 512,
+        vcpus: 1,
+        network_allowlist: vec!["public.example:443".into(), "private.example:443".into()],
+        dns_nameservers: vec![resolver.local_addr().unwrap()],
+    };
+    let sandbox = SandboxTurn::start(&config, temp.path(), temp.path(), false, &[])
+        .await
+        .unwrap();
+
+    let mut observed = Vec::new();
+    let lookup = sandbox.run_shell(
+        r#"set -eu
+lookup() { busybox nslookup -type=A "$1.example." 2>&1 || :; }
+public=$(lookup public)
+private=$(lookup private)
+denied=$(lookup denied)
+printf '%s\n%s\n%s\n' "$public" "$private" "$denied"
+case "$public" in *93.184.216.34*) ;; *) exit 1 ;; esac
+case "$private" in *10.23.45.67*) exit 1 ;; *NXDOMAIN*) ;; *) exit 1 ;; esac
+case "$denied" in *NXDOMAIN*) ;; *) exit 1 ;; esac
+"#,
+        Duration::from_secs(30),
+        4096,
+        None,
+    );
+    let result = tokio::select! {
+        result = lookup => result.map_err(|error| format!("DNS lookup: {error:?}")),
+        result = serve_dns_fixture(&resolver, &mut observed) => Err(format!("DNS fixture stopped: {result:?}")),
+    };
+    sandbox.shutdown().await.unwrap();
+    let output = result.unwrap();
+    assert_eq!(
+        output.code,
+        0,
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(observed.iter().any(|query| matches!(query, Query::Public)));
+    assert!(observed.iter().any(|query| matches!(query, Query::Private)));
+    assert!(!observed.iter().any(|query| matches!(query, Query::Denied)));
+
+    config.network_allowlist.clear();
+    let sandbox = SandboxTurn::start(&config, temp.path(), temp.path(), false, &[])
+        .await
+        .unwrap();
+    let result = sandbox
+        .run_shell("ls /sys/class/net", Duration::from_secs(10), 1024, None)
+        .await;
+    sandbox.shutdown().await.unwrap();
+    let output = result.unwrap();
+    assert_eq!(output.code, 0);
+    assert_eq!(output.stdout, b"lo\n", "DNS alone enabled networking");
+}
+
+#[tokio::test]
+#[ignore = "requires the microsandbox runtime and hardware virtualization"]
 async fn real_microvm_publishes_tcp_with_no_egress_and_releases_port() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     std::fs::write(temp.path().join("index.html"), "published-port-ok").unwrap();
@@ -37,6 +147,7 @@ async fn real_microvm_publishes_tcp_with_no_egress_and_releases_port() {
         memory_mib: 512,
         vcpus: 1,
         network_allowlist: Vec::new(),
+        dns_nameservers: Vec::new(),
     };
     let sandbox = SandboxTurn::start(
         &config,
@@ -110,6 +221,7 @@ async fn real_microvm_forwards_both_directions() {
         memory_mib: 512,
         vcpus: 1,
         network_allowlist: Vec::new(),
+        dns_nameservers: Vec::new(),
     };
     // Keep the destination bound: reverse forwarding must not preflight
     // or attempt to bind this host service port.
@@ -234,6 +346,7 @@ async fn real_microvm_default_workspace_rejects_mutation() {
             memory_mib: 512,
             vcpus: 1,
             network_allowlist: Vec::new(),
+            dns_nameservers: Vec::new(),
         };
         let cwd = if context {
             temp.path().join("nested")
@@ -377,6 +490,7 @@ async fn real_microvm_persists_workspace_and_hides_lm_state() {
         memory_mib: 512,
         vcpus: 1,
         network_allowlist: Vec::new(),
+        dns_nameservers: Vec::new(),
     };
     let invocation_dir = temp.path().join("nested");
     std::fs::create_dir(&invocation_dir).unwrap();
@@ -513,6 +627,7 @@ async fn real_microvm_skill_snapshot_is_executable_and_read_only_with_write_enab
         memory_mib: 512,
         vcpus: 1,
         network_allowlist: vec![],
+        dns_nameservers: Vec::new(),
     };
     let sandbox = SandboxTurn::start_configured(SandboxStart {
         config: &config,
@@ -570,6 +685,7 @@ async fn real_microvm_enforces_bind_modes_and_keeps_workspace_readonly() {
         memory_mib: 512,
         vcpus: 1,
         network_allowlist: vec![],
+        dns_nameservers: Vec::new(),
     };
     let sandbox = SandboxTurn::start_configured(SandboxStart {
         config: &config,
@@ -682,6 +798,7 @@ async fn real_microvm_rejects_symlinked_bind_parents_before_mounting() {
         memory_mib: 512,
         vcpus: 1,
         network_allowlist: vec![],
+        dns_nameservers: Vec::new(),
     };
     for spec in [
         "../source:/mount-alias:ro",
@@ -737,6 +854,7 @@ async fn real_microvm_bash_log_is_guest_scratch_in_a_read_only_workspace() {
         memory_mib: 512,
         vcpus: 1,
         network_allowlist: Vec::new(),
+        dns_nameservers: Vec::new(),
     };
     let sandbox = SandboxTurn::start(&config, temp.path(), temp.path(), false, &[])
         .await
@@ -922,6 +1040,7 @@ async fn real_microvm_bash_log_refuses_redirect_into_writable_bind() {
         memory_mib: 512,
         vcpus: 1,
         network_allowlist: Vec::new(),
+        dns_nameservers: Vec::new(),
     };
     let sandbox = SandboxTurn::start_configured(SandboxStart {
         config: &config,

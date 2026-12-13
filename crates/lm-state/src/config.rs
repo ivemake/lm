@@ -1,7 +1,7 @@
 use std::{
     fmt,
     io::Write,
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
 };
 
@@ -76,6 +76,8 @@ const DEFAULT_SANDBOX_VCPUS: u8 = 1;
 const MIN_SANDBOX_MEMORY_MIB: u32 = 128;
 const MAX_SANDBOX_MEMORY_MIB: u32 = 32 * 1024;
 const MAX_SANDBOX_VCPUS: u8 = 32;
+const DNS_NAMESERVERS_KEY: &str = "sandbox.dns_nameservers";
+const DNS_NAMESERVERS_GLOBAL_ONLY: &str = "sandbox.dns_nameservers is global-only; use `lm config --global set` or edit the global config.toml";
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -88,6 +90,12 @@ pub struct SandboxConfig {
     pub vcpus: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network_allowlist: Option<Vec<String>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_dns_nameservers",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub dns_nameservers: Option<Vec<SocketAddr>>,
 }
 
 impl SandboxConfig {
@@ -96,6 +104,7 @@ impl SandboxConfig {
             && self.memory_mib.is_none()
             && self.vcpus.is_none()
             && self.network_allowlist.is_none()
+            && self.dns_nameservers.is_none()
     }
 
     fn validate(&self, path: &Path) -> Result<()> {
@@ -114,6 +123,11 @@ impl SandboxConfig {
         }
         if let Some(rules) = &self.network_allowlist {
             validate_network_allowlist(rules).map_err(invalid)?;
+        }
+        if let Some(nameservers) = &self.dns_nameservers
+            && let Some(address) = nameservers.iter().find(|address| address.port() == 0)
+        {
+            return Err(invalid(invalid_dns_nameserver(&address.to_string())));
         }
         Ok(())
     }
@@ -156,6 +170,7 @@ pub struct EffectiveSandboxConfig {
     pub memory_mib: u32,
     pub vcpus: u8,
     pub network_allowlist: Vec<String>,
+    pub dns_nameservers: Vec<SocketAddr>,
 }
 
 #[derive(Clone, Debug)]
@@ -241,6 +256,12 @@ fn read_config<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<
 fn load_scope(path: &Path, project: bool) -> Result<ConfigScope> {
     let config = if project {
         let project: ProjectConfig = read_config(path)?;
+        if project.sandbox.dns_nameservers.is_some() {
+            return Err(Error::InvalidSandboxConfig {
+                path: path.to_path_buf(),
+                message: DNS_NAMESERVERS_GLOBAL_ONLY.into(),
+            });
+        }
         Config {
             model: None,
             sandbox: project.sandbox,
@@ -316,6 +337,7 @@ pub fn effective(paths: &ConfigPaths, context: Option<&Context>) -> Result<Effec
                 .network_allowlist
                 .or(global.config.sandbox.network_allowlist)
                 .unwrap_or_default(),
+            dns_nameservers: global.config.sandbox.dns_nameservers.unwrap_or_default(),
         },
     })
 }
@@ -334,6 +356,9 @@ pub fn set_value(
         return save(&paths.global, &config);
     }
 
+    if key == DNS_NAMESERVERS_KEY {
+        return Err(Error::Message(DNS_NAMESERVERS_GLOBAL_ONLY.into()));
+    }
     let context = context.ok_or(Error::NoContext)?;
     if key == "model" {
         let path = context.local_config_path();
@@ -386,6 +411,7 @@ pub fn get(
         "sandbox.memory_mib" => Ok(config.sandbox.memory_mib.to_string()),
         "sandbox.vcpus" => Ok(config.sandbox.vcpus.to_string()),
         "sandbox.network_allowlist" => Ok(format_string_array(&config.sandbox.network_allowlist)),
+        DNS_NAMESERVERS_KEY => Ok(format_string_array(&config.sandbox.dns_nameservers)),
         _ => Err(unknown_key(key)),
     }
 }
@@ -401,6 +427,11 @@ fn value(config: &Config, key: &str) -> Result<Option<String>> {
             .network_allowlist
             .as_ref()
             .map(|rules| format_string_array(rules))),
+        DNS_NAMESERVERS_KEY => Ok(config
+            .sandbox
+            .dns_nameservers
+            .as_ref()
+            .map(|nameservers| format_string_array(nameservers))),
         _ => Err(unknown_key(key)),
     }
 }
@@ -434,9 +465,14 @@ pub fn set(config: &mut Config, key: &str, raw_value: &str) -> Result<()> {
             config.sandbox.vcpus = Some(vcpus);
         }
         "sandbox.network_allowlist" => {
-            let rules = parse_string_array(value)?;
+            let rules = parse_string_array(key, value, r#"["example.com:443"]"#)?;
             validate_network_allowlist(&rules).map_err(Error::Message)?;
             config.sandbox.network_allowlist = Some(rules);
+        }
+        DNS_NAMESERVERS_KEY => {
+            let addresses = parse_string_array(key, value, r#"["127.0.0.1:5353"]"#)?;
+            config.sandbox.dns_nameservers =
+                Some(parse_dns_nameservers(&addresses).map_err(Error::Message)?);
         }
         _ => return Err(unknown_key(key)),
     }
@@ -445,7 +481,7 @@ pub fn set(config: &mut Config, key: &str, raw_value: &str) -> Result<()> {
 
 fn unknown_key(key: &str) -> Error {
     Error::Message(format!(
-        "unknown configuration key {key:?}; expected `model`, `sandbox.image`, `sandbox.memory_mib`, `sandbox.vcpus`, or `sandbox.network_allowlist`"
+        "unknown configuration key {key:?}; expected `model`, `sandbox.image`, `sandbox.memory_mib`, `sandbox.vcpus`, `sandbox.network_allowlist`, or `{DNS_NAMESERVERS_KEY}`"
     ))
 }
 
@@ -491,20 +527,51 @@ struct StringArrayValue {
     value: Vec<String>,
 }
 
-fn parse_string_array(value: &str) -> Result<Vec<String>> {
+fn parse_string_array(key: &str, value: &str, example: &str) -> Result<Vec<String>> {
     let encoded = format!("value = {value}");
     toml::from_str::<StringArrayValue>(&encoded)
         .map(|parsed| parsed.value)
         .map_err(|_| {
-            Error::Message(
-                "sandbox.network_allowlist must be a TOML array of strings, for example `[\"example.com:443\"]`"
-                    .into(),
-            )
+            Error::Message(format!(
+                "{key} must be a TOML array of strings, for example `{example}`"
+            ))
         })
 }
 
-fn format_string_array(values: &[String]) -> String {
-    serde_json::to_string(values).expect("serializing strings cannot fail")
+fn format_string_array(values: &[impl Serialize]) -> String {
+    serde_json::to_string(values).expect("serializing config array cannot fail")
+}
+
+fn deserialize_dns_nameservers<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<SocketAddr>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let values = Vec::<String>::deserialize(deserializer)?;
+    parse_dns_nameservers(&values)
+        .map(Some)
+        .map_err(D::Error::custom)
+}
+
+fn invalid_dns_nameserver(value: &str) -> String {
+    format!(
+        "invalid {DNS_NAMESERVERS_KEY} entry {value:?}; expected an IPv4 or IPv6 address with optional port (1–65535); use brackets around IPv6 with a port"
+    )
+}
+
+fn parse_dns_nameservers(values: &[String]) -> std::result::Result<Vec<SocketAddr>, String> {
+    values
+        .iter()
+        .map(|value| {
+            value
+                .parse::<SocketAddr>()
+                .or_else(|_| value.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 53)))
+                .ok()
+                .filter(|address| address.port() != 0)
+                .ok_or_else(|| invalid_dns_nameserver(value))
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -802,6 +869,7 @@ mod tests {
                 memory_mib: 2048,
                 vcpus: 2,
                 network_allowlist: Vec::new(),
+                dns_nameservers: Vec::new(),
             }
         );
     }
@@ -956,6 +1024,76 @@ mod tests {
             set(&mut config, &key, raw).unwrap();
             assert_eq!(value(&config, &key).unwrap(), value(&saved, &key).unwrap());
         }
+    }
+
+    #[test]
+    fn dns_nameserver_addresses_preserve_order_and_default_to_port_53() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = ConfigPaths {
+            global: temp.path().join("config.toml"),
+        };
+        let raw = r#"["127.0.0.1:5353", "192.0.2.53", "::1", "[2001:db8::53]:5353"]"#;
+        std::fs::write(
+            &paths.global,
+            format!("[sandbox]\ndns_nameservers = {raw}\n"),
+        )
+        .unwrap();
+        let expected = [
+            "127.0.0.1:5353",
+            "192.0.2.53:53",
+            "[::1]:53",
+            "[2001:db8::53]:5353",
+        ]
+        .map(|address| address.parse::<SocketAddr>().unwrap());
+        assert_eq!(
+            effective(&paths, None).unwrap().sandbox.dns_nameservers,
+            expected
+        );
+
+        set_value(&paths, None, true, DNS_NAMESERVERS_KEY, raw).unwrap();
+        assert_eq!(
+            load(&paths.global)
+                .unwrap()
+                .sandbox
+                .dns_nameservers
+                .unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn invalid_dns_nameservers_are_rejected_in_files_and_cli() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.toml");
+        for entry in [
+            "dns.example:5353",
+            "999.0.0.1",
+            "127.0.0.1:0",
+            "[::1]:65536",
+            "::1:65536",
+            "",
+        ] {
+            let raw = format!(r#"["{entry}"]"#);
+            std::fs::write(&path, format!("[sandbox]\ndns_nameservers = {raw}\n")).unwrap();
+            let error = load(&path).unwrap_err();
+            assert!(
+                matches!(&error, Error::InvalidConfig { path: reported, .. } if reported == &path)
+            );
+            assert!(error.to_string().contains(DNS_NAMESERVERS_KEY), "{error}");
+
+            let mut config = Config::default();
+            let error = set(&mut config, DNS_NAMESERVERS_KEY, &raw)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(DNS_NAMESERVERS_KEY), "{error}");
+            assert!(config.sandbox.is_empty());
+        }
+        let error = set(&mut Config::default(), DNS_NAMESERVERS_KEY, "[53]").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("sandbox.dns_nameservers must be a TOML array of strings")
+        );
     }
 
     #[test]
