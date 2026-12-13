@@ -1,162 +1,73 @@
 use super::*;
 use crate::context;
+use rig::message::{AssistantContent, AssistantMessage, CallId, ToolCall, ToolFunction, ToolName};
 
-#[tokio::test]
-async fn stores_deduplicates_across_sessions_and_rehydrates_attachments() {
-    use rig::message::{DocumentSourceKind, UserContent};
-    use std::os::unix::fs::PermissionsExt;
+async fn session(root: &Path) -> Session {
+    create_current(&context::initialize(root).unwrap(), &Cancellation::new())
+        .await
+        .unwrap()
+}
 
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
-    let context = context::initialize(temp.path()).unwrap();
-    let source = temp.path().join("image.PNG");
-    std::fs::write(&source, b"not actually an image, but exact binary bytes").unwrap();
-    let attachment = PreparedAttachment::read(&source).unwrap();
-    let cancellation = Cancellation::new();
-    let first_session = create_current(&context, &cancellation).await.unwrap();
-    let first_guard = first_session.lock_exclusive(&cancellation).await.unwrap();
+async fn start(
+    session: &Session,
+    attachments: &[PreparedAttachment],
+) -> (SessionWriter, Vec<Message>) {
+    session
+        .lock_exclusive(&Cancellation::new())
+        .await
+        .unwrap()
+        .start(
+            "hello".into(),
+            "openrouter".into(),
+            "anthropic/test-model".into(),
+            attachments,
+        )
+        .unwrap()
+}
 
-    let first = first_guard
-        .store_attachments(std::slice::from_ref(&attachment))
-        .unwrap();
-    let stored_path = context.lm_dir.join(&first[0].path);
-    let modified = std::fs::metadata(&stored_path).unwrap().modified().unwrap();
-    assert!(!first_session.dir.join("attachments").exists());
-    assert_eq!(std::fs::read(&stored_path).unwrap(), attachment.bytes);
-    assert_eq!(
-        std::fs::metadata(stored_path.parent().unwrap())
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o700
-    );
-    assert_eq!(
-        std::fs::metadata(&stored_path)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
+async fn read(session: &Session) -> SessionReadGuard {
+    session.lock_shared(&Cancellation::new()).await.unwrap()
+}
 
-    first_guard
-        .append(Turn {
-            started_at: now(),
-            completed_at: now(),
-            provider: "openai".into(),
-            model: "test-model".into(),
-            prompt: "describe it".into(),
-            attachments: first.clone(),
+fn completed() -> Event {
+    Event::InvocationEnded {
+        status: InvocationEnd::Completed {
             response: "done".into(),
-            messages: StoredHistory::encode(vec![rig::completion::Message::user("describe it")])
-                .unwrap(),
-        })
-        .unwrap();
-    let decoded = first_guard.history().unwrap();
-    let rig::completion::Message::User { content } = &decoded[0] else {
-        panic!("expected user message")
-    };
-    assert!(matches!(&content[0], UserContent::Text(text) if text.text == "describe it"));
-    assert!(matches!(
-        &content[1],
-        UserContent::Image(image)
-            if matches!(&image.data, DocumentSourceKind::Base64(value) if value == "bm90IGFjdHVhbGx5IGFuIGltYWdlLCBidXQgZXhhY3QgYmluYXJ5IGJ5dGVz")
-    ));
-    drop(first_guard);
-
-    let second_session = create_current(&context, &cancellation).await.unwrap();
-    let second_guard = second_session.lock_exclusive(&cancellation).await.unwrap();
-    let second = second_guard
-        .store_attachments(std::slice::from_ref(&attachment))
-        .unwrap();
-    assert_eq!(first, second);
-    assert_eq!(
-        std::fs::metadata(&stored_path).unwrap().modified().unwrap(),
-        modified
-    );
-    assert!(!second_session.dir.join("attachments").exists());
-    assert_eq!(
-        std::fs::read_dir(context.attachments_dir())
-            .unwrap()
-            .count(),
-        1
-    );
-
-    let log = std::fs::read_to_string(&first_session.log_path).unwrap();
-    assert!(log.contains("attachments/"));
-    assert!(!log.contains("bm90IGFjdHVhbGx5"));
-}
-
-#[test]
-fn attachment_validation_rejects_missing_and_unsupported_extensions() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
-    for name in ["no-extension", "notes.txt"] {
-        let path = temp.path().join(name);
-        std::fs::write(&path, b"contents").unwrap();
-        assert!(PreparedAttachment::read(&path).is_err());
+        },
     }
 }
 
-#[tokio::test]
-async fn creates_long_current_session_id() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
-    let context = context::initialize(temp.path()).unwrap();
-    let session = create_current(&context, &Cancellation::new())
-        .await
-        .unwrap();
-    assert_eq!(session.id.len(), 36);
-    assert_eq!(current(&context).unwrap().unwrap().id, session.id);
-    assert!(session.log_path.is_file());
-}
-
-#[tokio::test]
-async fn appends_and_roundtrips_a_complete_turn() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
-    let context = context::initialize(temp.path()).unwrap();
-    let session = create_current(&context, &Cancellation::new())
-        .await
-        .unwrap();
-    let guard = session.lock_exclusive(&Cancellation::new()).await.unwrap();
-    guard
-        .append(Turn {
-            started_at: now(),
-            completed_at: now(),
-            provider: "openrouter".into(),
-            model: "anthropic/test-model".into(),
-            prompt: "hello".into(),
-            attachments: Vec::new(),
-            response: "world".into(),
-            messages: StoredHistory::from_values(vec![serde_json::json!({"role": "user"})]),
-        })
-        .unwrap();
-
-    let loaded = guard.load().unwrap();
-    assert_eq!(loaded.turns.len(), 1);
-    assert_eq!(loaded.turns[0].provider, "openrouter");
-    assert_eq!(loaded.turns[0].response, "world");
-    assert_eq!(loaded.turns[0].messages.values()[0]["role"], "user");
-
-    let encoded = std::fs::read_to_string(&session.log_path).unwrap();
-    let turn: serde_json::Value = serde_json::from_str(encoded.lines().nth(1).unwrap()).unwrap();
-    assert_eq!(turn["provider"], "openrouter");
-    assert_eq!(turn["model"], "anthropic/test-model");
-}
-
-fn next_turn() -> Turn {
-    Turn {
-        started_at: now(),
-        completed_at: now(),
-        provider: "codex".into(),
-        model: "test-model".into(),
-        prompt: "next".into(),
-        attachments: Vec::new(),
-        response: "done".into(),
-        messages: StoredHistory::encode(vec![rig::completion::Message::user("next")]).unwrap(),
+fn intent(id: u64, name: &str) -> Event {
+    Event::ToolIntent {
+        dispatch_id: id,
+        step: 1,
+        call_id: id.to_string(),
+        name: name.into(),
+        args: serde_json::json!({}),
     }
+}
+
+fn outcome(id: u64) -> Event {
+    Event::ToolOutcome {
+        dispatch_id: id,
+        outcome: ToolOutcome::Success,
+    }
+}
+
+fn calls(ids: &[&str]) -> Message {
+    Message::Assistant(AssistantMessage::new(
+        ids.iter()
+            .map(|id| {
+                AssistantContent::ToolCall(ToolCall::from_wire(
+                    *id,
+                    ToolFunction::new(ToolName::new("read").unwrap(), serde_json::json!({})),
+                ))
+            })
+            .collect(),
+    ))
 }
 
 fn read_result(id: &str, content: Vec<ToolResultContent>) -> UserContent {
-    use rig::message::{CallId, ToolName};
     UserContent::tool_result(
         CallId::from_wire(id),
         ToolName::new("read").unwrap(),
@@ -165,167 +76,440 @@ fn read_result(id: &str, content: Vec<ToolResultContent>) -> UserContent {
 }
 
 #[tokio::test]
-async fn stores_and_restores_two_images_in_their_original_tool_results() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
-    let context = context::initialize(temp.path()).unwrap();
-    let cancel = Cancellation::new();
-    let session = create_current(&context, &cancel).await.unwrap();
-    let guard = session.lock_exclusive(&cancel).await.unwrap();
-    let expected = vec![Message::User {
-        content: [("first", "aGVsbG8="), ("second", "d29ybGQ=")]
-            .into_iter()
-            .map(|(id, data)| {
-                read_result(
-                    id,
-                    vec![
-                        ToolResultContent::json(serde_json::json!({"source": id})),
-                        ToolResultContent::image_base64(data, Some(ImageMediaType::PNG), None),
-                    ],
-                )
-            })
-            .collect(),
-    }];
-    guard
-        .append(Turn {
-            messages: guard.store_messages(expected.clone()).unwrap(),
-            ..next_turn()
-        })
-        .unwrap();
-    let log = std::fs::read_to_string(&session.log_path).unwrap();
-    assert_eq!(log.matches(TOOL_IMAGE_MARKER).count(), 2);
-    assert!(!log.contains("aGVsbG8=") && !log.contains("d29ybGQ="));
-    assert_eq!(guard.history().unwrap(), expected);
-}
-
-fn replay_error(content: Vec<ToolResultContent>) -> Error {
+async fn appends_without_replacing_the_log_and_recovers_torn_tail() {
+    use std::os::unix::fs::MetadataExt;
     let temp = tempfile::tempdir().unwrap();
-    let turn = Turn {
-        messages: StoredHistory::encode(vec![Message::User {
-            content: vec![read_result("call", content)],
-        }])
-        .unwrap(),
-        ..next_turn()
-    };
-    session_history(temp.path(), temp.path(), &[turn]).unwrap_err()
-}
-
-#[test]
-fn replay_rejects_inline_tool_images() {
-    let image = ToolResultContent::image_base64("aGVsbG8=", Some(ImageMediaType::PNG), None);
-    assert!(
-        matches!(replay_error(vec![image]), Error::InvalidSession { message, .. } if message.contains("inline tool image"))
+    let session = session(temp.path()).await;
+    let file = File::open(&session.log_path).unwrap();
+    let inode = file.metadata().unwrap().ino();
+    let (mut writer, history) = start(&session, &[]).await;
+    assert!(history.is_empty());
+    writer
+        .record_checkpoint([&Message::assistant("done")])
+        .unwrap();
+    writer.append([completed()]).unwrap();
+    drop(writer);
+    let accepted = std::fs::read(&session.log_path).unwrap();
+    let mut torn = accepted.clone();
+    torn.extend(b"{\"type\":\"message_\xf0\x9f");
+    std::fs::write(&session.log_path, &torn).unwrap();
+    assert_eq!(
+        read(&session).await.history().unwrap(),
+        [Message::user("hello"), Message::assistant("done")]
     );
-}
-
-#[test]
-fn replay_rejects_malformed_tool_image_references() {
-    let block = ToolResultContent::json(serde_json::json!({"$lm": TOOL_IMAGE_MARKER}));
-    assert!(
-        matches!(replay_error(vec![block]), Error::InvalidSession { message, .. } if message.contains("invalid tool image reference"))
+    assert_eq!(std::fs::read(&session.log_path).unwrap(), torn);
+    let (mut writer, _) = start(&session, &[]).await;
+    writer.append([completed()]).unwrap();
+    drop(writer);
+    assert_eq!(std::fs::metadata(&session.log_path).unwrap().ino(), inode);
+    let after = std::fs::read(&session.log_path).unwrap();
+    assert!(after.starts_with(&accepted));
+    assert!(!after.starts_with(&torn));
+    let log = read(&session).await.load().unwrap();
+    assert_eq!(
+        log.invocations.iter().map(|inv| inv.id).collect::<Vec<_>>(),
+        [1, 2]
     );
+    assert_eq!(log.invocations[0].model, "anthropic/test-model");
 }
 
-#[test]
-fn replay_checks_image_limits_before_opening_files() {
-    let placeholder = |size| {
-        let reference = AttachmentRef {
-            path: "unused".into(),
-            media_type: "image/png".into(),
-            size,
-            blake3: String::new(),
-        };
-        ToolResultContent::json(
-            serde_json::json!({"$lm": TOOL_IMAGE_MARKER, "attachment": reference}),
-        )
+#[tokio::test]
+async fn torn_checkpoint_drops_the_whole_batch_but_keeps_tool_outcomes() {
+    let temp = tempfile::tempdir().unwrap();
+    let session = session(temp.path()).await;
+    let (mut writer, _) = start(&session, &[]).await;
+    let closed = [
+        calls(&["a"]),
+        Message::tool_result(
+            CallId::from_wire("a"),
+            ToolName::new("read").unwrap(),
+            "known result",
+        ),
+    ];
+    writer.append([intent(1, "read"), outcome(1)]).unwrap();
+    writer.record_checkpoint(&closed).unwrap();
+    writer.append([intent(2, "read"), outcome(2)]).unwrap();
+    let prefix = std::fs::read(&session.log_path).unwrap();
+    let batch = [
+        calls(&["b"]),
+        Message::tool_result(
+            CallId::from_wire("b"),
+            ToolName::new("read").unwrap(),
+            "result from second batch",
+        ),
+    ];
+    writer.record_checkpoint(&batch).unwrap();
+    drop(writer);
+
+    let mut torn = std::fs::read(&session.log_path).unwrap();
+    assert_eq!(torn.pop(), Some(b'\n'));
+    assert!(!torn[prefix.len()..].contains(&b'\n'));
+    std::fs::write(&session.log_path, &torn).unwrap();
+
+    let guard = read(&session).await;
+    let log = guard.load().unwrap();
+    assert_eq!(
+        log.invocations[0].status(),
+        "interrupted; 2 tools succeeded"
+    );
+    assert!(log.invocations[0].end.is_none());
+    let history = guard.history().unwrap();
+    assert_eq!(history[0], Message::user("hello"));
+    assert_eq!(history[1..3], closed);
+    let [.., Message::System { content }] = history.as_slice() else {
+        panic!("missing interruption context")
     };
-    let limit = MAX_READ_IMAGE_BYTES as u64;
-    for blocks in [vec![placeholder(limit + 1)], vec![placeholder(limit); 4]] {
+    assert!(content.contains("Tool \"read\": succeeded"));
+    assert!(content.contains("Inspect its current state"));
+    assert_eq!(history.len(), 4);
+    drop(guard);
+
+    assert_eq!(std::fs::read(&session.log_path).unwrap(), torn);
+    let (next, replayed) = start(&session, &[]).await;
+    assert_eq!(replayed, history);
+    drop(next);
+    let repaired = std::fs::read(&session.log_path).unwrap();
+    assert!(repaired.starts_with(&prefix) && !repaired.starts_with(&torn));
+    let log = read(&session).await.load().unwrap();
+    assert!(matches!(
+        log.invocations[0].end,
+        Some(InvocationEnd::Interrupted)
+    ));
+    assert_eq!(log.invocations[1].id, 2);
+}
+
+#[tokio::test]
+async fn invalid_records_and_old_versions_are_never_repaired() {
+    let temp = tempfile::tempdir().unwrap();
+    let session = session(temp.path()).await;
+    let header = std::fs::read_to_string(&session.log_path).unwrap();
+    let attempt = serde_json::json!({
+        "type": "invocation_started", "seq": 1, "invocation": 1,
+        "at": now(), "prompt": "test", "provider": "openai", "model": "test-model",
+    });
+    for (contents, expected) in [
+        (
+            header.replacen("\"version\":7", "\"version\":6", 1),
+            "lm --new",
+        ),
+        (format!("{header}{{\n{attempt}\n"), "line 2"),
+        (
+            format!("{header}{attempt}\n{attempt}\n"),
+            "nonconsecutive sequence",
+        ),
+        (
+            format!(
+                "{header}{attempt}\n{}\n",
+                serde_json::json!({
+                    "type": "tool_outcome", "seq": 2, "invocation": 1, "at": now(),
+                    "dispatch_id": 9, "outcome": "success",
+                })
+            ),
+            "no matching pending intent",
+        ),
+        (
+            format!(
+                "{header}{attempt}\n{}\n",
+                serde_json::json!({
+                    "type": "invocation_ended", "seq": 2, "invocation": 1, "at": now(),
+                    "status": "failed", "category": "model_or_agent", "accepted_checkpoints": 1,
+                })
+            ),
+            "accepted checkpoint count exceeds committed history",
+        ),
+    ] {
+        std::fs::write(&session.log_path, &contents).unwrap();
+        let error = read(&session).await.load().unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+        let guard = session.lock_exclusive(&Cancellation::new()).await.unwrap();
         assert!(
-            matches!(replay_error(blocks), Error::InvalidSession { message, .. } if message.contains("size limit"))
+            guard
+                .start("next".into(), "p".into(), "m".into(), &[])
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&session.log_path).unwrap(),
+            contents
         );
     }
 }
 
-#[test]
-fn tool_image_limit_does_not_apply_to_prompt_attachments() {
+#[tokio::test]
+async fn a_semantically_invalid_record_prevents_tail_repair_and_settlement() {
     let temp = tempfile::tempdir().unwrap();
-    let dir = temp.path().join("attachments");
-    let size = MAX_READ_IMAGE_BYTES + 1;
-    let attachment = PreparedAttachment::from_bytes(AttachmentFormat::Png, vec![0; size]);
-    let turn = Turn {
-        attachments: vec![store_attachment(&dir, &attachment).unwrap()],
-        ..next_turn()
-    };
-    let history = session_history(temp.path(), &dir, &[turn]).unwrap();
-    let image = history[0].images().next().unwrap();
+    let session = session(temp.path()).await;
+    let (writer, _) = start(&session, &[]).await;
+    drop(writer);
+    let appended = serde_json::json!({
+        "seq": 2, "invocation": 1, "at": now(),
+        "type": "checkpoint", "messages": [{ "data": null }],
+    });
+    let mut damaged = std::fs::read(&session.log_path).unwrap();
+    damaged.extend_from_slice(format!("{appended}\n{{\"torn").as_bytes());
+    std::fs::write(&session.log_path, &damaged).unwrap();
+    let guard = session.lock_exclusive(&Cancellation::new()).await.unwrap();
+    let error = guard
+        .start("next".into(), "p".into(), "m".into(), &[])
+        .err()
+        .expect("invalid message should prevent acceptance");
+    assert!(matches!(error, Error::InvalidSession { .. }));
     assert!(
-        matches!(&image.data, DocumentSourceKind::Base64(data) if data.len() == size.div_ceil(3) * 4)
+        error
+            .to_string()
+            .contains("invocation 1: agent failed: decode session message")
+    );
+    assert_eq!(std::fs::read(&session.log_path).unwrap(), damaged);
+}
+
+fn impossible_tool_histories() -> [(Vec<Message>, &'static str); 5] {
+    let orphan = || {
+        Message::tool_result(
+            CallId::from_wire("orphan"),
+            ToolName::new("read").unwrap(),
+            "no corresponding call",
+        )
+    };
+    [
+        (vec![calls(&["unanswered"])], "has no result"),
+        (vec![orphan()], "answers no call"),
+        (vec![calls(&["unanswered"]), orphan()], "answers no call"),
+        (
+            vec![calls(&["unanswered"]), Message::user("later prompt")],
+            "has no result",
+        ),
+        (
+            vec![Message::assistant("first"), Message::assistant("second")],
+            "consecutive assistant messages",
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn writer_rejects_impossible_tool_history_without_writing_the_batch() {
+    for (messages, expected) in impossible_tool_histories() {
+        let temp = tempfile::tempdir().unwrap();
+        let session = session(temp.path()).await;
+        let (mut writer, _) = start(&session, &[]).await;
+        let original = std::fs::read(&session.log_path).unwrap();
+        let error = writer.record_checkpoint(&messages).unwrap_err();
+        assert!(matches!(error, Error::InvalidSession { .. }));
+        assert!(error.to_string().contains(expected), "{error}");
+        assert_eq!(std::fs::read(&session.log_path).unwrap(), original);
+    }
+}
+
+#[tokio::test]
+async fn recovery_rejects_impossible_tool_history_without_touching_the_log() {
+    for (messages, expected) in impossible_tool_histories() {
+        let temp = tempfile::tempdir().unwrap();
+        let session = session(temp.path()).await;
+        let (writer, _) = start(&session, &[]).await;
+        drop(writer);
+        // Bypass append validation to simulate an already-corrupt log.
+        let mut original = std::fs::read(&session.log_path).unwrap();
+        let messages: Vec<_> = messages
+            .iter()
+            .map(|message| serde_json::json!({"data": message}))
+            .collect();
+        let record = serde_json::json!({
+            "type": "checkpoint", "seq": 2, "invocation": 1, "at": now(), "messages": messages,
+        });
+        writeln!(original, "{record}").unwrap();
+        original.extend_from_slice(b"{\"torn");
+        std::fs::write(&session.log_path, &original).unwrap();
+
+        let guard = session.lock_exclusive(&Cancellation::new()).await.unwrap();
+        let error = guard
+            .start("next".into(), "p".into(), "m".into(), &[])
+            .err()
+            .expect("impossible history must not be repaired");
+        assert!(matches!(error, Error::InvalidSession { .. }));
+        assert!(error.to_string().contains(expected), "{error}");
+        assert_eq!(std::fs::read(&session.log_path).unwrap(), original);
+    }
+}
+
+#[tokio::test]
+async fn replay_omits_failed_first_exchange_but_keeps_tool_warning_and_accepted_batches() {
+    let temp = tempfile::tempdir().unwrap();
+    let session = session(temp.path()).await;
+    let (mut writer, _) = start(&session, &[]).await;
+    writer.append([intent(1, "edit")]).unwrap();
+    writer.fail(FailureCategory::ModelOrAgent).unwrap();
+    drop(writer);
+
+    let (mut writer, history) = start(&session, &[]).await;
+    let [Message::System { content }] = history.as_slice() else {
+        panic!("the first invocation has no complete exchange: {history:?}");
+    };
+    assert!(content.contains("Previous invocation 1 was failed"));
+    assert!(content.contains("Tool \"edit\": outcome unknown"));
+    let closed = [
+        calls(&["read-1"]),
+        Message::tool_result(
+            CallId::from_wire("read-1"),
+            ToolName::new("read").unwrap(),
+            "saved result",
+        ),
+    ];
+    writer.append([intent(1, "read"), outcome(1)]).unwrap();
+    writer.record_checkpoint(&closed).unwrap();
+    writer.mark_checkpoint_accepted().unwrap();
+    writer.fail(FailureCategory::ModelOrAgent).unwrap();
+    drop(writer);
+
+    let guard = read(&session).await;
+    let history = guard.history().unwrap();
+    assert_eq!(history[1], Message::user("hello"));
+    assert_eq!(history[2..4], closed);
+    assert!(
+        matches!(&history[4], Message::System { content } if content.contains("Previous invocation 2 was failed"))
+    );
+    assert!(pairing::validate(&history).is_ok());
+}
+
+#[tokio::test]
+async fn log_must_be_a_real_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let session = session(temp.path()).await;
+    let target = temp.path().join("target");
+    std::fs::rename(&session.log_path, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &session.log_path).unwrap();
+    assert!(read(&session).await.load().is_err());
+    let guard = session.lock_exclusive(&Cancellation::new()).await.unwrap();
+    assert!(
+        guard
+            .start("next".into(), "p".into(), "m".into(), &[])
+            .is_err()
     );
 }
 
-#[test]
-fn rejects_a_stored_file_that_outgrew_its_reference() {
+#[tokio::test]
+async fn deduplicates_and_rehydrates_prompt_attachments() {
+    use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
-    let dir = temp.path().join("attachments");
+    let first = session(temp.path()).await;
+    let data = b"exact binary bytes".to_vec();
+    let image = PreparedAttachment::from_bytes(AttachmentFormat::Png, data.clone());
+    let (mut writer, _) = start(&first, std::slice::from_ref(&image)).await;
+    writer.append([completed()]).unwrap();
+    drop(writer);
+    let second = session(temp.path()).await;
+    let (mut writer, _) = start(&second, std::slice::from_ref(&image)).await;
+    writer.append([completed()]).unwrap();
+    drop(writer);
+    let log = read(&first).await.load().unwrap();
+    let attachments = &log.invocations[0].attachments;
+    let blob = temp.path().join(".lm").join(&attachments[0].path);
+    assert_eq!(std::fs::read(&blob).unwrap(), data);
+    assert_eq!(
+        std::fs::metadata(&blob).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::metadata(&first.dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(&first.log_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::read_dir(&second.attachments_dir).unwrap().count(),
+        1
+    );
+    assert_eq!(
+        read(&second).await.load().unwrap().invocations[0].attachments,
+        *attachments
+    );
+    let expected = Message::User {
+        content: vec![UserContent::text("hello"), image.user_content()],
+    };
+    assert_eq!(read(&first).await.history().unwrap(), [expected]);
+}
+
+#[tokio::test]
+async fn restores_tool_images_in_place_without_interpreting_tool_json() {
+    let temp = tempfile::tempdir().unwrap();
+    let session = session(temp.path()).await;
+    let (mut writer, _) = start(&session, &[]).await;
+    let expected = [
+        calls(&["first", "second"]),
+        Message::User {
+            content: [("first", "aGVsbG8="), ("second", "d29ybGQ=")]
+                .into_iter()
+                .map(|(id, data)| {
+                    read_result(
+                        id,
+                        vec![
+                            ToolResultContent::json(
+                                serde_json::json!({"$lm": "stored_tool_image", "source": id}),
+                            ),
+                            ToolResultContent::image_base64(data, Some(ImageMediaType::PNG), None),
+                        ],
+                    )
+                })
+                .collect(),
+        },
+    ];
+    writer.record_checkpoint(&expected).unwrap();
+    writer.append([completed()]).unwrap();
+    drop(writer);
+    let log = std::fs::read_to_string(&session.log_path).unwrap();
+    assert!(!log.contains("aGVsbG8=") && !log.contains("d29ybGQ="));
+    assert_eq!(read(&session).await.history().unwrap()[1..], expected);
+}
+
+#[tokio::test]
+async fn tool_image_budget_is_cumulative_per_invocation() {
+    let temp = tempfile::tempdir().unwrap();
+    let session = session(temp.path()).await;
+    let mut remaining = MAX_READ_IMAGES_BYTES as u64;
+    let limit = MAX_READ_IMAGE_BYTES as u64;
+    assert!(take_image_budget(&session, limit + 1, &mut remaining).is_err());
+    for _ in 0..3 {
+        assert!(take_image_budget(&session, limit, &mut remaining).is_ok());
+    }
+    assert!(take_image_budget(&session, limit, &mut remaining).is_err());
+}
+
+#[test]
+fn attachment_validation_rejects_missing_and_unsupported_extensions() {
+    let temp = tempfile::tempdir().unwrap();
+    for name in ["no-extension", "notes.txt"] {
+        let path = temp.path().join(name);
+        std::fs::write(&path, b"contents").unwrap();
+        assert!(PreparedAttachment::read(&path).is_err());
+    }
+}
+
+#[tokio::test]
+async fn rejects_a_stored_file_that_outgrew_its_reference() {
+    let temp = tempfile::tempdir().unwrap();
+    let session = session(temp.path()).await;
+    let dir = &session.attachments_dir;
     let image = PreparedAttachment::from_bytes(AttachmentFormat::Jpeg, vec![0xff, 0xd8, 0xff]);
-    let reference = store_attachment(&dir, &image).unwrap();
+    let reference = store_attachment(dir, &image).unwrap();
     assert!(reference.path.ends_with(".jpeg"));
-    let path = temp.path().join(&reference.path);
+    let path = dir.parent().unwrap().join(&reference.path);
     OpenOptions::new()
         .write(true)
         .open(path)
         .unwrap()
         .set_len(MAX_READ_IMAGE_BYTES as u64 + 1)
         .unwrap();
-    let error = load_attachment(temp.path(), &dir, &reference).unwrap_err();
+    let error = load_attachment(
+        &session,
+        &reference,
+        attachment_format(&session, &reference).unwrap(),
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("logged size"));
-    assert!(store_attachment(&dir, &image).is_err());
-}
-
-#[tokio::test]
-async fn supports_current_and_previous_session_schemas() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
-    let context = context::initialize(temp.path()).unwrap();
-    let cancellation = Cancellation::new();
-    let session = create_current(&context, &cancellation).await.unwrap();
-    let guard = session.lock_exclusive(&cancellation).await.unwrap();
-
-    guard.append(next_turn()).unwrap();
-    let mut current = std::fs::read_to_string(&session.log_path).unwrap();
-    assert!(current.contains(&format!("\"version\":{SCHEMA_VERSION}")));
-    assert_eq!(guard.load().unwrap().turns.len(), 1);
-
-    let previous = current.replacen(
-        &format!("\"version\":{SCHEMA_VERSION}"),
-        &format!("\"version\":{PREVIOUS_SCHEMA_VERSION}"),
-        1,
-    );
-    std::fs::write(&session.log_path, previous).unwrap();
-    assert_eq!(guard.load().unwrap().turns.len(), 1);
-    guard.append(next_turn()).unwrap();
-    current = std::fs::read_to_string(&session.log_path).unwrap();
-    assert!(current.contains(&format!("\"version\":{SCHEMA_VERSION}")));
-
-    for version in [1, 2, 3, 4, 999] {
-        let unsupported = current.replacen(
-            &format!("\"version\":{SCHEMA_VERSION}"),
-            &format!("\"version\":{version}"),
-            1,
-        );
-        std::fs::write(&session.log_path, &unsupported).unwrap();
-        let error = guard.load().unwrap_err();
-        assert!(matches!(error, Error::InvalidSession { .. }));
-        assert!(
-            error
-                .to_string()
-                .contains(&format!("unsupported schema version {version}"))
-        );
-        assert!(guard.append(next_turn()).is_err());
-        assert_eq!(
-            std::fs::read_to_string(&session.log_path).unwrap(),
-            unsupported
-        );
-    }
+    assert!(store_attachment(dir, &image).is_err());
 }
 
 #[tokio::test]
@@ -358,29 +542,6 @@ async fn listing_and_switching_cancel_while_waiting_for_session_lock() {
 }
 
 #[tokio::test]
-async fn summaries_ignore_unrelated_entries_and_reject_bad_timestamps() {
-    let temp = tempfile::tempdir_in("/tmp").unwrap();
-    let context = context::initialize(temp.path()).unwrap();
-    let cancellation = Cancellation::new();
-    std::fs::write(context.sessions_dir().join("notes"), "ignored").unwrap();
-    let session = create_current(&context, &cancellation).await.unwrap();
-    assert_eq!(list(&context, &cancellation).await.unwrap().len(), 1);
-    save_log(
-        &session.log_path,
-        SessionLog {
-            id: session.id.clone(),
-            created_at: "invalid".into(),
-            turns: Vec::new(),
-        },
-    )
-    .unwrap();
-    assert!(matches!(
-        list(&context, &cancellation).await,
-        Err(Error::InvalidSession { .. })
-    ));
-}
-
-#[tokio::test]
 async fn contended_lock_can_be_cancelled() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let context = context::initialize(temp.path()).unwrap();
@@ -400,4 +561,90 @@ async fn contended_lock_can_be_cancelled() {
         .err()
         .expect("cancelled lock should fail");
     assert!(matches!(error, Error::Interrupted));
+}
+
+#[tokio::test]
+async fn recovers_after_killing_a_writer_at_durable_boundaries() {
+    use std::{process::Stdio, time::Duration};
+
+    const ROOT: &str = "LM_TEST_WAL_CRASH_ROOT";
+    const BOUNDARY: &str = "LM_TEST_WAL_CRASH_BOUNDARY";
+    if let Some(root) = std::env::var_os(ROOT) {
+        let root = PathBuf::from(root);
+        let boundary = std::env::var(BOUNDARY).unwrap();
+        let (mut writer, _) =
+            start(&current(&Context::at(root.clone())).unwrap().unwrap(), &[]).await;
+        if boundary != "prompt" {
+            writer.append([intent(1, "edit")]).unwrap();
+        }
+        if matches!(boundary.as_str(), "outcome" | "complete") {
+            std::fs::write(root.join("edit.txt"), "changed").unwrap();
+            writer.append([outcome(1)]).unwrap();
+        }
+        if boundary == "complete" {
+            writer
+                .record_checkpoint([&Message::assistant("done")])
+                .unwrap();
+            writer.append([completed()]).unwrap();
+        }
+        // Don't release the lock, close the invocation, or run destructors.
+        std::fs::write(root.join("ready"), "").unwrap();
+        std::future::pending::<()>().await;
+        drop(writer);
+        return;
+    }
+
+    for (boundary, tools, complete) in [
+        ("prompt", &[][..], false),
+        ("intent", &[("edit", None)][..], false),
+        (
+            "outcome",
+            &[("edit", Some(ToolOutcome::Success))][..],
+            false,
+        ),
+        (
+            "complete",
+            &[("edit", Some(ToolOutcome::Success))][..],
+            true,
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let session = session(root).await;
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "session::tests::recovers_after_killing_a_writer_at_durable_boundaries",
+            ])
+            .env(ROOT, root)
+            .env(BOUNDARY, boundary)
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !root.join("ready").exists() {
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "writer exited before {boundary}"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        child.kill().await.unwrap();
+        let log = read(&session).await.load().unwrap();
+        let inv = &log.invocations[0];
+        assert_eq!(inv.tools().collect::<Vec<_>>(), tools);
+        assert_eq!(inv.response().is_some(), complete);
+        let (writer, history) = start(&session, &[]).await;
+        assert_eq!(history[0], Message::user("hello"));
+        drop(writer);
+        assert_eq!(
+            root.join("edit.txt").exists(),
+            matches!(boundary, "outcome" | "complete")
+        );
+        assert_eq!(read(&session).await.load().unwrap().invocations[1].id, 2);
+    }
 }

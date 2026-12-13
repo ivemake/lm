@@ -4,9 +4,6 @@ use serde_json::Value;
 
 use lm_core::error::{Error, Result};
 
-pub(crate) const SCHEMA_VERSION: u32 = 6;
-pub(crate) const PREVIOUS_SCHEMA_VERSION: u32 = 5;
-
 /// Report non-null values that decoding and re-encoding failed to preserve.
 /// Rig intentionally tolerates unknown fields, but persisted history must not
 /// silently discard provider state needed for a later request.
@@ -55,58 +52,29 @@ fn keys_lost_in_round_trip(original: &Value, round_tripped: &Value) -> Vec<Strin
     lost
 }
 
-/// Opaque provider history encoded with the current Rig message codec.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+/// One opaque provider message, encoded with the current Rig codec.
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(transparent)]
-pub struct StoredHistory(Vec<Value>);
+pub(crate) struct EncodedMessage(Value);
 
-impl StoredHistory {
-    pub fn from_values(values: Vec<Value>) -> Self {
-        Self(values)
+impl EncodedMessage {
+    pub(crate) fn decode(&self) -> Result<Message> {
+        let message = Message::deserialize(&self.0)
+            .map_err(|error| Error::Agent(format!("decode session message: {error}")))?;
+        let round_trip = serde_json::to_value(&message)
+            .map_err(|error| Error::Agent(format!("encode session message: {error}")))?;
+        if !keys_lost_in_round_trip(&self.0, &round_trip).is_empty() {
+            return Err(Error::Agent(
+                "session message contains fields the current codec cannot preserve".into(),
+            ));
+        }
+        Ok(message)
     }
 
-    pub fn decode(&self) -> Result<Vec<Message>> {
-        self.0
-            .iter()
-            .enumerate()
-            .map(|(index, value)| {
-                let message = Message::deserialize(value).map_err(|error| {
-                    Error::Agent(format!(
-                        "decode session history message {}: {error}",
-                        index + 1
-                    ))
-                })?;
-                let round_trip = serde_json::to_value(&message).map_err(|error| {
-                    Error::Agent(format!(
-                        "decode session history message {}: {error}",
-                        index + 1
-                    ))
-                })?;
-                // Rig intentionally ignores unknown keys. Never silently lose saved
-                // provider data when resuming a conversation.
-                if !keys_lost_in_round_trip(value, &round_trip).is_empty() {
-                    return Err(Error::Agent(format!(
-                        "decode session history message {}: history contains fields the current codec cannot preserve",
-                        index + 1
-                    )));
-                }
-                Ok(message)
-            })
-            .collect()
-    }
-
-    pub fn encode(messages: Vec<Message>) -> Result<Self> {
-        messages
-            .into_iter()
-            .map(serde_json::to_value)
-            .collect::<std::result::Result<Vec<_>, _>>()
+    pub(crate) fn encode(message: &Message) -> Result<Self> {
+        serde_json::to_value(message)
             .map(Self)
-            .map_err(|error| Error::Agent(format!("encode session history: {error}")))
-    }
-
-    #[doc(hidden)]
-    pub fn values(&self) -> Vec<Value> {
-        self.0.clone()
+            .map_err(|error| Error::Agent(format!("encode session message: {error}")))
     }
 }
 
@@ -116,26 +84,26 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn current_messages_roundtrip() {
-        let expected = vec![Message::system("instructions"), Message::user("hello")];
-        let history = StoredHistory::encode(expected.clone()).unwrap();
-
-        assert_eq!(history.decode().unwrap(), expected);
+    fn current_message_roundtrips() {
+        let message = Message::user("hello");
         assert_eq!(
-            serde_json::to_value(&history).unwrap(),
-            json!(history.values())
+            EncodedMessage::encode(&message).unwrap().decode().unwrap(),
+            message
         );
     }
 
     #[test]
     fn rejects_fields_the_current_codec_would_discard() {
-        let history = StoredHistory::from_values(vec![json!({
+        let message = EncodedMessage(json!({
             "role":"assistant",
             "content":[{"type":"text","text":"hello","unrecognized":true}]
-        })]);
-
-        let error = history.decode().unwrap_err().to_string();
-        assert!(error.contains("message 1"));
-        assert!(error.contains("cannot preserve"));
+        }));
+        assert!(
+            message
+                .decode()
+                .unwrap_err()
+                .to_string()
+                .contains("cannot preserve")
+        );
     }
 }

@@ -577,29 +577,46 @@ fn duplicate_remote_listeners_fail_before_model_or_sandbox_start() {
     );
 }
 
+fn jsonl(records: &[serde_json::Value]) -> String {
+    records.iter().map(|record| format!("{record}\n")).collect()
+}
+
+fn session_header(id: &str, created: &str) -> serde_json::Value {
+    serde_json::json!({"type": "session", "version": 7, "id": id, "created_at": created})
+}
+
+fn completed_invocation(
+    id: usize,
+    prompt: &str,
+    response: &str,
+    started: &str,
+    completed: &str,
+) -> [serde_json::Value; 2] {
+    [
+        serde_json::json!({"type": "invocation_started", "seq": 2 * id - 1,
+            "invocation": id, "at": started, "provider": "openai", "model": "test-model", "prompt": prompt}),
+        serde_json::json!({"type": "invocation_ended", "seq": 2 * id,
+            "invocation": id, "at": completed, "status": "completed", "response": response}),
+    ]
+}
+
 fn seed_status_session(root: &Path, turns: &[(&str, &str)]) -> (std::path::PathBuf, String) {
     let id = "00000000-0000-4000-8000-000000000001";
     let dir = root.join(".lm/sessions").join(id);
     std::fs::create_dir_all(&dir).unwrap();
     std::os::unix::fs::symlink(format!("sessions/{id}"), root.join(".lm/current")).unwrap();
-    let mut log = serde_json::json!({
-        "type": "session", "version": 5, "id": id,
-        "created_at": "2026-01-01T00:00:00Z"
-    })
-    .to_string();
-    log.push('\n');
-    for (prompt, response) in turns {
-        log.push_str(
-            &serde_json::json!({
-                "type": "turn", "started_at": "2026-01-01T00:00:00Z",
-                "completed_at": "2026-01-01T00:00:01Z", "provider": "openai",
-                "model": "test-model", "prompt": prompt, "response": response,
-                "messages": []
-            })
-            .to_string(),
-        );
-        log.push('\n');
+    let started = "2026-01-01T00:00:00Z";
+    let mut records = vec![session_header(id, started)];
+    for (index, (prompt, response)) in turns.iter().enumerate() {
+        records.extend(completed_invocation(
+            index + 1,
+            prompt,
+            response,
+            started,
+            "2026-01-01T00:00:01Z",
+        ));
     }
+    let log = jsonl(&records);
     let path = dir.join("log.jsonl");
     std::fs::write(&path, &log).unwrap();
     (path, log)
@@ -714,21 +731,30 @@ fn full_history_prints_only_complete_user_and_final_assistant_messages() {
     let response = format!("Final answer:\n\n  {}", "z".repeat(200));
     let (path, log) = seed_status_session(temp.path(), &[(&prompt, &response), ("", "")]);
     // Keep provider history in the fixture to catch accidental raw-history rendering.
-    let messages = serde_json::json!([
-        {"role": "assistant", "content": [
-            {"type": "text", "text": "INTERMEDIATE_PROSE"},
-            {"type": "tool_call", "id": "call-1", "function": {
-                "name": "bash", "arguments": {"command": "TOOL_CALL_COMMAND"}
-            }}
-        ]},
-        {"role": "user", "content": [
-            {"type": "tool_result", "id": "call-1", "content": [
-                {"type": "text", "text": "TOOL_RESULT_TEXT"}
-            ]}
-        ]}
-    ]);
-    let original = log.replace("\"messages\":[]", &format!("\"messages\":{messages}"));
-    assert_ne!(original, log);
+    let mut records = log
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    records.insert(2, serde_json::json!({
+        "type": "checkpoint", "invocation": 1, "at": "2026-01-01T00:00:01Z",
+        "messages": [
+            {"data": {"role": "assistant", "content": [
+                {"type": "text", "text": "INTERMEDIATE_PROSE"},
+                {"type": "toolcall", "id": {"provider": "call-1"}, "function": {
+                    "name": "bash", "arguments": {"command": "TOOL_CALL_COMMAND"}
+                }}
+            ]}},
+            {"data": {"role": "user", "content": [
+                {"type": "toolresult", "call": {"provider": "call-1"}, "name": "bash", "content": [
+                    {"type": "text", "text": "TOOL_RESULT_TEXT"}
+                ]}
+            ]}}
+        ]
+    }));
+    for (seq, event) in records.iter_mut().enumerate().skip(1) {
+        event["seq"] = seq.into();
+    }
+    let original = jsonl(&records);
     std::fs::write(&path, &original).unwrap();
     let current = temp.path().join(".lm/current");
     let target = std::fs::read_link(&current).unwrap();
@@ -760,6 +786,14 @@ fn full_history_prints_only_complete_user_and_final_assistant_messages() {
     ] {
         assert!(!compact.contains(hidden));
     }
+    let events = lm(temp.path(), temp.path())
+        .args(["show", "1", "--events"])
+        .output()
+        .unwrap();
+    assert!(events.status.success(), "{events:?}");
+    let events = String::from_utf8(events.stdout).unwrap();
+    assert!(events.contains("Assistant:\nINTERMEDIATE_PROSE"));
+    assert!(events.contains("Tool result for \"bash\" (call-1):\nTOOL_RESULT_TEXT"));
 }
 
 #[test]
@@ -923,7 +957,7 @@ fn show_reports_absent_and_empty_sessions_without_creating_them() {
     for (state, message) in [
         (0, "no lm context found"),
         (1, "no current session"),
-        (2, "current session has no completed turns"),
+        (2, "current session has no invocations"),
     ] {
         let stored = match state {
             1 => {
@@ -958,6 +992,65 @@ fn show_reports_absent_and_empty_sessions_without_creating_them() {
 }
 
 #[test]
+fn history_and_show_include_interrupted_invocations_without_repairing_the_log() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (path, mut contents) = seed_status_session(tmp.path(), &[("Earlier", "Done")]);
+    let at = "2026-01-01T00:00:02Z";
+    contents.push_str(&jsonl(&[
+        serde_json::json!({"type":"invocation_started", "seq":3, "invocation":2, "at":at,
+            "prompt":"Edit the note", "provider":"mock", "model":"test"}),
+        serde_json::json!({"type":"tool_intent", "seq":4, "invocation":2, "at":at,
+            "dispatch_id":1, "step":1, "call_id":"a", "name":"edit", "args":{"path":"note.txt"}}),
+        serde_json::json!({"type":"tool_outcome", "seq":5, "invocation":2, "at":at,
+            "dispatch_id":1, "outcome":"success"}),
+        serde_json::json!({"type":"tool_intent", "seq":6, "invocation":2, "at":at,
+            "dispatch_id":2, "step":1, "call_id":"b", "name":"bash", "args":{"command":"cargo test"}}),
+    ]));
+    contents.push_str("{\"torn");
+    std::fs::write(&path, &contents).unwrap();
+    for (args, expected) in [
+        (vec!["history"], "2  Edit the note"),
+        (vec!["history", "--full"], "Status: interrupted"),
+        (vec!["show"], "2  User:\nEdit the note"),
+        (
+            vec!["show", "2", "--events"],
+            "Tool \"bash\": outcome unknown",
+        ),
+    ] {
+        let output = lm(tmp.path(), tmp.path()).args(&args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains(expected), "{stdout}");
+        assert!(stdout.contains("interrupted; 1 tool succeeded; 1 tool with unknown outcome"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+    }
+}
+
+#[test]
+fn show_retains_a_failed_prompt_under_its_original_number() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (path, mut contents) = seed_status_session(tmp.path(), &[("Earlier", "Done")]);
+    let at = "2026-01-01T00:00:02Z";
+    contents.push_str(&jsonl(&[
+        serde_json::json!({"type":"invocation_started", "seq":3, "invocation":2, "at":at,
+            "prompt":"Rejected input", "provider":"mock", "model":"test"}),
+        serde_json::json!({"type":"invocation_ended", "seq":4, "invocation":2, "at":at,
+            "status":"failed", "category":"model_or_agent"}),
+    ]));
+    contents.push_str(&jsonl(&completed_invocation(3, "Later", "Done", at, at)));
+    std::fs::write(&path, &contents).unwrap();
+    let output = lm(tmp.path(), tmp.path())
+        .args(["show", "2"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("2  User:\nRejected input"));
+    assert!(stdout.contains("Status: failed (model or agent)"));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), contents);
+}
+
+#[test]
 fn show_invalid_id_is_a_usage_error() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     // The parser unit test covers the invalid-ID matrix; check the process contract once.
@@ -974,24 +1067,12 @@ fn seed_named_session(root: &Path, number: u128, created: &str, updated: Option<
     let id = uuid::Uuid::from_u128(number).to_string();
     let dir = root.join(".lm/sessions").join(&id);
     std::fs::create_dir_all(&dir).unwrap();
-    let mut log = serde_json::json!({
-        "type": "session", "version": 5, "id": id, "created_at": created
-    })
-    .to_string();
-    log.push('\n');
+    let mut records = vec![session_header(&id, created)];
     if let Some(updated) = updated {
-        log.push_str(
-            &serde_json::json!({
-                "type": "turn", "started_at": created, "completed_at": updated,
-                "provider": "openai", "model": "test-model",
-                "prompt": format!("Prompt {number}\n\u{1b}[31msanitized\u{1b}[0m"),
-                "response": "answer", "messages": []
-            })
-            .to_string(),
-        );
-        log.push('\n');
+        let prompt = format!("Prompt {number}\n\u{1b}[31msanitized\u{1b}[0m");
+        records.extend(completed_invocation(1, &prompt, "answer", created, updated));
     }
-    std::fs::write(dir.join("log.jsonl"), log).unwrap();
+    std::fs::write(dir.join("log.jsonl"), jsonl(&records)).unwrap();
     id
 }
 
@@ -1003,6 +1084,130 @@ fn listed_ids(output: &str) -> Vec<&str> {
             uuid::Uuid::parse_str(id).ok().map(|_| id)
         })
         .collect()
+}
+
+#[test]
+fn sessions_skips_legacy_versions_without_changing_the_logs_or_current_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let created = "2026-01-01T00:00:00Z";
+    let seed_legacy = |number, version| {
+        let id = seed_named_session(root, number, created, None);
+        let path = root.join(".lm/sessions").join(&id).join("log.jsonl");
+        let mut header = session_header(&id, created);
+        header["version"] = serde_json::json!(version);
+        let log = jsonl(&[header]);
+        std::fs::write(&path, &log).unwrap();
+        (id, path, log)
+    };
+    let (v5, log5, contents5) = seed_legacy(1, 5);
+    let (v6, log6, contents6) = seed_legacy(2, 6);
+    let v7 = seed_named_session(root, 3, created, None);
+    let current = root.join(".lm/current");
+    let target = std::path::PathBuf::from("sessions").join(&v7);
+    std::os::unix::fs::symlink(&target, &current).unwrap();
+    let run = |args: &[&str]| lm(root, root).args(args).output().unwrap();
+
+    let output = run(&["sessions"]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(listed_ids(&stdout), [v7.as_str()]);
+    assert!(stdout.contains(&format!("* {v7}")));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(stderr.lines().count(), 1);
+    assert!(stderr.contains("skipped 2 legacy sessions"));
+
+    let output = run(&["switch", &v5]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unsupported schema version 5"));
+    assert_eq!(std::fs::read_link(&current).unwrap(), target);
+
+    // An older current session does not block enumeration either.
+    std::fs::remove_file(&current).unwrap();
+    let target = std::path::PathBuf::from("sessions").join(&v6);
+    std::os::unix::fs::symlink(&target, &current).unwrap();
+    let output = run(&["sessions"]);
+    assert!(output.status.success());
+    assert_eq!(
+        listed_ids(&String::from_utf8(output.stdout).unwrap()),
+        [v7.as_str()]
+    );
+    let output = run(&["history"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unsupported schema version 6"));
+
+    std::fs::remove_dir_all(root.join(".lm/sessions").join(v7)).unwrap();
+    let output = run(&["sessions"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"No compatible sessions found.\n");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("skipped 2 legacy sessions"));
+    assert_eq!(std::fs::read_link(current).unwrap(), target);
+    assert_eq!(std::fs::read_to_string(log5).unwrap(), contents5);
+    assert_eq!(std::fs::read_to_string(log6).unwrap(), contents6);
+}
+
+#[test]
+fn sessions_does_not_skip_malformed_headers_or_unknown_versions() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let created = "2026-01-01T00:00:00Z";
+    let good = seed_named_session(root, 1, created, None);
+    let bad = seed_named_session(root, 2, created, None);
+    let path = root.join(".lm/sessions").join(&bad).join("log.jsonl");
+    let current = root.join(".lm/current");
+    let target = std::path::PathBuf::from("sessions").join(good);
+    std::os::unix::fs::symlink(&target, &current).unwrap();
+    let mut cases = vec![
+        (
+            serde_json::json!(["session", 7, &bad, created]),
+            "expected a JSON object",
+        ),
+        (
+            serde_json::json!({"type":{"session":null},"version":6,"id":&bad,"created_at":created}),
+            "expected a string",
+        ),
+    ];
+    for (field, value, version, expected) in [
+        ("type", None, 7, "missing field `type`"),
+        (
+            "type",
+            Some("invocation_started"),
+            7,
+            "expected type \"session\"",
+        ),
+        (
+            "type",
+            Some("invocation_started"),
+            6,
+            "expected type \"session\"",
+        ),
+        ("id", Some("wrong-id"), 6, "does not match directory"),
+        ("created_at", Some("not-a-date"), 6, "invalid timestamp"),
+        ("type", Some("session"), 8, "unsupported schema version 8"),
+    ] {
+        let mut header = session_header(&bad, created);
+        header["version"] = serde_json::json!(version);
+        if let Some(value) = value {
+            header[field] = serde_json::json!(value);
+        } else {
+            header.as_object_mut().unwrap().remove(field);
+        }
+        cases.push((header, expected));
+    }
+    for (header, expected) in cases {
+        std::fs::write(&path, jsonl(&[header])).unwrap();
+        for args in [&["sessions"][..], &["switch", &bad]] {
+            let output = lm(root, root).args(args).output().unwrap();
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            assert!(output.stdout.is_empty());
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(
+                stderr.contains(expected) && !stderr.contains("skipped"),
+                "{stderr}"
+            );
+            assert_eq!(std::fs::read_link(&current).unwrap(), target);
+        }
+    }
 }
 
 #[test]
@@ -1131,7 +1336,7 @@ fn sessions_sort_by_activity_and_switch_preserves_logs_and_order() {
             ]
         );
         assert!(text.contains(&format!("* {id}")));
-        assert!(text.contains("(no turns)"));
+        assert!(text.contains("(no invocations)"));
         assert!(text.contains("Prompt 1 sanitized"));
         assert!(!text.contains('\u{1b}'));
         assert!(!text.contains("Showing"));

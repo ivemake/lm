@@ -46,7 +46,7 @@ pub struct PromptOptions {
     #[arg(long, conflicts_with = "btw")]
     pub new: bool,
 
-    /// Use current session history without appending this turn.
+    /// Use current session history without logging this invocation.
     #[arg(long, conflicts_with = "new")]
     pub btw: bool,
 
@@ -92,15 +92,18 @@ pub enum Command {
     Init,
     /// Print the current session metadata and saved chat history.
     History {
-        /// Show complete user prompts and final assistant responses without truncation.
+        /// Show complete prompts, responses, and interruption or failure status.
         #[arg(short, long)]
         full: bool,
     },
-    /// Print a complete saved user prompt and final assistant response.
+    /// Show a saved invocation.
     Show {
-        /// One-based turn ID from history (defaults to the latest completed turn).
+        /// One-based invocation number from history (defaults to the latest).
         #[arg(value_name = "TURN")]
         turn: Option<std::num::NonZeroUsize>,
+        /// Show intermediate messages and tool activity.
+        #[arg(long)]
+        events: bool,
     },
     /// List the skills available to a prompt in this workspace.
     Skills,
@@ -328,7 +331,7 @@ mod tests {
         ] {
             assert!(matches!(
                 parse(&args).unwrap().command,
-                Some(super::Command::Show { turn }) if turn.map(std::num::NonZeroUsize::get) == expected
+                Some(super::Command::Show { turn, events: false }) if turn.map(std::num::NonZeroUsize::get) == expected
             ));
         }
         for args in [

@@ -1427,7 +1427,7 @@ fn saved_transcript_respects_roles_and_stdout_format() {
         turns: vec![crate::SavedTurn {
             id: 12,
             prompt: "```\n**literal**".into(),
-            response: "\x1b]0;unsafe\x07**styled**\n\n".into(),
+            reply: crate::SavedReply::Response("\x1b]0;unsafe\x07**styled**\n\n".into()),
         }],
     };
     let prefix = "Model: **model**\n\n12  User:\n```\n**literal**\n\n    Assistant:\n";

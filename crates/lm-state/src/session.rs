@@ -6,6 +6,7 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{SecondsFormat, Utc};
+use rig::conversation::pairing;
 use rig::message::{
     DocumentMediaType, DocumentSourceKind, Image, ImageMediaType, Message, MimeType,
     ToolResultContent, UserContent,
@@ -20,26 +21,17 @@ use lm_core::{
 
 use crate::{
     context::Context,
-    history::{PREVIOUS_SCHEMA_VERSION, SCHEMA_VERSION, StoredHistory},
-    private_fs::{LockMode, atomic_replace, lock_file},
+    history::EncodedMessage,
+    private_fs::{LockMode, lock_file},
 };
 
 pub const MAX_READ_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 pub const MAX_READ_IMAGES_BYTES: usize = 32 * 1024 * 1024;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum Record {
-    Session {
-        version: u32,
-        id: String,
-        created_at: String,
-    },
-    Turn {
-        #[serde(flatten)]
-        turn: Turn,
-    },
-}
+mod wal;
+pub use wal::{
+    Event, FailureCategory, Invocation, InvocationEnd, SessionLog, SessionWriter, ToolOutcome,
+};
 
 /// Supported on-disk formats. Keep both JPEG suffixes because they are part of
 /// the content-addressed filename in existing sessions.
@@ -160,15 +152,6 @@ impl PreparedAttachment {
             None => UserContent::document_base64(self.base64(), Some(DocumentMediaType::PDF)),
         }
     }
-
-    fn tool_image(&self) -> Option<ToolResultContent> {
-        let image = self.format.image_type()?;
-        Some(ToolResultContent::image_base64(
-            self.base64(),
-            Some(image),
-            None,
-        ))
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -179,32 +162,12 @@ pub struct AttachmentRef {
     pub blake3: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Turn {
-    pub started_at: String,
-    pub completed_at: String,
-    pub provider: String,
-    pub model: String,
-    pub prompt: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub attachments: Vec<AttachmentRef>,
-    pub response: String,
-    pub messages: StoredHistory,
-}
-
 #[derive(Clone, Debug)]
 pub struct Session {
     pub id: String,
     pub dir: PathBuf,
     pub log_path: PathBuf,
     pub attachments_dir: PathBuf,
-}
-
-#[derive(Clone, Debug)]
-pub struct SessionLog {
-    pub id: String,
-    pub created_at: String,
-    pub turns: Vec<Turn>,
 }
 
 struct SessionGuard {
@@ -216,79 +179,79 @@ pub struct SessionReadGuard(SessionGuard);
 
 pub struct SessionWriteGuard(SessionGuard);
 
-impl SessionGuard {
-    fn load(&self) -> Result<SessionLog> {
-        let log = load_log(&self.session.log_path)?;
-        if log.id != self.session.id {
-            return Err(Error::InvalidSession {
-                path: self.session.log_path.clone(),
-                message: format!(
-                    "header ID {:?} does not match directory {:?}",
-                    log.id, self.session.id
-                ),
-            });
-        }
-        Ok(log)
-    }
-}
-
 impl SessionReadGuard {
     pub fn load(&self) -> Result<SessionLog> {
-        self.0.load()
+        wal::load(&self.0.session)
     }
 
     pub fn history(&self) -> Result<Vec<Message>> {
-        let log = self.load()?;
-        session_history(
-            &self.0.session.dir,
-            &self.0.session.attachments_dir,
-            &log.turns,
-        )
+        session_history(&self.0.session, &self.load()?.invocations)
     }
 }
 
 impl SessionWriteGuard {
-    pub fn load(&self) -> Result<SessionLog> {
-        self.0.load()
-    }
-
-    pub fn history(&self) -> Result<Vec<Message>> {
-        let log = self.load()?;
-        session_history(
-            &self.0.session.dir,
-            &self.0.session.attachments_dir,
-            &log.turns,
-        )
-    }
-
-    pub fn store_attachments(
-        &self,
+    /// Replay and repair under the exclusive lock, then durably accept the
+    /// prompt before letting the runtime do any work for it.
+    pub fn start(
+        self,
+        prompt: String,
+        provider: String,
+        model: String,
         attachments: &[PreparedAttachment],
-    ) -> Result<Vec<AttachmentRef>> {
-        attachments
+    ) -> Result<(SessionWriter, Vec<Message>)> {
+        let (mut writer, history) = SessionWriter::open(self)?;
+        let session = writer.session();
+        let attachments = attachments
             .iter()
-            .map(|attachment| store_attachment(&self.0.session.attachments_dir, attachment))
-            .collect()
+            .map(|attachment| store_attachment(&session.attachments_dir, attachment))
+            .collect::<Result<_>>()?;
+        writer.append([Event::InvocationStarted {
+            prompt,
+            provider,
+            model,
+            attachments,
+        }])?;
+        Ok((writer, history))
+    }
+}
+
+impl SessionWriter {
+    /// Append one frame of canonical history, with no tool calls left unanswered.
+    pub fn record_checkpoint<'a>(
+        &mut self,
+        messages: impl IntoIterator<Item = &'a Message>,
+    ) -> Result<()> {
+        self.append_messages(messages, None)
     }
 
-    /// Externalize each image at its position in the completed transcript.
-    pub fn store_messages(&self, mut messages: Vec<Message>) -> Result<StoredHistory> {
-        for block in tool_result_blocks(&mut messages) {
-            if let ToolResultContent::Image(image) = block {
-                let attachment = PreparedAttachment::from_tool_image(image)?;
-                let reference = store_attachment(&self.0.session.attachments_dir, &attachment)?;
-                *block = ToolResultContent::json(
-                    serde_json::json!({"$lm": TOOL_IMAGE_MARKER, "attachment": reference}),
-                );
-            }
+    pub fn complete<'a>(
+        &mut self,
+        messages: impl IntoIterator<Item = &'a Message>,
+        response: String,
+    ) -> Result<()> {
+        self.append_messages(messages, Some(InvocationEnd::Completed { response }))
+    }
+
+    fn append_messages<'a>(
+        &mut self,
+        messages: impl IntoIterator<Item = &'a Message>,
+        end: Option<InvocationEnd>,
+    ) -> Result<()> {
+        let mut stored = Vec::new();
+        let mut remaining = self.image_bytes_left;
+        for message in messages {
+            let (message, left) = StoredMessage::store(message.clone(), self.session(), remaining)?;
+            remaining = left;
+            stored.push(message);
         }
-        StoredHistory::encode(messages)
-    }
-
-    pub fn append(&self, turn: Turn) -> Result<()> {
-        let mut log = self.load()?;
-        log.turns.push(turn);
-        save_log(&self.0.session.log_path, log)
+        let checkpoint = (!stored.is_empty()).then_some(Event::Checkpoint { messages: stored });
+        self.append(
+            checkpoint
+                .into_iter()
+                .chain(end.map(|status| Event::InvocationEnded { status })),
+        )?;
+        self.image_bytes_left = remaining;
+        Ok(())
     }
 }
 
@@ -300,63 +263,65 @@ fn store_attachment(
     attachments_dir: &Path,
     attachment: &PreparedAttachment,
 ) -> Result<AttachmentRef> {
-    match std::fs::create_dir(attachments_dir) {
-        Ok(()) => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(attachments_dir, std::fs::Permissions::from_mode(0o700))
-                    .map_err(|error| Error::io("set permissions on", attachments_dir, error))?;
-            }
-        }
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    match std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(attachments_dir)
+    {
+        Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            require_real_directory(attachments_dir)?;
+            require_real_directory(attachments_dir)?
         }
         Err(error) => return Err(Error::io("create", attachments_dir, error)),
     }
 
     let filename = attachment_filename(attachment);
     let destination = attachments_dir.join(&filename);
-    match std::fs::symlink_metadata(&destination) {
-        Ok(_) => {
-            read_verified_attachment(
-                &destination,
-                attachment.bytes.len() as u64,
-                &attachment.hash,
-            )?;
-        }
+    let verify = || {
+        let (file, _) = read_verified_attachment(
+            &destination,
+            attachment.bytes.len() as u64,
+            &attachment.hash,
+        )?;
+        sync_file(&file, &destination)?;
+        Ok(file)
+    };
+    let file = match std::fs::symlink_metadata(&destination) {
+        Ok(_) => verify()?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let temporary = attachments_dir.join(format!(".{filename}.{}.tmp", Uuid::new_v4()));
-            let result = (|| {
-                let mut options = OpenOptions::new();
-                options.create_new(true).write(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(0o600);
-                }
-                let mut file = options
-                    .open(&temporary)
-                    .map_err(|error| Error::io("create", &temporary, error))?;
-                file.write_all(&attachment.bytes)
-                    .map_err(|error| Error::io("write", &temporary, error))?;
-                file.sync_all()
-                    .map_err(|error| Error::io("flush", &temporary, error))?;
-                std::fs::rename(&temporary, &destination)
-                    .map_err(|error| Error::io("save attachment to", &destination, error))?;
-                if let Ok(directory) = File::open(attachments_dir) {
-                    let _ = directory.sync_all();
-                }
-                Ok(())
-            })();
-            if result.is_err() {
-                let _ = std::fs::remove_file(&temporary);
+            let permissions = std::fs::Permissions::from_mode(0o600);
+            let mut temporary = tempfile::Builder::new()
+                .prefix(".blob-")
+                .permissions(permissions.clone())
+                .tempfile_in(attachments_dir)
+                .map_err(|e| Error::io("stage attachment in", attachments_dir, e))?;
+            temporary
+                .as_file()
+                .set_permissions(permissions)
+                .map_err(|e| Error::io("set permissions on", temporary.path(), e))?;
+            temporary
+                .write_all(&attachment.bytes)
+                .map_err(|e| Error::io("write", temporary.path(), e))?;
+            sync_file(temporary.as_file(), temporary.path())?;
+            match temporary.persist_noclobber(&destination) {
+                Ok(file) => file,
+                // A writer for another session won the race to publish this blob.
+                Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => verify()?,
+                Err(e) => return Err(Error::io("publish attachment", &destination, e.error)),
             }
-            result?;
         }
         Err(error) => return Err(Error::io("inspect attachment", &destination, error)),
-    }
+    };
 
+    // Don't depend on another writer surviving to sync the shared directories.
+    sync_directory(attachments_dir)?;
+    sync_directory(
+        attachments_dir
+            .parent()
+            .expect("attachment directory has a parent"),
+    )?;
+    flush_directory_changes(&file, &destination)?;
     Ok(AttachmentRef {
         path: format!("attachments/{filename}"),
         media_type: attachment.format.mime().into(),
@@ -365,7 +330,7 @@ fn store_attachment(
     })
 }
 
-fn read_verified_attachment(path: &Path, size: u64, hash: &str) -> Result<Vec<u8>> {
+fn read_verified_attachment(path: &Path, size: u64, hash: &str) -> Result<(File, Vec<u8>)> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let file = OpenOptions::new()
@@ -386,40 +351,48 @@ fn read_verified_attachment(path: &Path, size: u64, hash: &str) -> Result<Vec<u8
     // The file can grow between stat and read. One extra byte detects that
     // without ever allocating in proportion to the unexpected contents.
     let mut bytes = Vec::new();
-    file.take(size.saturating_add(1))
+    (&file)
+        .take(size.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|e| Error::io("read attachment", path, e))?;
     if bytes.len() as u64 != size || blake3::hash(&bytes).to_hex().as_str() != hash {
         return Err(mismatch());
     }
-    Ok(bytes)
+    Ok((file, bytes))
 }
 
-fn load_attachment(
-    session_dir: &Path,
-    attachments_dir: &Path,
-    reference: &AttachmentRef,
-) -> Result<PreparedAttachment> {
+fn attachment_format(session: &Session, reference: &AttachmentRef) -> Result<AttachmentFormat> {
     let format = Path::new(&reference.path)
         .extension()
         .and_then(|ext| ext.to_str())
         .and_then(AttachmentFormat::from_extension)
         .filter(|format| format.mime() == reference.media_type)
-        .ok_or_else(|| Error::InvalidSession {
-            path: session_dir.join("log.jsonl"),
-            message: format!("invalid attachment format for {:?}", reference.path),
+        .ok_or_else(|| {
+            invalid_session(
+                session,
+                format!("invalid attachment format for {:?}", reference.path),
+            )
         })?;
-    let extension = format.extension();
-    let expected = format!("attachments/{}.{}", reference.blake3, extension);
+    let expected = format!("attachments/{}.{}", reference.blake3, format.extension());
     if reference.path != expected || blake3::Hash::from_hex(&reference.blake3).is_err() {
-        return Err(Error::InvalidSession {
-            path: session_dir.join("log.jsonl"),
-            message: format!("invalid attachment path {:?}", reference.path),
-        });
+        return Err(invalid_session(
+            session,
+            format!("invalid attachment path {:?}", reference.path),
+        ));
     }
-    require_real_directory(attachments_dir)?;
-    let path = attachments_dir.join(format!("{}.{}", reference.blake3, extension));
-    let bytes = read_verified_attachment(&path, reference.size, &reference.blake3)?;
+    Ok(format)
+}
+
+fn load_attachment(
+    session: &Session,
+    reference: &AttachmentRef,
+    format: AttachmentFormat,
+) -> Result<PreparedAttachment> {
+    require_real_directory(&session.attachments_dir)?;
+    let path = session
+        .attachments_dir
+        .join(format!("{}.{}", reference.blake3, format.extension()));
+    let (_, bytes) = read_verified_attachment(&path, reference.size, &reference.blake3)?;
     Ok(PreparedAttachment {
         bytes,
         format,
@@ -442,79 +415,219 @@ fn tool_result_blocks(messages: &mut [Message]) -> impl Iterator<Item = &mut Too
         .flatten()
 }
 
-const TOOL_IMAGE_MARKER: &str = "stored_tool_image";
+/// Keep provider-specific fields in their original message, but put large tool
+/// images in the blob store. Slots live outside the message codec, so a tool
+/// returning arbitrary JSON cannot forge an attachment marker.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct StoredMessage {
+    data: EncodedMessage,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    images: Vec<ImageSlot>,
+}
 
-fn restore_tool_images(
-    messages: &mut [Message],
-    session_dir: &Path,
-    attachments_dir: &Path,
-) -> Result<()> {
-    let invalid = |message: &str| Error::InvalidSession {
-        path: session_dir.join("log.jsonl"),
+#[derive(Debug, Deserialize, Serialize)]
+struct ImageSlot {
+    block: usize,
+    attachment: AttachmentRef,
+}
+
+impl StoredMessage {
+    fn store(mut message: Message, session: &Session, mut remaining: u64) -> Result<(Self, u64)> {
+        let mut images = Vec::new();
+        for (block, content) in tool_result_blocks(std::slice::from_mut(&mut message)).enumerate() {
+            if let ToolResultContent::Image(image) = content {
+                let attachment = PreparedAttachment::from_tool_image(image)?;
+                take_image_budget(session, attachment.bytes.len() as u64, &mut remaining)?;
+                images.push(ImageSlot {
+                    block,
+                    attachment: store_attachment(&session.attachments_dir, &attachment)?,
+                });
+                image.data = DocumentSourceKind::Unknown;
+            }
+        }
+        Ok((
+            Self {
+                data: EncodedMessage::encode(&message)?,
+                images,
+            },
+            remaining,
+        ))
+    }
+
+    /// Decode without opening blobs. Used for inspection as well as replay.
+    pub fn decode(&self) -> Result<Message> {
+        self.data.decode()
+    }
+
+    /// Validate every slot, even in a discarded suffix, but only open blobs
+    /// for messages we are going to send again.
+    fn replay_images(
+        &self,
+        message: &mut Message,
+        session: &Session,
+        remaining: &mut u64,
+        restore: bool,
+    ) -> Result<()> {
+        let mut slots = self.images.iter();
+        for (block, content) in tool_result_blocks(std::slice::from_mut(message)).enumerate() {
+            if let ToolResultContent::Image(image) = content {
+                let slot = slots
+                    .next()
+                    .filter(|slot| slot.block == block)
+                    .ok_or_else(|| {
+                        invalid_session(session, "image has no matching attachment slot")
+                    })?;
+                if image.data != DocumentSourceKind::Unknown {
+                    return Err(invalid_session(
+                        session,
+                        "inline tool image; expected an attachment slot",
+                    ));
+                }
+                let format = attachment_format(session, &slot.attachment)?;
+                if format.image_type().is_none() || image.media_type != format.image_type() {
+                    return Err(invalid_session(
+                        session,
+                        "tool image has a mismatched media type",
+                    ));
+                }
+                take_image_budget(session, slot.attachment.size, remaining)?;
+                if restore {
+                    let attachment = load_attachment(session, &slot.attachment, format)?;
+                    image.data = DocumentSourceKind::Base64(attachment.base64());
+                }
+            }
+        }
+        if slots.next().is_some() {
+            return Err(invalid_session(
+                session,
+                "attachment slot does not identify a tool image",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn invalid_session(session: &Session, message: impl Into<String>) -> Error {
+    Error::InvalidSession {
+        path: session.log_path.clone(),
         message: message.into(),
-    };
-    // Validate the whole turn's budget before opening the first image.
-    let mut remaining = MAX_READ_IMAGES_BYTES as u64;
-    let mut images = Vec::new();
-    for block in tool_result_blocks(messages) {
-        if matches!(block, ToolResultContent::Image(_)) {
-            return Err(invalid(
-                "inline tool image; expected an attachment reference",
-            ));
-        }
-        let Some(marker) = block
-            .as_json()
-            .filter(|value| value["$lm"] == TOOL_IMAGE_MARKER)
-        else {
-            continue;
-        };
-        let reference = AttachmentRef::deserialize(&marker["attachment"])
-            .map_err(|e| invalid(&format!("invalid tool image reference: {e}")))?;
-        if reference.size > MAX_READ_IMAGE_BYTES as u64 || reference.size > remaining {
-            return Err(invalid(
-                "tool images exceed the per-image or per-turn size limit",
-            ));
-        }
-        remaining -= reference.size;
-        images.push((block, reference));
     }
-    for (block, reference) in images {
-        *block = load_attachment(session_dir, attachments_dir, &reference)?
-            .tool_image()
-            .ok_or_else(|| invalid("a tool image reference is not an image"))?;
-    }
+}
+
+fn take_image_budget(session: &Session, size: u64, remaining: &mut u64) -> Result<()> {
+    *remaining = remaining
+        .checked_sub(size)
+        .filter(|_| size <= MAX_READ_IMAGE_BYTES as u64)
+        .ok_or_else(|| {
+            invalid_session(
+                session,
+                "tool images exceed the per-image or per-invocation size limit",
+            )
+        })?;
     Ok(())
 }
 
-fn session_history(
-    session_dir: &Path,
-    attachments_dir: &Path,
-    turns: &[Turn],
-) -> Result<Vec<Message>> {
+/// Every checkpoint is independently paired. The previous assistant, if any,
+/// is only needed to reject mergeable assistant messages across the boundary.
+fn decode_checkpoint(stored: &[StoredMessage], previous: Option<&Message>) -> Result<Vec<Message>> {
+    let messages: Vec<_> = stored
+        .iter()
+        .map(StoredMessage::decode)
+        .collect::<Result<_>>()?;
+    let boundary = previous.filter(|m| matches!(m, Message::Assistant(_)));
+    let with_boundary: Vec<_> = boundary.into_iter().chain(&messages).collect();
+    pairing::validate(&with_boundary).map_err(|error| Error::Agent(error.to_string()))?;
+    Ok(messages)
+}
+
+fn session_history(session: &Session, invocations: &[Invocation]) -> Result<Vec<Message>> {
     let mut history = Vec::new();
-    for turn in turns {
-        let mut messages = turn.messages.decode()?;
-        if !turn.attachments.is_empty() {
-            let user = messages
-                .iter_mut()
-                .find_map(|message| match message {
-                    Message::User { content } => Some(content),
-                    _ => None,
-                })
-                .ok_or_else(|| Error::InvalidSession {
-                    path: session_dir.join("log.jsonl"),
-                    message: "turn with attachments has no user message".into(),
-                })?;
-            for attachment in &turn.attachments {
-                user.push(
-                    load_attachment(session_dir, attachments_dir, attachment)?.user_content(),
-                );
+    for invocation in invocations {
+        // A provider can reject an otherwise valid checkpoint. Keep it in the
+        // log for inspection, but do not feed it back in the next request.
+        let accepted = match invocation.end {
+            Some(InvocationEnd::Failed {
+                accepted_checkpoints,
+                ..
+            }) => Some(accepted_checkpoints),
+            _ => None,
+        };
+        let checkpoints = invocation.events.iter().filter_map(|event| match event {
+            Event::Checkpoint { messages } => Some(messages),
+            _ => None,
+        });
+        let mut messages = vec![Message::user(&invocation.prompt)];
+        let mut keep = usize::from(accepted.is_none());
+        let mut remaining = MAX_READ_IMAGES_BYTES as u64;
+        for (index, stored) in checkpoints.enumerate() {
+            let mut checkpoint = decode_checkpoint(stored, messages.last()).map_err(|error| {
+                invalid_session(session, format!("invocation {}: {error}", invocation.id))
+            })?;
+            let restore = accepted.is_none_or(|count| index < count);
+            for (stored, message) in stored.iter().zip(&mut checkpoint) {
+                stored.replay_images(message, session, &mut remaining, restore)?;
+            }
+            messages.extend(checkpoint);
+            if restore {
+                keep = messages.len();
             }
         }
-        restore_tool_images(&mut messages, session_dir, attachments_dir)?;
-        history.extend(messages);
+        let Message::User { content } = &mut messages[0] else {
+            unreachable!("replay starts with a user prompt");
+        };
+        for reference in &invocation.attachments {
+            let format = attachment_format(session, reference)?;
+            if keep != 0 {
+                content.push(load_attachment(session, reference, format)?.user_content());
+            }
+        }
+        history.extend(messages.into_iter().take(keep));
+        if invocation.response().is_none() {
+            let mut note = format!(
+                "Previous invocation {} was {}.",
+                invocation.id,
+                invocation.status()
+            );
+            let mut tools = invocation.tools().rev().peekable();
+            if tools.peek().is_some() {
+                use std::fmt::Write as _;
+
+                note.push_str("\nTools may have changed the workspace. Inspect its current state before repeating an action.\nMost recent tool outcomes:");
+                for (name, outcome) in tools.take(8) {
+                    let result = outcome.map_or("outcome unknown", ToolOutcome::label);
+                    let _ = write!(note, "\n- Tool {name:?}: {result}.");
+                }
+            }
+            // Harness-authored context, not a user message or a tool result.
+            history.push(Message::system(note));
+        }
     }
     Ok(history)
+}
+
+fn sync_file(file: &File, path: &Path) -> Result<()> {
+    // Rust's File::sync_all uses F_FULLFSYNC on Apple platforms.
+    file.sync_all().map_err(|e| Error::io("sync", path, e))
+}
+
+fn sync_directory(path: &Path) -> Result<()> {
+    use rustix::fs::{Mode, OFlags};
+
+    let dir = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| Error::io("open directory", path, e.into()))?;
+    rustix::fs::fsync(&dir).map_err(|e| Error::io("sync directory", path, e.into()))
+}
+
+// Directory fsync orders the metadata; macOS additionally needs a device
+// flush, issued through a regular file on the same filesystem.
+fn flush_directory_changes(_file: &File, _path: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    sync_file(_file, _path)?;
+    Ok(())
 }
 
 pub fn now() -> String {
@@ -590,14 +703,21 @@ fn timestamp(value: &str, path: &Path) -> Result<chrono::DateTime<Utc>> {
         })
 }
 
+#[derive(Debug)]
+pub struct SessionListing {
+    pub summaries: Vec<SessionSummary>,
+    pub skipped_legacy: usize,
+}
+
 /// Read summaries without retaining entire histories or holding multiple session locks.
-pub async fn list(context: &Context, cancellation: &Cancellation) -> Result<Vec<SessionSummary>> {
+pub async fn list(context: &Context, cancellation: &Cancellation) -> Result<SessionListing> {
     validate_store(context)?;
     // Prevent enumeration from observing a newly created session before its log exists.
     let _context_lock = lock_session_dir(&context.lm_dir, LockMode::Shared, cancellation).await?;
     let entries = std::fs::read_dir(context.sessions_dir())
         .map_err(|error| Error::io("read", context.sessions_dir(), error))?;
     let mut summaries = Vec::new();
+    let mut skipped_legacy = 0;
     for entry in entries {
         if cancellation.is_cancelled() {
             return Err(Error::Interrupted);
@@ -610,18 +730,12 @@ pub async fn list(context: &Context, cancellation: &Cancellation) -> Result<Vec<
         }
         let session = session_by_id(context, id)?;
         let guard = session.lock_shared(cancellation).await?;
-        let log = guard.load()?;
-        let created_at = timestamp(&log.created_at, &session.log_path)?;
-        let updated_at = match log.turns.last() {
-            Some(turn) => timestamp(&turn.completed_at, &session.log_path)?,
-            None => created_at,
-        };
-        summaries.push(SessionSummary {
-            id: log.id,
-            created_at,
-            updated_at,
-            first_prompt: log.turns.first().map(|turn| turn.prompt.clone()),
-        });
+        match wal::summary(&guard.0.session) {
+            Ok(summary) => summaries.push(summary),
+            // These are the turn-based schemas the previous reader supported.
+            Err(Error::UnsupportedSessionVersion { version: 5 | 6, .. }) => skipped_legacy += 1,
+            Err(error) => return Err(error),
+        }
     }
     summaries.sort_by(|a, b| {
         b.updated_at
@@ -629,7 +743,10 @@ pub async fn list(context: &Context, cancellation: &Cancellation) -> Result<Vec<
             .then_with(|| b.created_at.cmp(&a.created_at))
             .then_with(|| a.id.cmp(&b.id))
     });
-    Ok(summaries)
+    Ok(SessionListing {
+        summaries,
+        skipped_legacy,
+    })
 }
 
 pub async fn switch(context: &Context, id: &str, cancellation: &Cancellation) -> Result<Session> {
@@ -638,7 +755,7 @@ pub async fn switch(context: &Context, id: &str, cancellation: &Cancellation) ->
         lock_session_dir(&context.lm_dir, LockMode::Exclusive, cancellation).await?;
     let session = session_by_id(context, id)?;
     let guard = session.lock_shared(cancellation).await?;
-    guard.load()?;
+    wal::summary(&guard.0.session)?;
     if cancellation.is_cancelled() {
         return Err(Error::Interrupted);
     }
@@ -688,34 +805,45 @@ fn require_real_directory(path: &Path) -> Result<()> {
 }
 
 fn create_locked(context: &Context) -> Result<Session> {
-    let (id, dir) = loop {
-        let id = Uuid::new_v4().to_string();
-        let dir = context.sessions_dir().join(&id);
-        match std::fs::create_dir(&dir) {
-            Ok(()) => break (id, dir),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(Error::io("create", dir, error)),
-        }
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
-            .map_err(|error| Error::io("set permissions on", &dir, error))?;
-    }
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
+    let sessions = context.sessions_dir();
+    let staging = tempfile::Builder::new()
+        .prefix(".new-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(&sessions)
+        .map_err(|e| Error::io("stage new session in", &sessions, e))?;
+    let id = Uuid::new_v4().to_string();
+    let dir = sessions.join(&id);
     let session = Session {
-        id: id.clone(),
+        id,
         log_path: dir.join("log.jsonl"),
         attachments_dir: context.attachments_dir(),
         dir,
     };
-    let log = SessionLog {
-        id,
-        created_at: now(),
-        turns: Vec::new(),
+    let staged_log = staging.path().join("log.jsonl");
+    let create = |path: &Path| {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| Error::io("create", path, e))?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| Error::io("set permissions on", path, e))?;
+        Ok(file)
     };
-    save_log(&session.log_path, log)?;
+    create(&staging.path().join(".lock"))?;
+    let mut file = create(&staged_log)?;
+    wal::create(&session, &mut file)?;
+    sync_file(&file, &staged_log)?;
+    sync_directory(staging.path())?;
+    std::fs::rename(staging.path(), &session.dir)
+        .map_err(|e| Error::io("publish session", &session.dir, e))?;
+    sync_directory(&sessions)?;
+    sync_directory(&context.lm_dir)?;
+    sync_directory(&context.root)?;
+    flush_directory_changes(&file, &session.log_path)?;
     set_current(context, &session)?;
     Ok(session)
 }
@@ -736,7 +864,11 @@ fn set_current(context: &Context, session: &Session) -> Result<()> {
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary);
     }
-    result
+    result?;
+    sync_directory(&context.lm_dir)?;
+    #[cfg(target_os = "macos")]
+    wal::flush(session)?;
+    Ok(())
 }
 
 async fn lock_session_dir(dir: &Path, mode: LockMode, cancellation: &Cancellation) -> Result<File> {
@@ -757,97 +889,6 @@ impl Session {
             _lock: lock_session_dir(&self.dir, LockMode::Shared, cancellation).await?,
         }))
     }
-}
-
-fn load_log(path: &Path) -> Result<SessionLog> {
-    let contents = std::fs::read_to_string(path).map_err(|error| Error::io("read", path, error))?;
-    let mut records = Vec::new();
-    for (index, line) in contents.lines().enumerate() {
-        if line.trim().is_empty() {
-            return Err(Error::InvalidSession {
-                path: path.to_path_buf(),
-                message: format!("empty line at {}", index + 1),
-            });
-        }
-        let record =
-            serde_json::from_str::<Record>(line).map_err(|error| Error::InvalidSession {
-                path: path.to_path_buf(),
-                message: format!("line {}: {error}", index + 1),
-            })?;
-        records.push(record);
-    }
-
-    let Some(first) = records.first() else {
-        return Err(Error::InvalidSession {
-            path: path.to_path_buf(),
-            message: "empty log".into(),
-        });
-    };
-    let (version, id, created_at) = match first {
-        Record::Session {
-            version,
-            id,
-            created_at,
-        } => (*version, id.clone(), created_at.clone()),
-        Record::Turn { .. } => {
-            return Err(Error::InvalidSession {
-                path: path.to_path_buf(),
-                message: "first record is not a session header".into(),
-            });
-        }
-    };
-    if version != SCHEMA_VERSION && version != PREVIOUS_SCHEMA_VERSION {
-        return Err(Error::InvalidSession {
-            path: path.to_path_buf(),
-            message: format!(
-                "unsupported schema version {version}; expected {PREVIOUS_SCHEMA_VERSION} or {SCHEMA_VERSION}"
-            ),
-        });
-    }
-    let mut turns = Vec::new();
-    for record in records.into_iter().skip(1) {
-        match record {
-            Record::Turn { turn } => {
-                turns.push(turn);
-            }
-            Record::Session { .. } => {
-                return Err(Error::InvalidSession {
-                    path: path.to_path_buf(),
-                    message: "duplicate session header".into(),
-                });
-            }
-        }
-    }
-    Ok(SessionLog {
-        id,
-        created_at,
-        turns,
-    })
-}
-
-fn save_log(path: &Path, log: SessionLog) -> Result<()> {
-    atomic_replace(path, ".log.", true, |file, temporary| {
-        write_record(
-            file,
-            &Record::Session {
-                version: SCHEMA_VERSION,
-                id: log.id,
-                created_at: log.created_at,
-            },
-            temporary,
-        )?;
-        for turn in log.turns {
-            write_record(file, &Record::Turn { turn }, temporary)?;
-        }
-        Ok(())
-    })
-}
-
-fn write_record(file: &mut File, record: &Record, path: &Path) -> Result<()> {
-    serde_json::to_writer(&mut *file, record)
-        .map_err(|error| Error::Message(format!("serialize {}: {error}", path.display())))?;
-    file.write_all(b"\n")
-        .map_err(|error| Error::io("write", path, error))
 }
 
 #[cfg(test)]

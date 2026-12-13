@@ -23,12 +23,14 @@ use lm_core::{
 };
 use lm_state::{
     config::{EffectiveSandboxConfig, ModelSelection},
+    session::SessionWriter,
     skills::PreparedSkills,
 };
 
 use crate::{
     model,
     progress::{ProgressCalls, ProgressHook},
+    recording::Recording,
     sandbox::{SandboxStart, SandboxTurn},
     tools,
 };
@@ -84,6 +86,7 @@ pub struct AgentRequest<'a> {
     pub attachments: &'a [lm_state::session::PreparedAttachment],
     pub attachment_paths: &'a [PathBuf],
     pub session: Option<InvocationSession>,
+    pub writer: Option<SessionWriter>,
     pub events: EventSink,
     pub cancellation: Cancellation,
 }
@@ -100,15 +103,24 @@ struct InvocationPrompt<'a> {
     skill_catalog: Option<&'a str>,
     user: &'a str,
     attachments: &'a [lm_state::session::PreparedAttachment],
+    recording: Option<Recording>,
 }
 
 /// Own one complete agent invocation, including sandbox cancellation and
 /// shutdown. Every exit after sandbox creation passes through cleanup.
-pub async fn run(request: AgentRequest<'_>) -> Result<AgentOutcome> {
+pub async fn run(mut request: AgentRequest<'_>) -> Result<AgentOutcome> {
+    let recording = request
+        .writer
+        .take()
+        .map(|writer| Recording::new(writer, request.history.len()));
     let catalog = request.skills.as_ref().map(skill_context);
     let sandbox = tokio::select! {
-        result = SandboxTurn::start_configured(SandboxStart { config: request.sandbox, workspace_root: request.workspace_root, cwd: request.cwd, allow_writes: request.allow_writes, ports: request.ports, remote_ports: request.remote_ports, skills: request.skills, mounts: request.mounts }) => result?,
-        _ = request.cancellation.cancelled() => return Err(Error::Interrupted),
+        result = SandboxTurn::start_configured(SandboxStart { config: request.sandbox, workspace_root: request.workspace_root, cwd: request.cwd, allow_writes: request.allow_writes, ports: request.ports, remote_ports: request.remote_ports, skills: request.skills, mounts: request.mounts }) => result,
+        _ = request.cancellation.cancelled() => Err(Error::Interrupted),
+    };
+    let sandbox = match sandbox {
+        Ok(sandbox) => sandbox,
+        Err(error) => return settle(recording.as_ref(), Err(error)),
     };
 
     let heading = InvocationHeading {
@@ -128,22 +140,27 @@ pub async fn run(request: AgentRequest<'_>) -> Result<AgentOutcome> {
         heading,
         request.events,
         request.cancellation,
-        |sandbox, events| async move {
-            let model = model::connect(request.model).await?;
-            run_with_model(
-                model,
-                sandbox,
-                request.effort,
-                InvocationPrompt {
-                    history: request.history,
-                    project: request.project_prompt,
-                    skill_catalog: catalog.as_deref(),
-                    user: request.prompt,
-                    attachments: request.attachments,
-                },
-                events,
-            )
-            .await
+        recording.as_ref(),
+        |sandbox, events| {
+            let recording = recording.clone();
+            async move {
+                let model = model::connect(request.model).await?;
+                run_with_model(
+                    model,
+                    sandbox,
+                    request.effort,
+                    InvocationPrompt {
+                        history: request.history,
+                        project: request.project_prompt,
+                        skill_catalog: catalog.as_deref(),
+                        user: request.prompt,
+                        attachments: request.attachments,
+                        recording,
+                    },
+                    events,
+                )
+                .await
+            }
         },
     )
     .await
@@ -154,6 +171,7 @@ async fn run_started<F: Future<Output = Result<AgentOutcome>>>(
     heading: InvocationHeading,
     events: EventSink,
     cancellation: Cancellation,
+    recording: Option<&Recording>,
     run: impl FnOnce(SandboxTurn, EventSink) -> F,
 ) -> Result<AgentOutcome> {
     events.emit(ProgressEvent::InvocationHeading(Box::new(heading)));
@@ -168,10 +186,23 @@ async fn run_started<F: Future<Output = Result<AgentOutcome>>>(
         }
     };
 
+    // Commit the terminal record before shutdown can delay us. Never use `?`
+    // here: a storage error must go through the same sandbox cleanup path.
+    let result = settle(recording, result);
     if let Err(error) = sandbox.shutdown().await {
         events.emit(ProgressEvent::Warning(format!(
             "failed to clean up sandbox: {error}"
         )));
+    }
+    if let Ok(outcome) = &result {
+        events.emit(ProgressEvent::FinalResponse(outcome.output.clone()));
+    }
+    result
+}
+
+fn settle(recording: Option<&Recording>, result: Result<AgentOutcome>) -> Result<AgentOutcome> {
+    if let Some(recording) = recording {
+        recording.finish(&result)?;
     }
     result
 }
@@ -197,6 +228,7 @@ async fn run_with_model(
         skill_catalog,
         user: prompt,
         attachments,
+        recording,
     } = invocation;
     let handlers = Handlers::default();
     let model_key = HandlerKey::from("model");
@@ -213,8 +245,12 @@ async fn run_with_model(
         .name("lm")
         .preamble(mount_preamble(sandbox.allow_writes(), sandbox.mounts()))
         .tool_server_handle(tool_server)
-        .default_max_turns(MAX_TURNS)
-        .add_hook(ProgressHook::new(events.clone(), progress_calls));
+        .default_max_turns(MAX_TURNS);
+    builder = builder.add_hook(ProgressHook::new(events.clone(), progress_calls));
+    if let Some(recording) = &recording {
+        // Observe the effective dispatch after any argument-rewriting hooks.
+        builder = builder.add_hook(recording.clone());
+    }
     if let Some(project_prompt) = project_prompt {
         builder = builder.context(project_prompt);
     }
@@ -252,9 +288,11 @@ async fn run_with_model(
 
     let response = loop {
         match stream.next().await {
-            Some(Ok(MultiTurnStreamItem::FinalResponse(response))) => {
-                events.emit(ProgressEvent::FinalResponse(response.output()));
-                break response;
+            Some(Ok(MultiTurnStreamItem::FinalResponse(response))) => break response,
+            Some(Ok(MultiTurnStreamItem::ToolResult { tool_result })) => {
+                if let Some(recording) = &recording {
+                    recording.observe_commit(tool_result);
+                }
             }
             Some(Ok(_)) => {}
             Some(Err(error)) => return Err(Error::Agent(error.to_string())),
@@ -274,8 +312,14 @@ async fn run_with_model(
 }
 
 #[cfg(test)]
+mod recording_tests;
+
+#[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        recording_tests::{heading, start_recording},
+        *,
+    };
     use rig::test_utils::{MockCompletionModel, MockError, MockStreamEvent};
 
     #[test]
@@ -284,31 +328,19 @@ mod tests {
         assert_eq!(preamble(true), PREAMBLE);
     }
 
-    fn heading(workspace: &Path) -> InvocationHeading {
-        InvocationHeading {
-            workspace_root: workspace.to_owned(),
-            session: None,
-            model: "openai/test".into(),
-            effort: Some(ReasoningEffort::High),
-            allow_writes: false,
-            ports: Vec::new(),
-            remote_ports: Vec::new(),
-            prompt: "Read the note".into(),
-            attachment_paths: Vec::new(),
-            mounts: Vec::new(),
-        }
-    }
-
     #[tokio::test]
     async fn heading_is_kept_on_provider_setup_failure_after_startup() {
         let temp = tempfile::tempdir().unwrap();
         let expected = heading(temp.path());
+        let (session, writer, history) = start_recording(temp.path(), &expected.prompt).await;
+        let recording = Recording::new(writer, history.len());
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
         let result = run_started(
             SandboxTurn::for_test(temp.path()),
             expected.clone(),
             EventSink::new(sender),
             Cancellation::new(),
+            Some(&recording),
             |_, _| async { Err(Error::Agent("provider setup failed".into())) },
         )
         .await;
@@ -317,6 +349,17 @@ mod tests {
             matches!(events.try_recv(), Ok(ProgressEvent::InvocationHeading(actual)) if *actual == expected)
         );
         assert!(events.try_recv().is_err());
+        drop(recording);
+        let guard = session.lock_shared(&Cancellation::new()).await.unwrap();
+        assert_eq!(
+            guard.load().unwrap().invocations[0].status(),
+            "failed (model or agent)"
+        );
+        assert!(
+            !std::fs::read_to_string(session.log_path)
+                .unwrap()
+                .contains("provider setup failed")
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -360,22 +403,26 @@ mod tests {
         let request_log = model.clone();
         let (progress, mut events) = tokio::sync::mpsc::unbounded_channel();
         let expected = heading(temp.path());
+        let (session, writer, history) = start_recording(temp.path(), &expected.prompt).await;
+        let recording = Recording::new(writer, history.len());
         let outcome = run_started(
             SandboxTurn::for_test(temp.path()),
             expected.clone(),
             EventSink::new(progress),
             Cancellation::new(),
+            Some(&recording),
             |sandbox, events| {
                 run_with_model(
                     model,
                     sandbox,
                     expected.effort,
                     InvocationPrompt {
-                        history: Vec::new(),
+                        history,
                         project: Some("Follow the repository rules."),
                         skill_catalog: None,
                         user: &expected.prompt,
                         attachments: &[],
+                        recording: Some(recording.clone()),
                     },
                     events,
                 )
@@ -383,6 +430,9 @@ mod tests {
         )
         .await
         .unwrap();
+        drop(recording);
+        let log = std::fs::read_to_string(session.log_path).unwrap();
+        assert!(!log.contains("failed-call") && !log.contains("discard this incomplete response"));
         assert_eq!(outcome.output, "I read the note.");
         assert!(request_log.requests().iter().all(|request| {
             request.options.reasoning == Some(Reasoning::Effort(Effort::High))
@@ -413,6 +463,7 @@ mod tests {
         assert!(!preamble(false).contains("Follow the repository rules."));
         assert!(!outcome.messages.is_empty());
         let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(events.iter().any(|event| matches!(event, ProgressEvent::FinalResponse(text) if text == "I read the note.")));
         assert!(
             matches!(events.first(), Some(ProgressEvent::InvocationHeading(actual)) if **actual == expected)
         );
@@ -430,9 +481,6 @@ mod tests {
         );
         assert!(events.iter().any(
             |event| matches!(event, ProgressEvent::TextDelta(text) if text.contains("discard"))
-        ));
-        assert!(events.iter().any(
-            |event| matches!(event, ProgressEvent::FinalResponse(text) if text == "I read the note.")
         ));
         assert_eq!(
             events
@@ -521,6 +569,7 @@ mod tests {
                 skill_catalog: Some(&catalog),
                 user: "Try demo",
                 attachments: &[],
+                recording: None,
             },
             EventSink::new(progress),
         )
@@ -566,6 +615,7 @@ mod tests {
                     skill_catalog: None,
                     user: "Do it",
                     attachments: &[],
+                    recording: None,
                 },
                 EventSink::new(progress),
             ),
@@ -630,6 +680,7 @@ mod tests {
                 skill_catalog: None,
                 user: "Inspect it",
                 attachments: &[],
+                recording: None,
             },
             EventSink::new(progress),
         )
@@ -685,6 +736,7 @@ mod tests {
                 skill_catalog: None,
                 user: "Describe the image",
                 attachments: std::slice::from_ref(&attachment),
+                recording: None,
             },
             EventSink::new(progress),
         )
@@ -740,6 +792,7 @@ mod tests {
                 skill_catalog: None,
                 user: "Show the log",
                 attachments: &[],
+                recording: None,
             },
             EventSink::new(progress),
         )
@@ -778,6 +831,7 @@ mod tests {
                 skill_catalog: None,
                 user: "Do it",
                 attachments: &[],
+                recording: None,
             },
             EventSink::new(progress),
         )

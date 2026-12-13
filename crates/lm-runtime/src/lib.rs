@@ -2,6 +2,7 @@ mod agent;
 mod model;
 mod oauth;
 mod progress;
+mod recording;
 mod retry;
 mod sandbox;
 mod sandbox_forward;

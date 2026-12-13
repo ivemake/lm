@@ -1,0 +1,504 @@
+use super::*;
+use rig::test_utils::{MockCompletionModel, MockError, MockStreamEvent};
+
+pub(super) async fn start_recording(
+    root: &Path,
+    prompt: &str,
+) -> (lm_state::session::Session, SessionWriter, Vec<Message>) {
+    let context = lm_state::context::initialize(root).unwrap();
+    let cancel = Cancellation::new();
+    let (session, _) = lm_state::session::current_or_create(&context, &cancel)
+        .await
+        .unwrap();
+    let (writer, history) = session
+        .lock_exclusive(&cancel)
+        .await
+        .unwrap()
+        .start(prompt.into(), "mock".into(), "test".into(), &[])
+        .unwrap();
+    (session, writer, history)
+}
+
+#[tokio::test]
+async fn wal_intent_failure_prevents_tool_side_effects() {
+    let workspace = tempfile::tempdir_in("/tmp").unwrap();
+    let path = workspace.path().join("note.txt");
+    std::fs::write(&path, "original").unwrap();
+    let (_, mut writer, history) = start_recording(workspace.path(), "Edit the note").await;
+    // Rig assigns ID 1 to the model request and ID 2 to its first tool call.
+    // Reserve ID 2 so the writer is healthy until the dispatch hook appends its intent.
+    writer
+        .record_tool_intent(2, 1, "seeded".into(), "edit".into(), serde_json::json!({}))
+        .unwrap();
+    let recording = Recording::new(writer, history.len());
+    let model = MockCompletionModel::from_stream_turns([vec![
+        MockStreamEvent::tool_call(
+            "edit-1",
+            "edit",
+            serde_json::json!({
+                "path": "note.txt", "old_text": "original", "new_text": "changed"
+            }),
+        ),
+        MockStreamEvent::final_response_with_total_tokens(0),
+    ]]);
+    let (events, _) = tokio::sync::mpsc::unbounded_channel();
+    let result = run_with_model(
+        model,
+        SandboxTurn::for_test_with_allow_writes(workspace.path(), true),
+        None,
+        InvocationPrompt {
+            history,
+            project: None,
+            skill_catalog: None,
+            user: "Edit the note",
+            attachments: &[],
+            recording: Some(recording.clone()),
+        },
+        EventSink::new(events),
+    )
+    .await;
+    assert!(result.is_err());
+    let error = recording.finish(&result).unwrap_err();
+    assert!(
+        matches!(&error, Error::InvalidSession { message, .. } if message == "duplicate tool intent"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "original");
+}
+
+#[tokio::test]
+async fn wal_preserves_canonical_media_and_tool_batch_messages() {
+    use lm_state::session::Event;
+
+    const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==";
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let workspace = tempfile::tempdir_in("/tmp").unwrap();
+    std::fs::write(
+        workspace.path().join("pixel.png"),
+        STANDARD.decode(PIXEL).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(workspace.path().join("note.txt"), "contents").unwrap();
+    let (session, writer, history) = start_recording(workspace.path(), "Check both files").await;
+    let recording = Recording::new(writer, history.len());
+    let model = MockCompletionModel::from_stream_turns([
+        vec![
+            MockStreamEvent::text("I'll inspect the two files."),
+            MockStreamEvent::tool_call("read-1", "read", serde_json::json!({"path":"pixel.png"})),
+            MockStreamEvent::tool_call("read-2", "read", serde_json::json!({"path":"note.txt"})),
+            MockStreamEvent::final_response_with_total_tokens(0),
+        ],
+        vec![
+            MockStreamEvent::text("Done."),
+            MockStreamEvent::final_response_with_total_tokens(0),
+        ],
+    ]);
+    let (events, _) = tokio::sync::mpsc::unbounded_channel();
+    let result = run_with_model(
+        model,
+        SandboxTurn::for_test(workspace.path()),
+        None,
+        InvocationPrompt {
+            history,
+            project: None,
+            skill_catalog: None,
+            user: "Check both files",
+            attachments: &[],
+            recording: Some(recording.clone()),
+        },
+        EventSink::new(events),
+    )
+    .await;
+    recording.finish(&result).unwrap();
+    drop(recording);
+    let guard = session.lock_shared(&Cancellation::new()).await.unwrap();
+    assert_eq!(guard.history().unwrap(), result.unwrap().messages);
+    let log = guard.load().unwrap();
+    let invocation = &log.invocations[0];
+    use Event::{Checkpoint, ToolIntent, ToolOutcome};
+    assert!(matches!(invocation.events.as_slice(), [
+            ToolIntent { dispatch_id: a, .. }, ToolOutcome { dispatch_id: b, .. },
+            ToolIntent { dispatch_id: c, .. }, ToolOutcome { dispatch_id: d, .. },
+            Checkpoint { messages: batch }, Checkpoint { messages: reply },
+        ] if a == b && c == d && a != c && batch.len() == 2 && reply.len() == 1));
+    assert_eq!(invocation.response(), Some("Done."));
+    assert!(
+        !std::fs::read_to_string(session.log_path)
+            .unwrap()
+            .contains(PIXEL)
+    );
+}
+
+#[tokio::test]
+async fn rejected_input_stays_in_the_log_but_not_in_the_next_model_request() {
+    use lm_state::session::PreparedAttachment;
+
+    let workspace = tempfile::tempdir_in("/tmp").unwrap();
+    let (session, mut writer, _) = start_recording(workspace.path(), "earlier prompt").await;
+    writer
+        .complete(
+            [&Message::assistant("earlier reply")],
+            "earlier reply".into(),
+        )
+        .unwrap();
+    drop(writer);
+
+    let cancel = Cancellation::new();
+    let path = workspace.path().join("reject.pdf");
+    std::fs::write(&path, "%PDF-1.0\n").unwrap();
+    let attachments = [PreparedAttachment::read(&path).unwrap()];
+    let rejected_prompt = "rejected prompt";
+    let (writer, history) = session
+        .lock_exclusive(&cancel)
+        .await
+        .unwrap()
+        .start(
+            rejected_prompt.into(),
+            "mock".into(),
+            "test".into(),
+            &attachments,
+        )
+        .unwrap();
+    let recording = Recording::new(writer, history.len());
+    let model = MockCompletionModel::from_stream_turns([vec![MockStreamEvent::Error(
+        MockError::Request("unsupported document".into()),
+    )]]);
+    let (events, _) = tokio::sync::mpsc::unbounded_channel();
+    let result = run_with_model(
+        model.clone(),
+        SandboxTurn::for_test(workspace.path()),
+        None,
+        InvocationPrompt {
+            history,
+            project: None,
+            skill_catalog: None,
+            user: rejected_prompt,
+            attachments: &attachments,
+            recording: Some(recording.clone()),
+        },
+        EventSink::new(events),
+    )
+    .await;
+    assert!(
+        result
+            .as_ref()
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported document")
+    );
+    // The failed request did carry the document.
+    let rejected = serde_json::to_string(&model.requests()[0].chat_history).unwrap();
+    assert!(rejected.contains("JVBERi0xLjAK"));
+    recording.finish(&result).unwrap();
+    drop(recording);
+
+    let guard = session.lock_shared(&cancel).await.unwrap();
+    let log = guard.load().unwrap();
+    let failed = &log.invocations[1];
+    assert_eq!(failed.id, 2);
+    assert_eq!(failed.prompt, rejected_prompt);
+    assert_eq!(failed.attachments.len(), 1);
+    assert_eq!(failed.status(), "failed (model or agent)");
+    let read_only_history = guard.history().unwrap();
+    drop(guard);
+
+    let (writer, history) = session
+        .lock_exclusive(&cancel)
+        .await
+        .unwrap()
+        .start("next prompt".into(), "mock".into(), "test".into(), &[])
+        .unwrap();
+    assert_eq!(history, read_only_history);
+    let recording = Recording::new(writer, history.len());
+    let model = MockCompletionModel::from_stream_turns([vec![
+        MockStreamEvent::text("Done."),
+        MockStreamEvent::final_response_with_total_tokens(0),
+    ]]);
+    let (events, _) = tokio::sync::mpsc::unbounded_channel();
+    let result = run_with_model(
+        model.clone(),
+        SandboxTurn::for_test(workspace.path()),
+        None,
+        InvocationPrompt {
+            history,
+            project: None,
+            skill_catalog: None,
+            user: "next prompt",
+            attachments: &[],
+            recording: Some(recording.clone()),
+        },
+        EventSink::new(events),
+    )
+    .await;
+    assert!(result.is_ok());
+    recording.finish(&result).unwrap();
+    let sent = serde_json::to_string(&model.requests()[0].chat_history).unwrap();
+    assert!(sent.contains("earlier prompt") && sent.contains("earlier reply"));
+    assert!(sent.contains("Previous invocation 2 was failed") && sent.contains("next prompt"));
+    assert!(!sent.contains(rejected_prompt) && !sent.contains("JVBERi0xLjAK"));
+}
+
+#[tokio::test]
+async fn rejected_tool_result_stays_in_the_log_but_not_in_the_next_model_request() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use lm_state::session::{Event, InvocationEnd, ToolOutcome};
+
+    const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==";
+    let workspace = tempfile::tempdir_in("/tmp").unwrap();
+    let root = workspace.path();
+    std::fs::write(root.join("note.txt"), "previously accepted result").unwrap();
+    std::fs::write(root.join("pixel.png"), STANDARD.decode(PIXEL).unwrap()).unwrap();
+    let (session, writer, history) = start_recording(root, "Inspect both files").await;
+    let recording = Recording::new(writer, history.len());
+    let model = MockCompletionModel::from_stream_turns([
+        vec![
+            MockStreamEvent::tool_call("text-call", "read", serde_json::json!({"path":"note.txt"})),
+            MockStreamEvent::final_response_with_total_tokens(0),
+        ],
+        vec![
+            MockStreamEvent::tool_call(
+                "image-call",
+                "read",
+                serde_json::json!({"path":"pixel.png"}),
+            ),
+            MockStreamEvent::final_response_with_total_tokens(0),
+        ],
+        vec![MockStreamEvent::Error(MockError::Request(
+            "unsupported image".into(),
+        ))],
+    ]);
+    let (events, _) = tokio::sync::mpsc::unbounded_channel();
+    let result = run_with_model(
+        model.clone(),
+        SandboxTurn::for_test(root),
+        None,
+        InvocationPrompt {
+            history,
+            project: None,
+            skill_catalog: None,
+            user: "Inspect both files",
+            attachments: &[],
+            recording: Some(recording.clone()),
+        },
+        EventSink::new(events),
+    )
+    .await;
+    assert!(
+        result
+            .as_ref()
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported image")
+    );
+    let rejected = serde_json::to_string(&model.requests()[2].chat_history).unwrap();
+    assert!(rejected.contains(PIXEL));
+    recording.finish(&result).unwrap();
+    drop(recording);
+
+    let cancel = Cancellation::new();
+    let guard = session.lock_shared(&cancel).await.unwrap();
+    let log = guard.load().unwrap();
+    let failed = &log.invocations[0];
+    assert!(matches!(
+        failed.end,
+        Some(InvocationEnd::Failed {
+            accepted_checkpoints: 1,
+            ..
+        })
+    ));
+    assert_eq!(
+        failed.tools().collect::<Vec<_>>(),
+        [("read", Some(ToolOutcome::Success)); 2]
+    );
+    assert_eq!(
+        failed
+            .events
+            .iter()
+            .filter(|e| matches!(e, Event::Checkpoint { .. }))
+            .count(),
+        2
+    );
+    let read_only_history = guard.history().unwrap();
+    drop(guard);
+
+    let (_writer, history) = session
+        .lock_exclusive(&cancel)
+        .await
+        .unwrap()
+        .start(
+            "What did the note say?".into(),
+            "mock".into(),
+            "test".into(),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(history, read_only_history);
+    let model = MockCompletionModel::from_stream_turns([vec![
+        MockStreamEvent::text("Done."),
+        MockStreamEvent::final_response_with_total_tokens(0),
+    ]]);
+    let (events, _) = tokio::sync::mpsc::unbounded_channel();
+    run_with_model(
+        model.clone(),
+        SandboxTurn::for_test(root),
+        None,
+        InvocationPrompt {
+            history,
+            project: None,
+            skill_catalog: None,
+            user: "What did the note say?",
+            attachments: &[],
+            recording: None,
+        },
+        EventSink::new(events),
+    )
+    .await
+    .unwrap();
+    let sent = serde_json::to_string(&model.requests()[0].chat_history).unwrap();
+    assert!(sent.contains("previously accepted result") && sent.contains("2 tools succeeded"));
+    assert!(!sent.contains("image-call") && !sent.contains(PIXEL));
+}
+
+async fn cancelled_edit_is_remembered(workspace: &Path, sandbox: SandboxTurn) {
+    let (session, writer, history) = start_recording(workspace, "Edit the note").await;
+    let recording = Recording::new(writer, history.len());
+    let model = MockCompletionModel::from_stream_turns([
+        vec![
+            MockStreamEvent::tool_call(
+                "edit-1",
+                "edit",
+                serde_json::json!({
+                    "path": "note.txt", "old_text": "original", "new_text": "changed"
+                }),
+            ),
+            MockStreamEvent::final_response_with_total_tokens(0),
+        ],
+        vec![MockStreamEvent::Error(MockError::ProviderResponse(
+            rig::ProviderResponseError::new(reqwest::StatusCode::SERVICE_UNAVAILABLE, "retry me"),
+        ))],
+    ]);
+    let heading = heading(workspace);
+    let cancel = Cancellation::new();
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let cancel_during_retry = async {
+        while let Some(event) = events.recv().await {
+            if matches!(event, ProgressEvent::LlmRequestRetry { .. }) {
+                cancel.cancel();
+                return;
+            }
+        }
+    };
+    let run = run_started(
+        sandbox,
+        heading,
+        EventSink::new(sender),
+        cancel.clone(),
+        Some(&recording),
+        |sandbox, events| {
+            run_with_model(
+                model,
+                sandbox,
+                None,
+                InvocationPrompt {
+                    history,
+                    project: None,
+                    skill_catalog: None,
+                    user: "Edit the note",
+                    attachments: &[],
+                    recording: Some(recording.clone()),
+                },
+                events,
+            )
+        },
+    );
+    let (result, ()) = tokio::join!(run, cancel_during_retry);
+    assert!(matches!(result, Err(Error::Interrupted)));
+    drop(recording);
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("note.txt")).unwrap(),
+        "changed"
+    );
+
+    let guard = session.lock_shared(&cancel).await.unwrap();
+    assert_eq!(
+        guard.load().unwrap().invocations[0].status(),
+        "interrupted; 1 tool succeeded"
+    );
+    let history = guard.history().unwrap();
+    assert_eq!(history[0], Message::user("Edit the note"));
+    assert_eq!(history.iter().flat_map(Message::results).count(), 1);
+    let model = MockCompletionModel::from_stream_turns([vec![
+        MockStreamEvent::text("Done."),
+        MockStreamEvent::final_response_with_total_tokens(0),
+    ]]);
+    let (sender, _) = tokio::sync::mpsc::unbounded_channel();
+    run_with_model(
+        model.clone(),
+        SandboxTurn::for_test(workspace),
+        None,
+        InvocationPrompt {
+            history,
+            project: None,
+            skill_catalog: None,
+            user: "What changed?",
+            attachments: &[],
+            recording: None,
+        },
+        EventSink::new(sender),
+    )
+    .await
+    .unwrap();
+    let requests = model.requests();
+    assert_eq!(requests.len(), 1);
+    let sent = serde_json::to_string(&requests[0].chat_history).unwrap();
+    assert!(sent.contains("Previous invocation 1 was interrupted"));
+    assert!(sent.contains("Edit the note"));
+    assert!(sent.contains("What changed?"));
+}
+
+#[tokio::test]
+async fn wal_remembers_a_cancelled_edit() {
+    let workspace = tempfile::tempdir_in("/tmp").unwrap();
+    std::fs::write(workspace.path().join("note.txt"), "original").unwrap();
+    cancelled_edit_is_remembered(
+        workspace.path(),
+        SandboxTurn::for_test_with_allow_writes(workspace.path(), true),
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires the microsandbox runtime and hardware virtualization"]
+async fn real_microvm_wal_remembers_a_cancelled_edit() {
+    use lm_state::config::SandboxImageSource;
+
+    let workspace = tempfile::tempdir_in("/tmp").unwrap();
+    lm_state::context::initialize(workspace.path()).unwrap();
+    std::fs::write(workspace.path().join("note.txt"), "original").unwrap();
+    let config = EffectiveSandboxConfig {
+        image: SandboxImageSource::Oci("alpine".into()),
+        memory_mib: 512,
+        vcpus: 1,
+        network_allowlist: Vec::new(),
+        dns_nameservers: Vec::new(),
+    };
+    let sandbox = SandboxTurn::start(&config, workspace.path(), workspace.path(), true, &[])
+        .await
+        .unwrap();
+    cancelled_edit_is_remembered(workspace.path(), sandbox).await;
+}
+
+pub(super) fn heading(workspace: &Path) -> InvocationHeading {
+    InvocationHeading {
+        workspace_root: workspace.to_owned(),
+        session: None,
+        model: "openai/test".into(),
+        effort: Some(ReasoningEffort::High),
+        allow_writes: false,
+        ports: Vec::new(),
+        remote_ports: Vec::new(),
+        prompt: "Read the note".into(),
+        attachment_paths: Vec::new(),
+        mounts: Vec::new(),
+    }
+}

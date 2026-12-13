@@ -10,9 +10,9 @@ use lm_state::{
     config::{self, CODEX_PROVIDER, ConfigPaths, EffectiveSandboxConfig},
     context::{self, Context},
     history::Message,
-    session::{self, PreparedAttachment, SessionWriteGuard, Turn},
+    session::{self, Event, PreparedAttachment, SessionWriteGuard},
 };
-use lm_terminal::{CommandOutput, SavedTurn};
+use lm_terminal::{CommandOutput, SavedReply, SavedTurn};
 
 pub struct Invocation {
     context: Option<Context>,
@@ -90,7 +90,18 @@ impl Invocation {
         };
         let context = context.as_ref().or(initialized.as_ref());
         let prepared = prepare_session(context, options.new, options.btw, &cancellation).await?;
-        let started_at = session::now();
+        if cancellation.is_cancelled() {
+            return Err(Error::Interrupted);
+        }
+        let (writer, history) = match prepared.guard {
+            Some(guard) => {
+                let (provider, model) = selection.parts();
+                let (writer, history) =
+                    guard.start(prompt.clone(), provider.into(), model.into(), &attachments)?;
+                (Some(writer), history)
+            }
+            None => (None, prepared.history),
+        };
 
         let outcome = agent::run(AgentRequest {
             model: &selection,
@@ -105,7 +116,8 @@ impl Invocation {
             mounts: &mounts,
             attachment_paths: &attachment_paths,
             session: prepared.session,
-            history: prepared.history,
+            history,
+            writer,
             project_prompt: project_prompt.as_deref(),
             skills,
             prompt: &prompt,
@@ -114,21 +126,6 @@ impl Invocation {
         })
         .await?;
 
-        if let Some(guard) = prepared.guard {
-            let attachment_refs = guard.store_attachments(&attachments)?;
-            let messages = guard.store_messages(outcome.messages)?;
-            let (provider, model) = selection.parts();
-            guard.append(Turn {
-                started_at,
-                completed_at: session::now(),
-                provider: provider.to_owned(),
-                model: model.to_owned(),
-                prompt,
-                attachments: attachment_refs,
-                response: outcome.output.clone(),
-                messages,
-            })?;
-        }
         Ok(CommandOutput::Text(outcome.output))
     }
 }
@@ -152,10 +149,10 @@ pub async fn execute_command(
             let context = context::discover(cwd)?;
             return status(context.as_ref(), paths, cancellation, full).await;
         }
-        Command::Show { turn } => return show(cwd, turn, cancellation).await,
+        Command::Show { turn, events } => return show(cwd, turn, events, cancellation).await,
         Command::Skills => list_skills(cwd, paths, cancellation).await,
         Command::Templates => list_templates(cwd, paths, cancellation).await,
-        Command::Sessions { all, limit } => sessions(cwd, all, limit, cancellation).await,
+        Command::Sessions { all, limit } => sessions(cwd, all, limit, events, cancellation).await,
         Command::Switch { session_id } => {
             let context = context::discover(cwd)?.ok_or(Error::NoContext)?;
             let selected = session::switch(&context, &session_id, cancellation).await?;
@@ -281,14 +278,33 @@ async fn sessions(
     cwd: &Path,
     all: bool,
     limit: Option<std::num::NonZeroUsize>,
+    events: &EventSink,
     cancellation: &Cancellation,
 ) -> Result<String> {
     let context = context::discover(cwd)?.ok_or(Error::NoContext)?;
-    let summaries = session::list(&context, cancellation).await?;
+    let session::SessionListing {
+        summaries,
+        skipped_legacy,
+    } = session::list(&context, cancellation).await?;
     let current = session::current(&context)?;
+    if skipped_legacy > 0 {
+        let noun = if skipped_legacy == 1 {
+            "session"
+        } else {
+            "sessions"
+        };
+        events.emit(lm_core::ProgressEvent::Warning(format!(
+            "skipped {skipped_legacy} legacy {noun}; older logs are not migrated"
+        )));
+    }
     let total = summaries.len();
     if total == 0 {
-        return Ok("No sessions found.\n".into());
+        return Ok(if skipped_legacy == 0 {
+            "No sessions found.\n"
+        } else {
+            "No compatible sessions found.\n"
+        }
+        .into());
     }
     let shown = if all {
         total
@@ -310,7 +326,7 @@ async fn sessions(
             .first_prompt
             .as_deref()
             .map(history_excerpt)
-            .unwrap_or_else(|| "(no turns)".into());
+            .unwrap_or_else(|| "(no invocations)".into());
         output.push_str(&format!(
             "{marker} {:36}  {:15}  {prompt}\n",
             summary.id,
@@ -349,27 +365,29 @@ fn relative_time(
 async fn show(
     cwd: &Path,
     turn: Option<std::num::NonZeroUsize>,
+    events: bool,
     cancellation: &Cancellation,
 ) -> Result<CommandOutput> {
     let context = context::discover(cwd)?.ok_or(Error::NoContext)?;
     let current = session::current(&context)?.ok_or(Error::NoCurrentSession)?;
     let guard = current.lock_shared(cancellation).await?;
     let log = guard.load()?;
-    if log.turns.is_empty() {
-        return Err(Error::Message(
-            "current session has no completed turns".into(),
-        ));
+    if log.invocations.is_empty() {
+        return Err(Error::Message("current session has no invocations".into()));
     }
-    let count = log.turns.len();
+    let count = log.invocations.len();
     let id = turn.map_or(count, std::num::NonZeroUsize::get);
-    let selected = log.turns.into_iter().nth(id - 1).ok_or_else(|| {
+    let selected = log.invocations.into_iter().nth(id - 1).ok_or_else(|| {
         Error::Message(format!(
             "turn {id} not found in current session (available turns: 1..={count})"
         ))
     })?;
+    if events {
+        return Ok(format_events(&selected)?.into());
+    }
     Ok(CommandOutput::Transcript {
         metadata: String::new(),
-        turns: vec![saved_turn(id, selected)],
+        turns: vec![saved_turn(selected)],
     })
 }
 
@@ -398,17 +416,12 @@ async fn status(
                 if full {
                     return Ok(CommandOutput::Transcript {
                         metadata: output,
-                        turns: log
-                            .turns
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, turn)| saved_turn(i + 1, turn))
-                            .collect(),
+                        turns: log.invocations.into_iter().map(saved_turn).collect(),
                     });
                 }
-                if !log.turns.is_empty() {
+                if !log.invocations.is_empty() {
                     output.push('\n');
-                    output.push_str(&format_session_history(&log.turns));
+                    output.push_str(&format_session_history(&log.invocations));
                 }
                 Ok(output.into())
             }
@@ -418,31 +431,113 @@ async fn status(
 
 const HISTORY_EXCERPT_WIDTH: usize = 100;
 
-fn format_session_history(turns: &[Turn]) -> String {
+fn format_session_history(turns: &[session::Invocation]) -> String {
+    use std::fmt::Write as _;
+
     let mut output = String::new();
-    for (index, turn) in turns.iter().enumerate() {
-        if index > 0 {
+    for turn in turns {
+        if !output.is_empty() {
             output.push('\n');
         }
-        // Logs only append completed turns, so their one-based positions are
-        // stable session-local IDs.
-        let id = (index + 1).to_string();
-        output.push_str(&format!(
-            "{id}  {}\n{}↳ {}\n",
+        let id = turn.id;
+        let reply = turn
+            .response()
+            .map_or_else(|| format!("[{}]", turn.status()), history_excerpt);
+        let indent = id.to_string().len() + 2;
+        let _ = writeln!(
+            output,
+            "{id}  {}\n{:indent$}↳ {reply}",
             history_excerpt(&turn.prompt),
-            " ".repeat(id.len() + 2),
-            history_excerpt(&turn.response),
-        ));
+            ""
+        );
     }
     output
 }
 
-fn saved_turn(id: usize, turn: Turn) -> SavedTurn {
+fn saved_turn(turn: session::Invocation) -> SavedTurn {
+    let reply = match turn.end {
+        Some(session::InvocationEnd::Completed { response }) => SavedReply::Response(response),
+        _ => SavedReply::Status(turn.status()),
+    };
     SavedTurn {
-        id,
+        id: turn.id,
         prompt: turn.prompt,
-        response: turn.response,
+        reply,
     }
+}
+
+fn format_events(turn: &session::Invocation) -> Result<String> {
+    use lm_terminal::sanitize;
+    use std::fmt::Write as _;
+
+    let mut output = format!(
+        "{}  User:\n{}\n\nModel: {}/{}\n",
+        turn.id,
+        sanitize(&turn.prompt),
+        sanitize(&turn.provider),
+        sanitize(&turn.model)
+    );
+    for event in &turn.events {
+        match event {
+            Event::Checkpoint { messages } => {
+                for stored in messages {
+                    let message = stored.decode()?;
+                    if let Message::Assistant(assistant) = &message {
+                        let text = assistant.text();
+                        if !text.trim().is_empty() {
+                            let _ = writeln!(output, "\nAssistant:\n{}", sanitize(&text));
+                        }
+                    }
+                    for result in message.results() {
+                        let _ = writeln!(
+                            output,
+                            "\nTool result for {:?} ({}):",
+                            result.name.as_str(),
+                            sanitize(&result.call.to_string())
+                        );
+                        for block in &result.content {
+                            // Use the canonical results without opening attachments.
+                            if let Some(text) = block.as_text() {
+                                let _ = writeln!(output, "{}", sanitize(text));
+                            } else if let Some(value) = block.as_json() {
+                                let _ = writeln!(output, "{}", sanitize(&value.to_string()));
+                            } else {
+                                let _ = writeln!(output, "[media omitted]");
+                            }
+                        }
+                    }
+                }
+            }
+            Event::ToolIntent {
+                dispatch_id,
+                step,
+                call_id,
+                name,
+                args,
+            } => {
+                let _ = writeln!(
+                    output,
+                    "\nTool intent {dispatch_id} (step {step}, call {call_id:?}): {name:?} {args}"
+                );
+            }
+            Event::ToolOutcome {
+                dispatch_id,
+                outcome,
+            } => {
+                let _ = writeln!(output, "Tool outcome {dispatch_id}: {}", outcome.label());
+            }
+            Event::InvocationStarted { .. } | Event::InvocationEnded { .. } => {
+                unreachable!("replay projects lifecycle into invocation fields")
+            }
+        }
+    }
+    for (name, outcome) in turn.tools() {
+        if outcome.is_none() {
+            let _ = writeln!(output, "Tool {name:?}: outcome unknown");
+        }
+    }
+    let _ = writeln!(output, "\nStatus: {}", turn.status());
+    Ok(output)
 }
 
 fn history_excerpt(value: &str) -> String {
@@ -520,14 +615,13 @@ async fn prepare_session(
         session::current_or_create(context, cancellation).await?
     };
     let guard = current.lock_exclusive(cancellation).await?;
-    let stored = guard.history()?;
     Ok(PreparedSession {
         session: Some(InvocationSession {
             id: current.id,
             created,
         }),
         guard: Some(guard),
-        history: stored,
+        history: Vec::new(),
     })
 }
 
@@ -535,16 +629,17 @@ async fn prepare_session(
 mod tests {
     use super::*;
 
-    fn turn(prompt: &str, response: &str) -> Turn {
-        Turn {
-            started_at: String::new(),
-            completed_at: String::new(),
+    fn turn(id: usize, prompt: &str, response: &str) -> session::Invocation {
+        session::Invocation {
+            id,
             provider: "openai".into(),
             model: "test-model".into(),
             prompt: prompt.into(),
             attachments: Vec::new(),
-            response: response.into(),
-            messages: Default::default(),
+            events: Vec::new(),
+            end: Some(session::InvocationEnd::Completed {
+                response: response.into(),
+            }),
         }
     }
 
@@ -580,11 +675,13 @@ mod tests {
             .is_err()
         );
         let messages = vec![Message::user("hello")];
-        let mut saved = turn("hello", "world");
-        let guard = persistent.guard.unwrap();
-        saved.messages = guard.store_messages(messages.clone()).unwrap();
-        guard.append(saved).unwrap();
-        drop(guard);
+        let (mut writer, _) = persistent
+            .guard
+            .unwrap()
+            .start("hello".into(), "openai".into(), "test".into(), &[])
+            .unwrap();
+        writer.complete([], "world".into()).unwrap();
+        drop(writer);
 
         let read_only = prepare_session(Some(&context), false, true, &cancellation)
             .await
@@ -707,11 +804,12 @@ mod tests {
     fn session_history_matches_example() {
         let turns = [
             turn(
+                1,
                 "Draft a plan: implement XYZ",
                 "Plan: modify parser, dispatcher, tests...",
             ),
-            turn("Implement the plan", "Implemented parser support and..."),
-            turn("Fix the failing test", "Fixed the fixture..."),
+            turn(2, "Implement the plan", "Implemented parser support and..."),
+            turn(3, "Fix the failing test", "Fixed the fixture..."),
         ];
         assert_eq!(
             format_session_history(&turns),
@@ -729,7 +827,7 @@ mod tests {
     #[test]
     fn session_history_handles_empty_single_and_multi_digit_ids() {
         assert_eq!(format_session_history(&[]), "");
-        let turns = vec![turn("hello", "world"); 10];
+        let turns: Vec<_> = (1..=10).map(|id| turn(id, "hello", "world")).collect();
         assert_eq!(
             format_session_history(&turns[..1]),
             "1  hello\n   ↳ world\n"

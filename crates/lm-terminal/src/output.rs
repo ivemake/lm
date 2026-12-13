@@ -12,12 +12,18 @@ pub enum CommandOutput {
     },
 }
 
-/// Only the user prompt and final assistant response are part of a transcript.
+/// The prompt and final response or run status, excluding internal messages.
 #[derive(Debug)]
 pub struct SavedTurn {
     pub id: usize,
     pub prompt: String,
-    pub response: String,
+    pub reply: SavedReply,
+}
+
+#[derive(Debug)]
+pub enum SavedReply {
+    Response(String),
+    Status(String),
 }
 
 impl From<String> for CommandOutput {
@@ -54,13 +60,26 @@ pub(crate) fn write_transcript(
         writeln!(out, "{}  User:", turn.id)?;
         let prompt = clean_body(&turn.prompt);
         write_body(out, &prompt)?;
+        let response = match &turn.reply {
+            SavedReply::Response(response) => response,
+            SavedReply::Status(status) => {
+                writeln!(
+                    out,
+                    "\n{:width$}Status: {}",
+                    "",
+                    sanitize(status),
+                    width = turn.id.to_string().len() + 2
+                )?;
+                continue;
+            }
+        };
         writeln!(
             out,
             "\n{:width$}Assistant:",
             "",
             width = turn.id.to_string().len() + 2
         )?;
-        let response = clean_body(&turn.response);
+        let response = clean_body(response);
         if let Some(width) = terminal_width {
             ui_markdown::write(out, &response, width)?;
         } else if index + 1 == turns.len() {
@@ -104,7 +123,7 @@ mod tests {
             .map(|(i, &(prompt, response))| SavedTurn {
                 id: i + 1,
                 prompt: prompt.into(),
-                response: response.into(),
+                reply: SavedReply::Response(response.into()),
             })
             .collect::<Vec<_>>();
         let mut output = Vec::new();
