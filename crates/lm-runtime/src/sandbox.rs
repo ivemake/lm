@@ -266,8 +266,7 @@ impl SandboxTurn {
                 Error::Sandbox(format!("configure network policy: {message}"))
             })?;
             builder = builder.network(|network| {
-                // Keep hostname-allowlisted HTTPS working without TLS interception.
-                let network = network.policy(policy).strict(false);
+                let network = network.policy(policy).tls(|tls| tls.enabled(true));
                 if config.dns_nameservers.is_empty() {
                     network
                 } else {
