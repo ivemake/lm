@@ -179,7 +179,7 @@ async fn torn_checkpoint_drops_the_whole_batch_but_keeps_tool_outcomes() {
 }
 
 #[tokio::test]
-async fn invalid_records_and_old_versions_are_never_repaired() {
+async fn unsupported_logs_are_never_repaired() {
     let temp = tempfile::tempdir().unwrap();
     let session = session(temp.path()).await;
     let header = std::fs::read_to_string(&session.log_path).unwrap();
@@ -190,7 +190,7 @@ async fn invalid_records_and_old_versions_are_never_repaired() {
     for (contents, expected) in [
         (
             header.replacen("\"version\":7", "\"version\":6", 1),
-            "lm --new",
+            "unexpected header version",
         ),
         (format!("{header}{{\n{attempt}\n"), "line 2"),
         (
@@ -219,14 +219,16 @@ async fn invalid_records_and_old_versions_are_never_repaired() {
         ),
     ] {
         std::fs::write(&session.log_path, &contents).unwrap();
-        let error = read(&session).await.load().unwrap_err().to_string();
-        assert!(error.contains(expected), "{error}");
+        let error = read(&session).await.load().unwrap_err();
+        assert!(matches!(error, Error::UnsupportedSessionFormat { .. }));
+        assert!(error.to_string().contains(expected), "{error}");
         let guard = session.lock_exclusive(&Cancellation::new()).await.unwrap();
-        assert!(
-            guard
-                .start("next".into(), "p".into(), "m".into(), &[])
-                .is_err()
-        );
+        let error = guard
+            .start("next".into(), "p".into(), "m".into(), &[])
+            .err()
+            .expect("invalid log must prevent resuming");
+        assert!(matches!(error, Error::UnsupportedSessionFormat { .. }));
+        assert!(error.to_string().contains(expected), "{error}");
         assert_eq!(
             std::fs::read_to_string(&session.log_path).unwrap(),
             contents
@@ -252,7 +254,7 @@ async fn a_semantically_invalid_record_prevents_tail_repair_and_settlement() {
         .start("next".into(), "p".into(), "m".into(), &[])
         .err()
         .expect("invalid message should prevent acceptance");
-    assert!(matches!(error, Error::InvalidSession { .. }));
+    assert!(matches!(error, Error::UnsupportedSessionFormat { .. }));
     assert!(
         error
             .to_string()
@@ -323,7 +325,10 @@ async fn recovery_rejects_impossible_tool_history_without_touching_the_log() {
             .start("next".into(), "p".into(), "m".into(), &[])
             .err()
             .expect("impossible history must not be repaired");
-        assert!(matches!(error, Error::InvalidSession { .. }));
+        assert!(matches!(error, Error::UnsupportedSessionFormat { .. }));
+        assert!(error.to_string().contains(expected), "{error}");
+        let error = wal::summary(&session).unwrap_err();
+        assert!(matches!(error, Error::UnsupportedSessionFormat { .. }));
         assert!(error.to_string().contains(expected), "{error}");
         assert_eq!(std::fs::read(&session.log_path).unwrap(), original);
     }
@@ -461,7 +466,13 @@ async fn restores_tool_images_in_place_without_interpreting_tool_json() {
     drop(writer);
     let log = std::fs::read_to_string(&session.log_path).unwrap();
     assert!(!log.contains("aGVsbG8=") && !log.contains("d29ybGQ="));
-    assert_eq!(read(&session).await.history().unwrap()[1..], expected);
+    let guard = read(&session).await;
+    assert_eq!(guard.history().unwrap()[1..], expected);
+
+    // Listing validates the logged image slots but does not open the blobs.
+    std::fs::remove_dir_all(&session.attachments_dir).unwrap();
+    assert!(matches!(guard.history().unwrap_err(), Error::Io { .. }));
+    assert_eq!(wal::summary(&session).unwrap().id, session.id);
 }
 
 #[tokio::test]

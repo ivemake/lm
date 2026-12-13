@@ -185,7 +185,7 @@ impl SessionReadGuard {
     }
 
     pub fn history(&self) -> Result<Vec<Message>> {
-        session_history(&self.0.session, &self.load()?.invocations)
+        session_history(&self.0.session, &self.load()?.invocations).map_err(persisted_format_error)
     }
 }
 
@@ -514,6 +514,17 @@ fn invalid_session(session: &Session, message: impl Into<String>) -> Error {
     }
 }
 
+// Validation is also used while appending. Only classify failures as
+// unsupported format when validating content already on disk.
+fn persisted_format_error(error: Error) -> Error {
+    match error {
+        Error::InvalidSession { path, message } => {
+            Error::UnsupportedSessionFormat { path, message }
+        }
+        other => other,
+    }
+}
+
 fn take_image_budget(session: &Session, size: u64, remaining: &mut u64) -> Result<()> {
     *remaining = remaining
         .checked_sub(size)
@@ -540,6 +551,22 @@ fn decode_checkpoint(stored: &[StoredMessage], previous: Option<&Message>) -> Re
     Ok(messages)
 }
 
+fn replay_checkpoint(
+    session: &Session,
+    invocation: usize,
+    stored: &[StoredMessage],
+    previous: Option<&Message>,
+    remaining: &mut u64,
+    restore: bool,
+) -> Result<Vec<Message>> {
+    let mut messages = decode_checkpoint(stored, previous)
+        .map_err(|error| invalid_session(session, format!("invocation {invocation}: {error}")))?;
+    for (stored, message) in stored.iter().zip(&mut messages) {
+        stored.replay_images(message, session, remaining, restore)?;
+    }
+    Ok(messages)
+}
+
 fn session_history(session: &Session, invocations: &[Invocation]) -> Result<Vec<Message>> {
     let mut history = Vec::new();
     for invocation in invocations {
@@ -560,13 +587,15 @@ fn session_history(session: &Session, invocations: &[Invocation]) -> Result<Vec<
         let mut keep = usize::from(accepted.is_none());
         let mut remaining = MAX_READ_IMAGES_BYTES as u64;
         for (index, stored) in checkpoints.enumerate() {
-            let mut checkpoint = decode_checkpoint(stored, messages.last()).map_err(|error| {
-                invalid_session(session, format!("invocation {}: {error}", invocation.id))
-            })?;
             let restore = accepted.is_none_or(|count| index < count);
-            for (stored, message) in stored.iter().zip(&mut checkpoint) {
-                stored.replay_images(message, session, &mut remaining, restore)?;
-            }
+            let checkpoint = replay_checkpoint(
+                session,
+                invocation.id,
+                stored,
+                messages.last(),
+                &mut remaining,
+                restore,
+            )?;
             messages.extend(checkpoint);
             if restore {
                 keep = messages.len();
@@ -706,7 +735,7 @@ fn timestamp(value: &str, path: &Path) -> Result<chrono::DateTime<Utc>> {
 #[derive(Debug)]
 pub struct SessionListing {
     pub summaries: Vec<SessionSummary>,
-    pub skipped_legacy: usize,
+    pub skipped_invalid: usize,
 }
 
 /// Read summaries without retaining entire histories or holding multiple session locks.
@@ -717,7 +746,7 @@ pub async fn list(context: &Context, cancellation: &Cancellation) -> Result<Sess
     let entries = std::fs::read_dir(context.sessions_dir())
         .map_err(|error| Error::io("read", context.sessions_dir(), error))?;
     let mut summaries = Vec::new();
-    let mut skipped_legacy = 0;
+    let mut skipped_invalid = 0;
     for entry in entries {
         if cancellation.is_cancelled() {
             return Err(Error::Interrupted);
@@ -732,8 +761,7 @@ pub async fn list(context: &Context, cancellation: &Cancellation) -> Result<Sess
         let guard = session.lock_shared(cancellation).await?;
         match wal::summary(&guard.0.session) {
             Ok(summary) => summaries.push(summary),
-            // These are the turn-based schemas the previous reader supported.
-            Err(Error::UnsupportedSessionVersion { version: 5 | 6, .. }) => skipped_legacy += 1,
+            Err(Error::UnsupportedSessionFormat { .. }) => skipped_invalid += 1,
             Err(error) => return Err(error),
         }
     }
@@ -745,7 +773,7 @@ pub async fn list(context: &Context, cancellation: &Cancellation) -> Result<Sess
     });
     Ok(SessionListing {
         summaries,
-        skipped_legacy,
+        skipped_invalid,
     })
 }
 

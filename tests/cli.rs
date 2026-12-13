@@ -1087,67 +1087,80 @@ fn listed_ids(output: &str) -> Vec<&str> {
 }
 
 #[test]
-fn sessions_skips_legacy_versions_without_changing_the_logs_or_current_session() {
+fn sessions_omits_unsupported_logs_without_changing_them_or_the_current_session() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
+    let sessions = root.join(".lm/sessions");
     let created = "2026-01-01T00:00:00Z";
-    let seed_legacy = |number, version| {
-        let id = seed_named_session(root, number, created, None);
-        let path = root.join(".lm/sessions").join(&id).join("log.jsonl");
-        let mut header = session_header(&id, created);
-        header["version"] = serde_json::json!(version);
-        let log = jsonl(&[header]);
-        std::fs::write(&path, &log).unwrap();
-        (id, path, log)
-    };
-    let (v5, log5, contents5) = seed_legacy(1, 5);
-    let (v6, log6, contents6) = seed_legacy(2, 6);
-    let v7 = seed_named_session(root, 3, created, None);
+    let old = seed_named_session(root, 1, created, None);
+    let old_path = sessions.join(&old).join("log.jsonl");
+    let old_log = jsonl(&[
+        serde_json::json!({"type":"session", "version":6, "id":&old, "created_at":created}),
+        serde_json::json!({"type":"turn", "started_at":created, "completed_at":created,
+            "provider":"openai", "model":"test", "prompt":"hello", "response":"done", "messages":[]}),
+    ]);
+    std::fs::write(&old_path, &old_log).unwrap();
+    let corrupt = seed_named_session(root, 2, created, None);
+    let corrupt_path = sessions.join(&corrupt).join("log.jsonl");
+    let corrupt_log = format!("{}{{\n", jsonl(&[session_header(&corrupt, created)]));
+    std::fs::write(&corrupt_path, &corrupt_log).unwrap();
+    let good = seed_named_session(root, 3, created, None);
+    let good_path = sessions.join(&good).join("log.jsonl");
+    let good_log = std::fs::read(&good_path).unwrap();
     let current = root.join(".lm/current");
-    let target = std::path::PathBuf::from("sessions").join(&v7);
+    let target = std::path::PathBuf::from("sessions").join(&good);
     std::os::unix::fs::symlink(&target, &current).unwrap();
     let run = |args: &[&str]| lm(root, root).args(args).output().unwrap();
+    let check_listing = |expected_ids: &[&str]| {
+        let output = run(&["sessions"]);
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(listed_ids(&stdout), expected_ids);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(stderr.lines().count(), 1, "{stderr}");
+        assert!(stderr.contains("skipped 2 session logs: unsupported format"));
+        stdout
+    };
+    let check_rejection = |args: &[&str], path: &Path| {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("unsupported format"), "{stderr}");
+        let expected = path.canonicalize().unwrap();
+        assert!(stderr.contains(expected.to_str().unwrap()), "{stderr}");
+    };
 
-    let output = run(&["sessions"]);
-    assert!(output.status.success(), "{output:?}");
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(listed_ids(&stdout), [v7.as_str()]);
-    assert!(stdout.contains(&format!("* {v7}")));
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert_eq!(stderr.lines().count(), 1);
-    assert!(stderr.contains("skipped 2 legacy sessions"));
+    assert!(check_listing(&[&good]).contains(&format!("* {good}")));
+    for (id, path) in [(&old, &old_path), (&corrupt, &corrupt_path)] {
+        check_rejection(&["switch", id], path);
+        assert_eq!(std::fs::read_link(&current).unwrap(), target);
+    }
+    assert_eq!(std::fs::read(&good_path).unwrap(), good_log);
 
-    let output = run(&["switch", &v5]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("unsupported schema version 5"));
-    assert_eq!(std::fs::read_link(&current).unwrap(), target);
-
-    // An older current session does not block enumeration either.
     std::fs::remove_file(&current).unwrap();
-    let target = std::path::PathBuf::from("sessions").join(&v6);
+    let target = std::path::PathBuf::from("sessions").join(&old);
     std::os::unix::fs::symlink(&target, &current).unwrap();
-    let output = run(&["sessions"]);
-    assert!(output.status.success());
-    assert_eq!(
-        listed_ids(&String::from_utf8(output.stdout).unwrap()),
-        [v7.as_str()]
-    );
-    let output = run(&["history"]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("unsupported schema version 6"));
+    assert!(!check_listing(&[&good]).contains(&format!("* {good}")));
+    for args in [
+        &["history"][..],
+        &["show"],
+        &["--model", "openai/test", "resume"],
+        &["--btw", "--model", "openai/test", "aside"],
+    ] {
+        check_rejection(args, &old_path);
+        assert_eq!(std::fs::read_link(&current).unwrap(), target);
+    }
 
-    std::fs::remove_dir_all(root.join(".lm/sessions").join(v7)).unwrap();
-    let output = run(&["sessions"]);
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(output.stdout, b"No compatible sessions found.\n");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("skipped 2 legacy sessions"));
+    std::fs::remove_dir_all(sessions.join(good)).unwrap();
+    assert_eq!(check_listing(&[]), "No sessions found.\n");
     assert_eq!(std::fs::read_link(current).unwrap(), target);
-    assert_eq!(std::fs::read_to_string(log5).unwrap(), contents5);
-    assert_eq!(std::fs::read_to_string(log6).unwrap(), contents6);
+    assert_eq!(std::fs::read_to_string(old_path).unwrap(), old_log);
+    assert_eq!(std::fs::read_to_string(corrupt_path).unwrap(), corrupt_log);
 }
 
 #[test]
-fn sessions_does_not_skip_malformed_headers_or_unknown_versions() {
+fn invalid_headers_are_omitted_from_listing_and_rejected_by_switch() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let created = "2026-01-01T00:00:00Z";
@@ -1155,7 +1168,7 @@ fn sessions_does_not_skip_malformed_headers_or_unknown_versions() {
     let bad = seed_named_session(root, 2, created, None);
     let path = root.join(".lm/sessions").join(&bad).join("log.jsonl");
     let current = root.join(".lm/current");
-    let target = std::path::PathBuf::from("sessions").join(good);
+    let target = std::path::PathBuf::from("sessions").join(&good);
     std::os::unix::fs::symlink(&target, &current).unwrap();
     let mut cases = vec![
         (
@@ -1163,27 +1176,22 @@ fn sessions_does_not_skip_malformed_headers_or_unknown_versions() {
             "expected a JSON object",
         ),
         (
-            serde_json::json!({"type":{"session":null},"version":6,"id":&bad,"created_at":created}),
+            serde_json::json!({"type":{"session":null},"version":7,"id":&bad,"created_at":created}),
             "expected a string",
         ),
     ];
-    for (field, value, version, expected) in [
-        ("type", None, 7, "missing field `type`"),
+    for (version, field, value, expected) in [
+        (7, "type", None, "missing field `type`"),
         (
-            "type",
-            Some("invocation_started"),
             7,
-            "expected type \"session\"",
-        ),
-        (
             "type",
             Some("invocation_started"),
-            6,
             "expected type \"session\"",
         ),
-        ("id", Some("wrong-id"), 6, "does not match directory"),
-        ("created_at", Some("not-a-date"), 6, "invalid timestamp"),
-        ("type", Some("session"), 8, "unsupported schema version 8"),
+        (7, "id", Some("wrong-id"), "does not match directory"),
+        (7, "created_at", Some("not-a-date"), "invalid timestamp"),
+        (5, "type", Some("session"), "unexpected header version"),
+        (8, "type", Some("session"), "unexpected header version"),
     ] {
         let mut header = session_header(&bad, created);
         header["version"] = serde_json::json!(version);
@@ -1194,20 +1202,97 @@ fn sessions_does_not_skip_malformed_headers_or_unknown_versions() {
         }
         cases.push((header, expected));
     }
+    let run = |args: &[&str]| lm(root, root).args(args).output().unwrap();
     for (header, expected) in cases {
-        std::fs::write(&path, jsonl(&[header])).unwrap();
-        for args in [&["sessions"][..], &["switch", &bad]] {
-            let output = lm(root, root).args(args).output().unwrap();
-            assert_eq!(output.status.code(), Some(1), "{output:?}");
-            assert!(output.stdout.is_empty());
-            let stderr = String::from_utf8(output.stderr).unwrap();
-            assert!(
-                stderr.contains(expected) && !stderr.contains("skipped"),
-                "{stderr}"
-            );
-            assert_eq!(std::fs::read_link(&current).unwrap(), target);
-        }
+        let log = jsonl(&[header]);
+        std::fs::write(&path, &log).unwrap();
+        let output = run(&["sessions"]);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            listed_ids(&String::from_utf8(output.stdout).unwrap()),
+            [&good]
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("skipped 1 session log: unsupported format")
+        );
+        let output = run(&["switch", &bad]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains("unsupported format") && stderr.contains(expected),
+            "{stderr}"
+        );
+        assert_eq!(std::fs::read_link(&current).unwrap(), target);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), log);
     }
+}
+
+#[test]
+fn invalid_checkpoint_content_is_omitted_from_listing_and_rejected_by_show_and_switch() {
+    let temp = tempfile::tempdir().unwrap();
+    let (path, mut log) = seed_status_session(temp.path(), &[]);
+    let at = "2026-01-01T00:00:01Z";
+    let [start, _] = completed_invocation(1, "hello", "done", at, at);
+    log.push_str(&jsonl(&[
+        start,
+        serde_json::json!({
+            "seq":2, "invocation":1, "at":at, "type":"checkpoint", "messages":[{"data":null}],
+        }),
+    ]));
+    std::fs::write(&path, &log).unwrap();
+    let output = lm(temp.path(), temp.path())
+        .args(["show", "--events"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("unsupported format") && stderr.contains("decode session message"),
+        "{stderr}"
+    );
+    let expected = path.canonicalize().unwrap();
+    assert!(stderr.contains(expected.to_str().unwrap()), "{stderr}");
+
+    let good = seed_named_session(temp.path(), 2, at, None);
+    let run = |args: &[&str]| lm(temp.path(), temp.path()).args(args).output().unwrap();
+    let output = run(&["switch", &good]);
+    assert!(output.status.success(), "{output:?}");
+    let output = run(&["sessions"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        listed_ids(&String::from_utf8(output.stdout).unwrap()),
+        [&good]
+    );
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("skipped 1 session log: unsupported format"),
+        "{stderr}"
+    );
+
+    let bad = path
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let output = run(&["switch", bad]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("unsupported format") && stderr.contains("decode session message"),
+        "{stderr}"
+    );
+    assert!(stderr.contains(expected.to_str().unwrap()), "{stderr}");
+    assert_eq!(
+        std::fs::read_link(temp.path().join(".lm/current")).unwrap(),
+        std::path::PathBuf::from("sessions").join(good)
+    );
+    assert_eq!(std::fs::read_to_string(path).unwrap(), log);
 }
 
 #[test]
@@ -1385,6 +1470,7 @@ fn sessions_empty_missing_context_and_invalid_arguments() {
         let output = lm(temp.path(), temp.path()).args(args).output().unwrap();
         assert!(output.status.success());
         assert_eq!(output.stdout, b"No sessions found.\n");
+        assert!(output.stderr.is_empty());
     }
     assert!(std::fs::symlink_metadata(temp.path().join(".lm/current")).is_err());
     for args in [
@@ -1408,7 +1494,7 @@ fn sessions_empty_missing_context_and_invalid_arguments() {
 }
 
 #[test]
-fn switch_failures_preserve_current_and_listing_reports_corruption() {
+fn switch_failures_preserve_current_and_listing_reports_io_errors() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let good = seed_named_session(temp.path(), 1, "2026-01-01T00:00:00Z", None);
     let pointer = temp.path().join(".lm/current");
@@ -1439,13 +1525,19 @@ fn switch_failures_preserve_current_and_listing_reports_corruption() {
         assert_eq!(std::fs::read_link(&pointer).unwrap(), target);
     }
     std::fs::remove_file(temp.path().join(".lm/sessions").join(&linked)).unwrap();
+    std::fs::remove_file(&corrupt_log).unwrap();
     let output = lm(temp.path(), temp.path())
         .arg("sessions")
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
-    assert!(String::from_utf8(output.stderr).unwrap().contains(&corrupt));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains(&corrupt) && stderr.contains("open"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("unsupported format"), "{stderr}");
     // A valid log with a mismatched header must not be selectable either.
     std::fs::copy(
         temp.path()

@@ -31,10 +31,8 @@ pub enum Error {
     #[error("invalid session log {path}: {message}")]
     InvalidSession { path: PathBuf, message: String },
 
-    #[error(
-        "session log {path}: unsupported schema version {version}; start a new session with `lm --new`"
-    )]
-    UnsupportedSessionVersion { path: PathBuf, version: u32 },
+    #[error("unsupported format in {path}: {message}")]
+    UnsupportedSessionFormat { path: PathBuf, message: String },
 
     #[error("{action} {path}: {source}")]
     Io {

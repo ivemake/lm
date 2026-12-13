@@ -284,27 +284,18 @@ async fn sessions(
     let context = context::discover(cwd)?.ok_or(Error::NoContext)?;
     let session::SessionListing {
         summaries,
-        skipped_legacy,
+        skipped_invalid,
     } = session::list(&context, cancellation).await?;
     let current = session::current(&context)?;
-    if skipped_legacy > 0 {
-        let noun = if skipped_legacy == 1 {
-            "session"
-        } else {
-            "sessions"
-        };
+    if skipped_invalid > 0 {
+        let noun = if skipped_invalid == 1 { "log" } else { "logs" };
         events.emit(lm_core::ProgressEvent::Warning(format!(
-            "skipped {skipped_legacy} legacy {noun}; older logs are not migrated"
+            "skipped {skipped_invalid} session {noun}: unsupported format"
         )));
     }
     let total = summaries.len();
     if total == 0 {
-        return Ok(if skipped_legacy == 0 {
-            "No sessions found.\n"
-        } else {
-            "No compatible sessions found.\n"
-        }
-        .into());
+        return Ok("No sessions found.\n".into());
     }
     let shown = if all {
         total
@@ -383,7 +374,7 @@ async fn show(
         ))
     })?;
     if events {
-        return Ok(format_events(&selected)?.into());
+        return Ok(format_events(&selected, &current.log_path)?.into());
     }
     Ok(CommandOutput::Transcript {
         metadata: String::new(),
@@ -466,7 +457,7 @@ fn saved_turn(turn: session::Invocation) -> SavedTurn {
     }
 }
 
-fn format_events(turn: &session::Invocation) -> Result<String> {
+fn format_events(turn: &session::Invocation, log_path: &Path) -> Result<String> {
     use lm_terminal::sanitize;
     use std::fmt::Write as _;
 
@@ -481,7 +472,13 @@ fn format_events(turn: &session::Invocation) -> Result<String> {
         match event {
             Event::Checkpoint { messages } => {
                 for stored in messages {
-                    let message = stored.decode()?;
+                    let message =
+                        stored
+                            .decode()
+                            .map_err(|error| Error::UnsupportedSessionFormat {
+                                path: log_path.into(),
+                                message: format!("invocation {}: {error}", turn.id),
+                            })?;
                     if let Message::Assistant(assistant) = &message {
                         let text = assistant.text();
                         if !text.trim().is_empty() {

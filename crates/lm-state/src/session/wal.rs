@@ -12,7 +12,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AttachmentRef, Session, SessionWriteGuard, StoredMessage, decode_checkpoint, now,
+    AttachmentRef, MAX_READ_IMAGES_BYTES, Session, SessionWriteGuard, StoredMessage,
+    attachment_format, decode_checkpoint, now, persisted_format_error, replay_checkpoint,
     session_history, timestamp,
 };
 use crate::history::Message;
@@ -305,12 +306,17 @@ fn open(session: &Session, append: bool) -> Result<File> {
 
 struct Scan {
     header: Header,
+    created_at: DateTime<Utc>,
     replay: Replay,
     valid_len: u64,
     torn_tail: bool,
 }
 
-fn scan(file: &File, session: &Session, mut visit: impl FnMut(Record)) -> Result<Scan> {
+fn scan(
+    file: &File,
+    session: &Session,
+    mut visit: impl FnMut(Record) -> Result<()>,
+) -> Result<Scan> {
     let path = &session.log_path;
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
@@ -345,10 +351,7 @@ fn scan(file: &File, session: &Session, mut visit: impl FnMut(Record)) -> Result
     }
     let created_at = timestamp(&header.created_at, path)?;
     if header.version != VERSION {
-        return Err(Error::UnsupportedSessionVersion {
-            path: path.into(),
-            version: header.version,
-        });
+        return Err(invalid(path, "unexpected header version"));
     }
     let mut replay = Replay {
         updated_at: created_at,
@@ -372,11 +375,12 @@ fn scan(file: &File, session: &Session, mut visit: impl FnMut(Record)) -> Result
         replay
             .apply(&record, at)
             .map_err(|error| invalid(path, format!("line {line_number}: {error}")))?;
-        visit(record);
+        visit(record)?;
         valid_len += bytes as u64;
     };
     Ok(Scan {
         header,
+        created_at,
         replay,
         valid_len,
         torn_tail,
@@ -385,31 +389,35 @@ fn scan(file: &File, session: &Session, mut visit: impl FnMut(Record)) -> Result
 
 fn read_log(file: &File, session: &Session) -> Result<(Scan, Vec<Invocation>)> {
     let mut invocations: Vec<Invocation> = Vec::new();
-    let scan = scan(file, session, |record| match record.event {
-        Event::InvocationStarted {
-            prompt,
-            provider,
-            model,
-            attachments,
-        } => {
-            invocations.push(Invocation {
-                id: record.invocation,
+    let scan = scan(file, session, |record| {
+        match record.event {
+            Event::InvocationStarted {
                 prompt,
                 provider,
                 model,
                 attachments,
-                events: Vec::new(),
-                end: None,
-            });
-        }
-        event => {
-            let invocation = invocations.last_mut().expect("validated invocation start");
-            match event {
-                Event::InvocationEnded { status } => invocation.end = Some(status),
-                event => invocation.events.push(event),
+            } => {
+                invocations.push(Invocation {
+                    id: record.invocation,
+                    prompt,
+                    provider,
+                    model,
+                    attachments,
+                    events: Vec::new(),
+                    end: None,
+                });
+            }
+            event => {
+                let invocation = invocations.last_mut().expect("validated invocation start");
+                match event {
+                    Event::InvocationEnded { status } => invocation.end = Some(status),
+                    event => invocation.events.push(event),
+                }
             }
         }
-    })?;
+        Ok(())
+    })
+    .map_err(persisted_format_error)?;
     Ok((scan, invocations))
 }
 
@@ -424,16 +432,45 @@ pub(super) fn load(session: &Session) -> Result<SessionLog> {
 
 pub(super) fn summary(session: &Session) -> Result<super::SessionSummary> {
     let mut first_prompt = None;
+    let mut last_assistant = None;
+    let mut remaining = MAX_READ_IMAGES_BYTES as u64;
     let scan = scan(&open(session, false)?, session, |record| {
-        if let Event::InvocationStarted { prompt, .. } = record.event
-            && first_prompt.is_none()
-        {
-            first_prompt = Some(prompt);
+        match record.event {
+            Event::InvocationStarted {
+                prompt,
+                attachments,
+                ..
+            } => {
+                if first_prompt.is_none() {
+                    first_prompt = Some(prompt);
+                }
+                for reference in &attachments {
+                    attachment_format(session, reference)?;
+                }
+                last_assistant = None;
+                remaining = MAX_READ_IMAGES_BYTES as u64;
+            }
+            Event::Checkpoint { messages } => {
+                // Validate without loading attachment blobs. Retain only the last
+                // assistant message to check adjacency across checkpoints.
+                let mut decoded = replay_checkpoint(
+                    session,
+                    record.invocation,
+                    &messages,
+                    last_assistant.as_ref(),
+                    &mut remaining,
+                    false,
+                )?;
+                last_assistant = decoded.pop().filter(|m| matches!(m, Message::Assistant(_)));
+            }
+            _ => {}
         }
-    })?;
+        Ok(())
+    })
+    .map_err(persisted_format_error)?;
     Ok(super::SessionSummary {
         id: scan.header.id,
-        created_at: timestamp(&scan.header.created_at, &session.log_path)?,
+        created_at: scan.created_at,
         updated_at: scan.replay.updated_at,
         first_prompt,
     })
@@ -492,7 +529,7 @@ impl SessionWriter {
         ) = read_log(&file, session)?;
         // A structurally valid frame may still contain invalid messages or
         // attachment references. Refuse recovery without touching the log.
-        let history = session_history(session, &invocations)?;
+        let history = session_history(session, &invocations).map_err(persisted_format_error)?;
         drop(invocations);
         if torn_tail {
             file.set_len(valid_len)
