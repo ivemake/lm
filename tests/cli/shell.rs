@@ -24,10 +24,24 @@ fn shell_id_is_fresh_and_needs_no_context_or_configuration() {
     assert!(!temp.path().join(".lm").exists());
 }
 
+fn shell_available(shell: &str, required: &str) -> bool {
+    match Command::new(shell).arg("--version").output() {
+        Ok(output) if output.status.success() => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            assert!(std::env::var_os(required).is_none(), "{shell} is required");
+            eprintln!("Shell integration test skipped: {shell} is not installed");
+            false
+        }
+        result => panic!("could not check {shell} version: {result:?}"),
+    }
+}
+
 fn wrapper(shell: &str, workspace: &Path) -> Command {
-    let (name, target) = match shell {
-        "bash" => ("lm.bash", "bash"),
-        "nu" => ("lm.nu", "nushell"),
+    let (target, flags): (_, &[_]) = match shell {
+        "bash" => ("bash", &["--noprofile", "--norc"]),
+        "fish" => ("fish", &["--no-config"]),
+        "nu" => ("nushell", &["--no-config-file"]),
+        "zsh" => ("zsh", &["-f"]),
         _ => unreachable!(),
     };
     let script = lm(workspace, workspace)
@@ -39,13 +53,9 @@ fn wrapper(shell: &str, workspace: &Path) -> Command {
         script.status.success() && script.stderr.is_empty(),
         "{script:?}"
     );
-    fs::write(workspace.join(name), script.stdout).unwrap();
+    fs::write(workspace.join(format!("lm.{shell}")), script.stdout).unwrap();
     let mut command = Command::new(shell);
-    if shell == "bash" {
-        command.args(["--noprofile", "--norc"]);
-    } else {
-        command.arg("--no-config-file");
-    }
+    command.args(flags);
     let binary = assert_cmd::cargo::cargo_bin!("lm");
     let path = std::env::join_paths(
         [binary.parent().unwrap().to_path_buf()]
@@ -61,6 +71,8 @@ fn wrapper(shell: &str, workspace: &Path) -> Command {
         .env_remove("XDG_RUNTIME_DIR")
         .env_remove("BASH_ENV")
         .env_remove("XDG_CONFIG_HOME")
+        .env_remove("ZDOTDIR")
+        .env_remove("_lm_shell_id")
         .env_remove("LM_SHELL_ID");
     command
 }
@@ -94,15 +106,16 @@ fn switch_in_shell(shell: &str, script: &str) {
     assert!(!workspace.join(".lm/current").exists());
 }
 
-#[test]
-fn bash_switch_updates_only_the_calling_shell() {
+fn switch_in_bash_or_zsh(shell: &str) {
     switch_in_shell(
-        "bash",
-        r#"
+        shell,
+        &format!(
+            r#"
         set -eu
-        eval "$(command lm shell init bash)"
+        init=$(command lm shell init {shell})
+        eval "$init"
         lm switch "$FIRST" | cat
-        source ./lm.bash
+        source ./lm.{shell}
         if lm switch 00000000-0000-0000-0000-000000000003; then exit 5; fi
         lm history
         cd 'other project'
@@ -112,18 +125,51 @@ fn bash_switch_updates_only_the_calling_shell() {
         [[ $(lm history) == *"first session"* ]]
         result=$(lm switch "$SECOND")
         lm sessions | cat
+    "#
+        ),
+    );
+}
+
+#[test]
+fn bash_switch_updates_only_the_calling_shell() {
+    switch_in_bash_or_zsh("bash");
+}
+
+#[test]
+fn zsh_switch_updates_only_the_calling_shell() {
+    if shell_available("zsh", "LM_TEST_REQUIRE_ZSH") {
+        switch_in_bash_or_zsh("zsh");
+    }
+}
+
+#[test]
+fn fish_switch_updates_only_the_calling_shell() {
+    if !shell_available("fish", "LM_TEST_REQUIRE_FISH") {
+        return;
+    }
+    switch_in_shell(
+        "fish",
+        r#"
+        command lm shell init fish | source; or exit 1
+        lm switch "$FIRST" | cat
+        source ./lm.fish; or exit 2
+        if lm switch 00000000-0000-0000-0000-000000000003; exit 5; end
+        lm history; or exit 6
+        cd 'other project'; or exit 7
+        lm history; or exit 8
+        lm switch "$FIRST"; or exit 9
+        cd ..; or exit 10
+        set -l history_lines (lm history); or exit 11
+        string match -q '*first session*' -- $history_lines; or exit 12
+        set -l result (lm switch "$SECOND"); or exit 13
+        lm sessions | cat
     "#,
     );
 }
 
 #[test]
 fn nushell_switch_uses_a_stable_identity() {
-    if Command::new("nu").arg("--version").output().is_err() {
-        assert!(
-            std::env::var_os("LM_TEST_REQUIRE_NU").is_none(),
-            "Nushell is required in CI"
-        );
-        eprintln!("Nushell integration test skipped: nu is not installed");
+    if !shell_available("nu", "LM_TEST_REQUIRE_NU") {
         return;
     }
     switch_in_shell(

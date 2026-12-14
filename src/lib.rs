@@ -33,12 +33,12 @@ async fn dispatch(cli: cli::Cli) -> Result<()> {
     if let Some(Command::Shell { operation }) = cli.command.as_ref() {
         return match operation {
             ShellOperation::Id => write_data(&format!("{}\n", uuid::Uuid::new_v4())),
-            ShellOperation::Init { shell: Shell::Bash } => {
-                write_data(include_str!("../shell/lm.bash"))
-            }
-            ShellOperation::Init {
-                shell: Shell::Nushell,
-            } => write_data(include_str!("../shell/lm.nu")),
+            ShellOperation::Init { shell } => write_data(match shell {
+                Shell::Bash => include_str!("../shell/lm.bash"),
+                Shell::Fish => include_str!("../shell/lm.fish"),
+                Shell::Nushell => include_str!("../shell/lm.nu"),
+                Shell::Zsh => include_str!("../shell/lm.zsh"),
+            }),
         };
     }
     let mut interrupt = signal(SignalKind::interrupt())

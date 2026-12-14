@@ -163,7 +163,9 @@ pub enum ShellOperation {
 #[derive(Clone, Debug, clap::ValueEnum)]
 pub enum Shell {
     Bash,
+    Fish,
     Nushell,
+    Zsh,
 }
 
 fn effort_parser() -> impl TypedValueParser<Value = ReasoningEffort> {
