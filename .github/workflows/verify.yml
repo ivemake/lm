@@ -68,7 +68,7 @@ jobs:
           NU_VERSION: '0.111.0'
           NU_TARGET: ${{ matrix.nu_target }}
         run: |
-          gh release download "v$NU_VERSION" --repo nushell/nushell \
+          gh release download "$NU_VERSION" --repo nushell/nushell \
             --pattern "nu-$NU_VERSION-$NU_TARGET.tar.gz" --output "$RUNNER_TEMP/nu.tar.gz"
           mkdir -p "$RUNNER_TEMP/nu-bin"
           tar -xzf "$RUNNER_TEMP/nu.tar.gz" --strip-components=1 -C "$RUNNER_TEMP/nu-bin"
