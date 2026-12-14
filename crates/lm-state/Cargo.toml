@@ -16,7 +16,7 @@ regex.workspace = true
 rig = { workspace = true }
 serde.workspace = true
 serde-saphyr.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["process"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["time"] }
 toml.workspace = true

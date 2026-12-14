@@ -10,6 +10,7 @@ use lm_state::{
     config::{self, CODEX_PROVIDER, ConfigPaths, EffectiveSandboxConfig},
     context::{self, Context},
     history::Message,
+    selection::{PendingSelection, SessionSelection},
     session::{self, Event, PreparedAttachment, SessionWriteGuard},
 };
 use lm_terminal::{CommandOutput, SavedReply, SavedTurn};
@@ -69,15 +70,22 @@ impl Invocation {
             .iter()
             .map(|path| PreparedAttachment::read(path))
             .collect::<Result<Vec<_>>>()?;
-        let initialize = context.is_none() && !attachments.is_empty() && !options.btw;
+        let initialize = context.is_none()
+            && !attachments.is_empty()
+            && !options.btw
+            && options.session.is_none();
         let mounts = BindMounts::prepare(&options.mounts, cwd, workspace_root, initialize)?;
         if !options.remote_ports.is_empty() {
             agent::validate_forward_staging(&mounts)?;
         }
-        if (options.new || options.btw) && context.is_none() && !initialize {
+        lm_state::selection::validate_mounts(workspace_root, &mounts)?;
+        if (options.new || options.btw || options.detached || options.session.is_some())
+            && context.is_none()
+            && !initialize
+        {
             return Err(Error::NoContext);
         }
-        let selection = options.model.ok_or(Error::ModelNotConfigured)?;
+        let selection = options.model.as_ref().ok_or(Error::ModelNotConfigured)?;
         let project_prompt = load_project_prompt(workspace_root)?;
         let skills =
             lm_state::skills::prepare_with_mounts(paths, workspace_root, &mounts, &cancellation)
@@ -89,22 +97,34 @@ impl Invocation {
             None
         };
         let context = context.as_ref().or(initialized.as_ref());
-        let prepared = prepare_session(context, options.new, options.btw, &cancellation).await?;
+        let prepared = prepare_session(context, &options, &cancellation).await?;
         if cancellation.is_cancelled() {
             return Err(Error::Interrupted);
         }
         let (writer, history) = match prepared.guard {
             Some(guard) => {
                 let (provider, model) = selection.parts();
-                let (writer, history) =
+                let (mut writer, history) =
                     guard.start(prompt.clone(), provider.into(), model.into(), &attachments)?;
+                if let Some(pending) = prepared.pending
+                    && let Err(error) = pending.publish()
+                {
+                    writer
+                        .fail(session::FailureCategory::Selection)
+                        .map_err(|settle| {
+                            Error::Message(format!(
+                                "{error}; also failed to settle invocation: {settle}"
+                            ))
+                        })?;
+                    return Err(error);
+                }
                 (Some(writer), history)
             }
             None => (None, prepared.history),
         };
 
         let outcome = agent::run(AgentRequest {
-            model: &selection,
+            model: selection,
             workspace_root,
             cwd,
             sandbox: &sandbox,
@@ -145,18 +165,30 @@ pub async fn execute_command(
                 initialized.lm_dir.display()
             ))
         }
-        Command::History { full } => {
+        Command::History { full, session } => {
             let context = context::discover(cwd)?;
-            return status(context.as_ref(), paths, cancellation, full).await;
+            return status(context.as_ref(), paths, session, cancellation, full).await;
         }
-        Command::Show { turn, events } => return show(cwd, turn, events, cancellation).await,
+        Command::Show {
+            turn,
+            events,
+            session,
+        } => {
+            return show(cwd, turn, events, session, cancellation).await;
+        }
         Command::Skills => list_skills(cwd, paths, cancellation).await,
         Command::Templates => list_templates(cwd, paths, cancellation).await,
         Command::Sessions { all, limit } => sessions(cwd, all, limit, events, cancellation).await,
         Command::Switch { session_id } => {
             let context = context::discover(cwd)?.ok_or(Error::NoContext)?;
-            let selected = session::switch(&context, &session_id, cancellation).await?;
-            Ok(format!("Switched to session {}.\n", selected.id))
+            let shell = shell_selection(&context)?.ok_or_else(|| Error::Message(
+                "switching sessions requires shell integration (`lm shell init`); scripts can use `--session UUID`".into(),
+            ))?;
+            shell.switch(session_id, cancellation).await?;
+            Ok(String::new())
+        }
+        Command::Shell { .. } => {
+            unreachable!("handled before terminal dispatch")
         }
         Command::Config(args) => {
             let context = if args.global {
@@ -286,7 +318,8 @@ async fn sessions(
         summaries,
         skipped_invalid,
     } = session::list(&context, cancellation).await?;
-    let current = session::current(&context)?;
+    // A stale or malformed selection must not prevent listing IDs for recovery.
+    let current = selected(&context, None).ok().flatten().map(|s| s.id);
     if skipped_invalid > 0 {
         let noun = if skipped_invalid == 1 { "log" } else { "logs" };
         events.emit(lm_core::ProgressEvent::Warning(format!(
@@ -305,10 +338,7 @@ async fn sessions(
     let now = chrono::Utc::now();
     let mut output = format!("  {:36}  {:15}  FIRST PROMPT\n", "SESSION ID", "UPDATED");
     for summary in summaries.iter().take(shown) {
-        let marker = if current
-            .as_ref()
-            .is_some_and(|session| session.id == summary.id)
-        {
+        let marker = if current.as_deref() == Some(summary.id.as_str()) {
             '*'
         } else {
             ' '
@@ -357,10 +387,11 @@ async fn show(
     cwd: &Path,
     turn: Option<std::num::NonZeroUsize>,
     events: bool,
+    id: Option<uuid::Uuid>,
     cancellation: &Cancellation,
 ) -> Result<CommandOutput> {
     let context = context::discover(cwd)?.ok_or(Error::NoContext)?;
-    let current = session::current(&context)?.ok_or(Error::NoCurrentSession)?;
+    let current = selected(&context, id)?.ok_or(Error::NoCurrentSession)?;
     let guard = current.lock_shared(cancellation).await?;
     let log = guard.load()?;
     if log.invocations.is_empty() {
@@ -385,6 +416,7 @@ async fn show(
 async fn status(
     context: Option<&Context>,
     paths: &ConfigPaths,
+    id: Option<uuid::Uuid>,
     cancellation: &Cancellation,
     full: bool,
 ) -> Result<CommandOutput> {
@@ -394,8 +426,9 @@ async fn status(
         .as_ref()
         .map_or_else(|| "not configured".to_owned(), ToString::to_string);
     match context {
+        None if id.is_some() => Err(Error::NoContext),
         None => Ok(format!("Session: none\nModel: {model}\nContext: none\n").into()),
-        Some(context) => match session::current(context)? {
+        Some(context) => match selected(context, id)? {
             None => Ok(format!("Session: none\nModel: {model}\n").into()),
             Some(current) => {
                 let guard = current.lock_shared(cancellation).await?;
@@ -563,7 +596,29 @@ fn history_excerpt(value: &str) -> String {
     excerpt
 }
 
+fn shell_selection(context: &Context) -> Result<Option<SessionSelection<'_>>> {
+    let Some(value) = std::env::var_os("LM_SHELL_ID") else {
+        return Ok(None);
+    };
+    let id = value
+        .to_str()
+        .and_then(|s| session::parse_id(s).ok())
+        .ok_or_else(|| Error::Message("LM_SHELL_ID must be a full hyphenated UUID".into()))?;
+    SessionSelection::new(context, id).map(Some)
+}
+
+fn selected(context: &Context, id: Option<uuid::Uuid>) -> Result<Option<session::Session>> {
+    if let Some(id) = id {
+        return session::open(context, id).map(Some);
+    }
+    match shell_selection(context)? {
+        Some(shell) => shell.current(),
+        None => Ok(None),
+    }
+}
+
 struct PreparedSession {
+    pending: Option<PendingSelection>,
     session: Option<InvocationSession>,
     guard: Option<SessionWriteGuard>,
     history: Vec<Message>,
@@ -580,19 +635,19 @@ fn load_project_prompt(workspace_root: &Path) -> Result<Option<String>> {
 
 async fn prepare_session(
     context: Option<&Context>,
-    new: bool,
-    btw: bool,
+    options: &PromptOptions,
     cancellation: &Cancellation,
 ) -> Result<PreparedSession> {
     let Some(context) = context else {
         return Ok(PreparedSession {
             session: None,
+            pending: None,
             guard: None,
             history: Vec::new(),
         });
     };
-    if btw {
-        let current = session::current(context)?.ok_or(Error::NoCurrentSession)?;
+    if options.btw {
+        let current = selected(context, options.session)?.ok_or(Error::NoCurrentSession)?;
         let guard = current.lock_shared(cancellation).await?;
         let stored = guard.history()?;
         drop(guard);
@@ -601,15 +656,21 @@ async fn prepare_session(
                 id: current.id,
                 created: false,
             }),
+            pending: None,
             guard: None,
             history: stored,
         });
     }
 
-    let (current, created) = if new {
-        (session::create_current(context, cancellation).await?, true)
+    let (current, created, pending) = if let Some(id) = options.session {
+        (session::open(context, id)?, false, None)
+    } else if !options.detached
+        && let Some(shell) = shell_selection(context)?
+    {
+        let (current, pending) = shell.for_prompt(options.new, cancellation).await?;
+        (current, pending.is_some(), pending)
     } else {
-        session::current_or_create(context, cancellation).await?
+        (session::create(context, cancellation).await?, true, None)
     };
     let guard = current.lock_exclusive(cancellation).await?;
     Ok(PreparedSession {
@@ -617,6 +678,7 @@ async fn prepare_session(
             id: current.id,
             created,
         }),
+        pending,
         guard: Some(guard),
         history: Vec::new(),
     })
@@ -645,17 +707,25 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let context = context::initialize(temp.path()).unwrap();
         let cancellation = Cancellation::new();
-        let ephemeral = prepare_session(None, false, false, &cancellation)
+        let ephemeral = prepare_session(None, &PromptOptions::default(), &cancellation)
             .await
             .unwrap();
         assert!(ephemeral.guard.is_none());
         assert_eq!(ephemeral.session, None);
         assert!(ephemeral.history.is_empty());
 
-        let persistent = prepare_session(Some(&context), true, false, &cancellation)
-            .await
-            .unwrap();
-        let current = session::current(&context).unwrap().unwrap();
+        let persistent = prepare_session(
+            Some(&context),
+            &PromptOptions {
+                detached: true,
+                ..Default::default()
+            },
+            &cancellation,
+        )
+        .await
+        .unwrap();
+        let id = session::parse_id(&persistent.session.as_ref().unwrap().id).unwrap();
+        let current = session::open(&context, id).unwrap();
         assert_eq!(
             persistent.session,
             Some(InvocationSession {
@@ -680,9 +750,17 @@ mod tests {
         writer.complete([], "world".into()).unwrap();
         drop(writer);
 
-        let read_only = prepare_session(Some(&context), false, true, &cancellation)
-            .await
-            .unwrap();
+        let read_only = prepare_session(
+            Some(&context),
+            &PromptOptions {
+                session: Some(id),
+                btw: true,
+                ..Default::default()
+            },
+            &cancellation,
+        )
+        .await
+        .unwrap();
         assert!(read_only.guard.is_none());
         assert_eq!(
             read_only.session,
@@ -708,17 +786,32 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let context = context::initialize(temp.path()).unwrap();
         let cancellation = Cancellation::new();
-        let first = prepare_session(Some(&context), false, false, &cancellation)
-            .await
-            .unwrap();
+        let first = prepare_session(
+            Some(&context),
+            &PromptOptions {
+                detached: true,
+                ..Default::default()
+            },
+            &cancellation,
+        )
+        .await
+        .unwrap();
         let first_session = first.session.unwrap();
         assert!(first_session.created);
         // Simulate an invocation ending without saving a turn.
         drop(first.guard);
 
-        let reused = prepare_session(Some(&context), false, false, &cancellation)
-            .await
-            .unwrap();
+        let id = session::parse_id(&first_session.id).unwrap();
+        let reused = prepare_session(
+            Some(&context),
+            &PromptOptions {
+                session: Some(id),
+                ..Default::default()
+            },
+            &cancellation,
+        )
+        .await
+        .unwrap();
         assert!(reused.history.is_empty());
         assert_eq!(
             reused.session,
@@ -729,9 +822,16 @@ mod tests {
         );
         drop(reused.guard);
 
-        let forced = prepare_session(Some(&context), true, false, &cancellation)
-            .await
-            .unwrap();
+        let forced = prepare_session(
+            Some(&context),
+            &PromptOptions {
+                detached: true,
+                ..Default::default()
+            },
+            &cancellation,
+        )
+        .await
+        .unwrap();
         let forced_session = forced.session.unwrap();
         assert!(forced_session.created);
         assert_ne!(forced_session.id, first_session.id);

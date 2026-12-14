@@ -12,7 +12,7 @@ use rustix::{
 
 use lm_core::error::{Error, Result};
 
-const GITIGNORE: &str = "# Personal configuration\n/config.local.toml\n\n# Session state\n/sessions/\n/current\n\n# Attachment content\n/attachments/\n\n# Runtime lock and temporary files\n/.lock\n/.current.*.tmp\n/.config.*.tmp\n";
+const GITIGNORE: &str = "# Personal configuration\n/config.local.toml\n\n# Session state\n/sessions/\n\n# Attachment content\n/attachments/\n\n# Runtime lock and temporary files\n/.lock\n/.config.*.tmp\n";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Context {
@@ -40,10 +40,6 @@ impl Context {
 
     pub fn attachments_dir(&self) -> PathBuf {
         self.lm_dir.join("attachments")
-    }
-
-    pub fn current_path(&self) -> PathBuf {
-        self.lm_dir.join("current")
     }
 }
 
@@ -129,7 +125,7 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(context.lm_dir.join(".gitignore")).unwrap(),
-            "# Personal configuration\n/config.local.toml\n\n# Session state\n/sessions/\n/current\n\n# Attachment content\n/attachments/\n\n# Runtime lock and temporary files\n/.lock\n/.current.*.tmp\n/.config.*.tmp\n"
+            "# Personal configuration\n/config.local.toml\n\n# Session state\n/sessions/\n\n# Attachment content\n/attachments/\n\n# Runtime lock and temporary files\n/.lock\n/.config.*.tmp\n"
         );
     }
 

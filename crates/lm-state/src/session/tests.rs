@@ -3,7 +3,7 @@ use crate::context;
 use rig::message::{AssistantContent, AssistantMessage, CallId, ToolCall, ToolFunction, ToolName};
 
 async fn session(root: &Path) -> Session {
-    create_current(&context::initialize(root).unwrap(), &Cancellation::new())
+    create(&context::initialize(root).unwrap(), &Cancellation::new())
         .await
         .unwrap()
 }
@@ -524,12 +524,61 @@ async fn rejects_a_stored_file_that_outgrew_its_reference() {
 }
 
 #[tokio::test]
+async fn session_creation_does_not_replace_an_existing_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let context = context::initialize(temp.path()).unwrap();
+    let cancellation = Cancellation::new();
+    let id = Uuid::new_v4();
+    let dir = context.sessions_dir().join(id.to_string());
+
+    std::fs::create_dir(&dir).unwrap();
+    assert!(create_locked(&context, id).is_err());
+    assert_eq!(dir.read_dir().unwrap().count(), 0);
+    std::fs::remove_dir(&dir).unwrap();
+
+    let missing = temp.path().join("missing");
+    std::os::unix::fs::symlink(&missing, &dir).unwrap();
+    assert!(create_locked(&context, id).is_err());
+    assert_eq!(std::fs::read_link(&dir).unwrap(), missing);
+    std::fs::remove_file(&dir).unwrap();
+
+    let session = create_locked(&context, id).unwrap();
+    assert_eq!(session.dir, dir);
+    assert_eq!(
+        inspect(&context, id, &cancellation).await.unwrap().id,
+        id.to_string()
+    );
+}
+
+#[tokio::test]
+async fn listing_waiting_on_a_writer_does_not_block_creation() {
+    use std::time::Duration;
+    let temp = tempfile::tempdir().unwrap();
+    let context = context::initialize(temp.path()).unwrap();
+    let cancel = Cancellation::new();
+    let busy = create(&context, &cancel).await.unwrap();
+    let held = busy.lock_exclusive(&cancel).await.unwrap();
+    let listing = list(&context, &cancel);
+    tokio::pin!(listing);
+    assert!(
+        tokio::time::timeout(Duration::ZERO, &mut listing)
+            .await
+            .is_err()
+    );
+    tokio::time::timeout(Duration::from_secs(2), create(&context, &cancel))
+        .await
+        .unwrap()
+        .unwrap();
+    drop(held);
+    listing.await.unwrap();
+}
+
+#[tokio::test]
 async fn listing_and_switching_cancel_while_waiting_for_session_lock() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let context = context::initialize(temp.path()).unwrap();
     let cancellation = Cancellation::new();
-    let target = create_current(&context, &cancellation).await.unwrap();
-    let original = create_current(&context, &cancellation).await.unwrap();
+    let target = create(&context, &cancellation).await.unwrap();
     let _held = target.lock_exclusive(&cancellation).await.unwrap();
     for switching in [false, true] {
         let waiting = Cancellation::new();
@@ -540,7 +589,9 @@ async fn listing_and_switching_cancel_while_waiting_for_session_lock() {
         });
         let result = tokio::time::timeout(std::time::Duration::from_secs(2), async {
             if switching {
-                switch(&context, &target.id, &waiting).await.map(|_| ())
+                inspect(&context, parse_id(&target.id).unwrap(), &waiting)
+                    .await
+                    .map(|_| ())
             } else {
                 list(&context, &waiting).await.map(|_| ())
             }
@@ -548,7 +599,6 @@ async fn listing_and_switching_cancel_while_waiting_for_session_lock() {
         .await
         .unwrap();
         assert!(matches!(result, Err(Error::Interrupted)));
-        assert_eq!(current(&context).unwrap().unwrap().id, original.id);
     }
 }
 
@@ -557,7 +607,7 @@ async fn contended_lock_can_be_cancelled() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let context = context::initialize(temp.path()).unwrap();
     let cancellation = Cancellation::new();
-    let session = create_current(&context, &cancellation).await.unwrap();
+    let session = create(&context, &cancellation).await.unwrap();
     let _held = session.lock_exclusive(&cancellation).await.unwrap();
     let waiting_cancellation = Cancellation::new();
     let trigger = waiting_cancellation.clone();
@@ -579,12 +629,14 @@ async fn recovers_after_killing_a_writer_at_durable_boundaries() {
     use std::{process::Stdio, time::Duration};
 
     const ROOT: &str = "LM_TEST_WAL_CRASH_ROOT";
+    const ID: &str = "LM_TEST_WAL_CRASH_ID";
     const BOUNDARY: &str = "LM_TEST_WAL_CRASH_BOUNDARY";
     if let Some(root) = std::env::var_os(ROOT) {
         let root = PathBuf::from(root);
         let boundary = std::env::var(BOUNDARY).unwrap();
-        let (mut writer, _) =
-            start(&current(&Context::at(root.clone())).unwrap().unwrap(), &[]).await;
+        let id = parse_id(&std::env::var(ID).unwrap()).unwrap();
+        let session = open(&Context::at(root.clone()), id).unwrap();
+        let (mut writer, _) = start(&session, &[]).await;
         if boundary != "prompt" {
             writer.append([intent(1, "edit")]).unwrap();
         }
@@ -628,6 +680,7 @@ async fn recovers_after_killing_a_writer_at_durable_boundaries() {
                 "session::tests::recovers_after_killing_a_writer_at_durable_boundaries",
             ])
             .env(ROOT, root)
+            .env(ID, &session.id)
             .env(BOUNDARY, boundary)
             .stdout(Stdio::null())
             .kill_on_drop(true)

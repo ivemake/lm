@@ -2,9 +2,13 @@ mod app;
 mod cli;
 mod compose;
 
-use std::process::ExitCode;
+use std::{
+    io::{self, Write as _},
+    process::ExitCode,
+};
 
 use clap::Parser;
+use cli::{Command, Shell, ShellOperation};
 use lm_core::{Cancellation, Error, Result};
 use lm_state::{config::ConfigPaths, context, templates};
 use lm_terminal::{ScreenMode, drive};
@@ -26,6 +30,17 @@ pub async fn run() -> ExitCode {
 }
 
 async fn dispatch(cli: cli::Cli) -> Result<()> {
+    if let Some(Command::Shell { operation }) = cli.command.as_ref() {
+        return match operation {
+            ShellOperation::Id => write_data(&format!("{}\n", uuid::Uuid::new_v4())),
+            ShellOperation::Init { shell: Shell::Bash } => {
+                write_data(include_str!("../shell/lm.bash"))
+            }
+            ShellOperation::Init {
+                shell: Shell::Nushell,
+            } => write_data(include_str!("../shell/lm.nu")),
+        };
+    }
     let mut interrupt = signal(SignalKind::interrupt())
         .map_err(|e| Error::Message(format!("listen for interrupt: {e}")))?;
     let cancellation = Cancellation::new();
@@ -37,6 +52,13 @@ async fn dispatch(cli: cli::Cli) -> Result<()> {
     let result = execute(cli, cancellation).await;
     listener.abort();
     result
+}
+
+fn write_data(text: &str) -> Result<()> {
+    io::stdout()
+        .lock()
+        .write_all(text.as_bytes())
+        .map_err(|error| Error::Message(format!("write stdout: {error}")))
 }
 
 async fn execute(cli: cli::Cli, cancellation: Cancellation) -> Result<()> {
@@ -87,7 +109,9 @@ async fn execute(cli: cli::Cli, cancellation: Cancellation) -> Result<()> {
     drive(
         ScreenMode::Alternate,
         cancellation,
-        |events, cancellation| invocation.execute(&cwd, &paths, events, cancellation),
+        |events, cancellation| async move {
+            invocation.execute(&cwd, &paths, events, cancellation).await
+        },
     )
     .await
 }
