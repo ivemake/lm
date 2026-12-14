@@ -277,7 +277,7 @@ mod tests {
         std::fs::write(
             &executable,
             format!(
-                "#!/bin/sh\npwd > '{}'\nprintf '%s\\n' \"$@\" > '{}'\ncat > '{}'\n",
+                "#!/bin/sh\npwd -P > '{}'\nprintf '%s\\n' \"$@\" > '{}'\ncat > '{}'\n",
                 cwd_log.display(),
                 args_log.display(),
                 stdin_log.display()
@@ -302,9 +302,10 @@ mod tests {
         .unwrap();
 
         assert_eq!(std::fs::read(stdin_log).unwrap(), input);
+        // Compare physical paths because /tmp may be a symlink.
         assert_eq!(
-            std::fs::read_to_string(cwd_log).unwrap().trim(),
-            context.to_str().unwrap()
+            Path::new(std::fs::read_to_string(cwd_log).unwrap().trim_end()),
+            context.canonicalize().unwrap()
         );
         assert_eq!(
             std::fs::read_to_string(args_log).unwrap(),
