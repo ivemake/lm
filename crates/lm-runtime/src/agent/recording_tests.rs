@@ -417,7 +417,7 @@ async fn cancelled_edit_is_remembered(workspace: &Path, sandbox: SandboxTurn) {
         "changed"
     );
 
-    let guard = session.lock_shared(&cancel).await.unwrap();
+    let guard = session.lock_shared(&Cancellation::new()).await.unwrap();
     assert_eq!(
         guard.load().unwrap().invocations[0].status(),
         "interrupted; 1 tool succeeded"
