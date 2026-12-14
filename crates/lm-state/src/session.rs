@@ -1,7 +1,7 @@
 use std::{
     fs::{File, OpenOptions},
     io::{Read, Write},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -663,48 +663,20 @@ pub fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-pub fn current(context: &Context) -> Result<Option<Session>> {
-    validate_store(context)?;
-    let path = context.current_path();
-    let target = match std::fs::read_link(&path) {
-        Ok(target) => target,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(Error::io("read", path, error)),
-    };
-    session_from_target(context, &target).map(Some)
+/// Parse the full, hyphenated UUID used by the CLI and the session environment.
+pub fn parse_id(value: &str) -> std::result::Result<Uuid, &'static str> {
+    if value.len() != 36 {
+        return Err("expected a full hyphenated session UUID");
+    }
+    Uuid::parse_str(value).map_err(|_| "expected a full hyphenated session UUID")
 }
 
-fn session_from_target(context: &Context, target: &Path) -> Result<Session> {
-    if target.is_absolute() {
-        return Err(Error::Message(
-            ".lm/current must be a relative symlink".into(),
-        ));
-    }
-    let components: Vec<_> = target.components().collect();
-    let id = match components.as_slice() {
-        [Component::Normal(sessions), Component::Normal(id)] if *sessions == "sessions" => {
-            id.to_string_lossy().into_owned()
-        }
-        _ => {
-            return Err(Error::Message(
-                ".lm/current must point to sessions/<session-id>".into(),
-            ));
-        }
-    };
-    Uuid::parse_str(&id)
-        .map_err(|_| Error::Message(".lm/current contains an invalid session ID".into()))?;
-    session_by_id(context, &id).map_err(|_| {
-        Error::Message(format!(
-            "current session {} does not exist or is not a real directory",
-            context.sessions_dir().join(&id).display()
-        ))
-    })
+pub fn open(context: &Context, id: Uuid) -> Result<Session> {
+    validate_store(context)?;
+    session_by_id(context, &id.to_string())
 }
 
 fn session_by_id(context: &Context, id: &str) -> Result<Session> {
-    // Validate before joining an untrusted ID into a filesystem path.
-    Uuid::parse_str(id)
-        .map_err(|_| Error::Message("invalid session ID; expected a full UUID".into()))?;
     let dir = context.sessions_dir().join(id);
     require_real_directory(&dir)?;
     Ok(Session {
@@ -741,8 +713,8 @@ pub struct SessionListing {
 /// Read summaries without retaining entire histories or holding multiple session locks.
 pub async fn list(context: &Context, cancellation: &Cancellation) -> Result<SessionListing> {
     validate_store(context)?;
-    // Prevent enumeration from observing a newly created session before its log exists.
-    let _context_lock = lock_session_dir(&context.lm_dir, LockMode::Shared, cancellation).await?;
+    // Creation publishes a complete UUID directory by rename. Ignore staging names
+    // rather than blocking new conversations while waiting on individual writers.
     let entries = std::fs::read_dir(context.sessions_dir())
         .map_err(|error| Error::io("read", context.sessions_dir(), error))?;
     let mut summaries = Vec::new();
@@ -777,42 +749,22 @@ pub async fn list(context: &Context, cancellation: &Cancellation) -> Result<Sess
     })
 }
 
-pub async fn switch(context: &Context, id: &str, cancellation: &Cancellation) -> Result<Session> {
-    validate_store(context)?;
-    let _context_lock =
-        lock_session_dir(&context.lm_dir, LockMode::Exclusive, cancellation).await?;
-    let session = session_by_id(context, id)?;
+/// Check that a session can be selected without rewriting its log or ordering.
+pub async fn inspect(context: &Context, id: Uuid, cancellation: &Cancellation) -> Result<Session> {
+    let session = open(context, id)?;
     let guard = session.lock_shared(cancellation).await?;
     wal::summary(&guard.0.session)?;
     if cancellation.is_cancelled() {
         return Err(Error::Interrupted);
     }
-    let target = PathBuf::from("sessions").join(&session.id);
-    if std::fs::read_link(context.current_path()).ok().as_ref() != Some(&target) {
-        set_current(context, &session)?;
-    }
     Ok(session)
 }
 
-/// Return the current session and whether this call created it.
-pub async fn current_or_create(
-    context: &Context,
-    cancellation: &Cancellation,
-) -> Result<(Session, bool)> {
+pub async fn create(context: &Context, cancellation: &Cancellation) -> Result<Session> {
     validate_store(context)?;
     let _context_lock =
         lock_session_dir(&context.lm_dir, LockMode::Exclusive, cancellation).await?;
-    match current(context)? {
-        Some(session) => Ok((session, false)),
-        None => Ok((create_locked(context)?, true)),
-    }
-}
-
-pub async fn create_current(context: &Context, cancellation: &Cancellation) -> Result<Session> {
-    validate_store(context)?;
-    let _context_lock =
-        lock_session_dir(&context.lm_dir, LockMode::Exclusive, cancellation).await?;
-    create_locked(context)
+    create_locked(context, Uuid::new_v4())
 }
 
 fn validate_store(context: &Context) -> Result<()> {
@@ -832,17 +784,24 @@ fn require_real_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn create_locked(context: &Context) -> Result<Session> {
+fn create_locked(context: &Context, id: Uuid) -> Result<Session> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
     let sessions = context.sessions_dir();
+    let id = id.to_string();
+    let dir = sessions.join(&id);
+    // All session creation is serialized by the context lock. In particular,
+    // rename must not replace an existing empty directory or a dangling link.
+    match std::fs::symlink_metadata(&dir) {
+        Ok(_) => return Err(Error::Message(format!("session {id} already exists"))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(error) => return Err(Error::io("inspect", &dir, error)),
+    }
     let staging = tempfile::Builder::new()
         .prefix(".new-")
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in(&sessions)
         .map_err(|e| Error::io("stage new session in", &sessions, e))?;
-    let id = Uuid::new_v4().to_string();
-    let dir = sessions.join(&id);
     let session = Session {
         id,
         log_path: dir.join("log.jsonl"),
@@ -872,31 +831,7 @@ fn create_locked(context: &Context) -> Result<Session> {
     sync_directory(&context.lm_dir)?;
     sync_directory(&context.root)?;
     flush_directory_changes(&file, &session.log_path)?;
-    set_current(context, &session)?;
     Ok(session)
-}
-
-fn set_current(context: &Context, session: &Session) -> Result<()> {
-    let temporary = context
-        .lm_dir
-        .join(format!(".current.{}.tmp", Uuid::new_v4()));
-    let target = PathBuf::from("sessions").join(&session.id);
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&target, &temporary)
-        .map_err(|error| Error::io("create", &temporary, error))?;
-    #[cfg(not(unix))]
-    return Err(Error::Message("lm session links require Unix".into()));
-
-    let result = std::fs::rename(&temporary, context.current_path())
-        .map_err(|error| Error::io("replace", context.current_path(), error));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result?;
-    sync_directory(&context.lm_dir)?;
-    #[cfg(target_os = "macos")]
-    wal::flush(session)?;
-    Ok(())
 }
 
 async fn lock_session_dir(dir: &Path, mode: LockMode, cancellation: &Cancellation) -> Result<File> {

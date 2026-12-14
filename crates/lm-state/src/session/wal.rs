@@ -107,6 +107,7 @@ pub enum InvocationEnd {
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailureCategory {
+    Selection,
     Sandbox,
     ModelOrAgent,
 }
@@ -114,6 +115,7 @@ pub enum FailureCategory {
 impl FailureCategory {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Selection => "session selection",
             Self::Sandbox => "sandbox",
             Self::ModelOrAgent => "model or agent",
         }
@@ -674,11 +676,6 @@ impl SessionWriter {
     }
 }
 
-#[cfg(target_os = "macos")]
-pub(super) fn flush(session: &Session) -> Result<()> {
-    super::sync_file(&open(session, false)?, &session.log_path)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -689,9 +686,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let context = crate::context::initialize(temp.path()).unwrap();
         let cancel = Cancellation::new();
-        let session = super::super::create_current(&context, &cancel)
-            .await
-            .unwrap();
+        let session = super::super::create(&context, &cancel).await.unwrap();
         let (mut writer, _) = session
             .lock_exclusive(&cancel)
             .await
@@ -714,9 +709,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let context = crate::context::initialize(temp.path()).unwrap();
         let cancel = Cancellation::new();
-        let session = super::super::create_current(&context, &cancel)
-            .await
-            .unwrap();
+        let session = super::super::create(&context, &cancel).await.unwrap();
         let guard = session.lock_exclusive(&cancel).await.unwrap();
         let (mut writer, _) = guard
             .start("test".into(), "mock".into(), "test".into(), &[])
@@ -757,9 +750,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let context = crate::context::initialize(temp.path()).unwrap();
         let cancel = Cancellation::new();
-        let session = super::super::create_current(&context, &cancel)
-            .await
-            .unwrap();
+        let session = super::super::create(&context, &cancel).await.unwrap();
         let original = std::fs::read(&session.log_path).unwrap();
         let guard = session.lock_exclusive(&cancel).await.unwrap();
         let (mut writer, _) = SessionWriter::open(guard).unwrap();

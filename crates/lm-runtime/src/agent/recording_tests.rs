@@ -7,9 +7,7 @@ pub(super) async fn start_recording(
 ) -> (lm_state::session::Session, SessionWriter, Vec<Message>) {
     let context = lm_state::context::initialize(root).unwrap();
     let cancel = Cancellation::new();
-    let (session, _) = lm_state::session::current_or_create(&context, &cancel)
-        .await
-        .unwrap();
+    let session = lm_state::session::create(&context, &cancel).await.unwrap();
     let (writer, history) = session
         .lock_exclusive(&cancel)
         .await

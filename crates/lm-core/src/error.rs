@@ -8,7 +8,9 @@ pub enum Error {
     #[error("no lm context found (run `lm init` first)")]
     NoContext,
 
-    #[error("no current session")]
+    #[error(
+        "no current session; run `lm sessions` and pass `--session UUID` to use a saved conversation"
+    )]
     NoCurrentSession,
 
     #[error(

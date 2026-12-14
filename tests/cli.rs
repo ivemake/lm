@@ -1,13 +1,77 @@
 use std::{path::Path, process::Command};
 
+// Keep a unique shell identity per test; never remove the shared runtime root.
+struct TestShell {
+    id: String,
+}
+
+impl TestShell {
+    fn dir(&self) -> std::path::PathBuf {
+        let uid = rustix::process::geteuid().as_raw();
+        Path::new("/tmp")
+            .join(format!("lm-{uid}/shells"))
+            .join(&self.id)
+    }
+}
+
+impl Drop for TestShell {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.dir());
+    }
+}
+
+thread_local! {
+    static SHELL: TestShell = TestShell { id: uuid::Uuid::new_v4().to_string() };
+}
+
 fn lm(cwd: &Path, home: &Path) -> Command {
     let mut command = Command::new(assert_cmd::cargo::cargo_bin!("lm"));
     command
         .current_dir(cwd)
         .env("HOME", home)
         .env_remove("XDG_CONFIG_HOME")
-        .env_remove("OPENAI_API_KEY");
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("XDG_RUNTIME_DIR")
+        .env_remove("LM_SHELL_ID");
     command
+}
+
+const STATUS_SESSION: &str = "00000000-0000-4000-8000-000000000001";
+
+fn integrated_lm(cwd: &Path, home: &Path) -> Command {
+    let mut command = lm(cwd, home);
+    SHELL.with(|shell| {
+        command.env("LM_SHELL_ID", &shell.id);
+    });
+    command
+}
+
+fn switch(cwd: &Path, id: &str) -> std::process::Output {
+    let output = integrated_lm(cwd, cwd)
+        .args(["switch", id])
+        .output()
+        .unwrap();
+    assert!(output.stdout.is_empty());
+    output
+}
+
+#[track_caller]
+fn select(cwd: &Path, id: &str) {
+    let output = switch(cwd, id);
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "{output:?}"
+    );
+}
+
+#[track_caller]
+fn assert_selected(cwd: &Path, id: &str) {
+    let output = integrated_lm(cwd, cwd).arg("history").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).starts_with(&format!("Session: {id}\n")),
+        "{output:?}"
+    );
 }
 
 #[test]
@@ -110,9 +174,7 @@ fn unknown_provider_fails_before_attachments_mounts_or_implicit_init() {
 #[test]
 fn invalid_model_reference_does_not_create_or_switch_the_current_session() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
-    let (log, contents) = seed_status_session(temp.path(), &[]);
-    let current = temp.path().join(".lm/current");
-    let original = std::fs::read_link(&current).unwrap();
+    let (log, contents) = seed_selected_status_session(temp.path(), &[]);
     for (model, expected) in [
         ("typo-provider/test", "unknown model provider"),
         (
@@ -120,7 +182,7 @@ fn invalid_model_reference_does_not_create_or_switch_the_current_session() {
             "does not support request format",
         ),
     ] {
-        let output = lm(temp.path(), temp.path())
+        let output = integrated_lm(temp.path(), temp.path())
             .args(["--new", "--model", model, "prompt"])
             .output()
             .unwrap();
@@ -128,13 +190,13 @@ fn invalid_model_reference_does_not_create_or_switch_the_current_session() {
         assert!(output.stdout.is_empty());
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains(expected), "{model}: {stderr}");
-        assert_eq!(std::fs::read_link(&current).unwrap(), original);
         assert_eq!(
             std::fs::read_dir(temp.path().join(".lm/sessions"))
                 .unwrap()
                 .count(),
             1
         );
+        assert_selected(temp.path(), STATUS_SESSION);
         assert_eq!(std::fs::read_to_string(&log).unwrap(), contents);
     }
 }
@@ -601,10 +663,9 @@ fn completed_invocation(
 }
 
 fn seed_status_session(root: &Path, turns: &[(&str, &str)]) -> (std::path::PathBuf, String) {
-    let id = "00000000-0000-4000-8000-000000000001";
+    let id = STATUS_SESSION;
     let dir = root.join(".lm/sessions").join(id);
     std::fs::create_dir_all(&dir).unwrap();
-    std::os::unix::fs::symlink(format!("sessions/{id}"), root.join(".lm/current")).unwrap();
     let started = "2026-01-01T00:00:00Z";
     let mut records = vec![session_header(id, started)];
     for (index, (prompt, response)) in turns.iter().enumerate() {
@@ -622,20 +683,29 @@ fn seed_status_session(root: &Path, turns: &[(&str, &str)]) -> (std::path::PathB
     (path, log)
 }
 
+fn seed_selected_status_session(
+    root: &Path,
+    turns: &[(&str, &str)],
+) -> (std::path::PathBuf, String) {
+    let log = seed_status_session(root, turns);
+    select(root, STATUS_SESSION);
+    log
+}
+
 #[test]
 fn a_blocked_history_writer_keeps_normal_termination_signals() {
     use rustix::process::{Pid, Signal, kill_process};
     use std::{io::Read, process::Stdio};
 
     let tmp = tempfile::tempdir_in("/tmp").unwrap();
-    seed_status_session(tmp.path(), &[("question", &"x".repeat(2 * 1024 * 1024))]);
+    seed_selected_status_session(tmp.path(), &[("question", &"x".repeat(2 * 1024 * 1024))]);
     for signal in [Signal::TERM, Signal::HUP] {
         // Match an ordinary child even when the suite runs under nohup.
         let normal = Command::new("sh")
             .args(["-c", &format!("kill -{} $$", signal.as_raw())])
             .status()
             .unwrap();
-        let mut child = lm(tmp.path(), tmp.path())
+        let mut child = integrated_lm(tmp.path(), tmp.path())
             .args(["history", "--full"])
             .stdout(Stdio::piped())
             .spawn()
@@ -652,7 +722,7 @@ fn a_blocked_history_writer_keeps_normal_termination_signals() {
 fn status_shows_numbered_history_without_credentials_or_log_changes() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let long_response = "x".repeat(150);
-    let (path, original) = seed_status_session(
+    let (path, original) = seed_selected_status_session(
         temp.path(),
         &[
             ("First\n prompt", "First\tresponse"),
@@ -661,7 +731,7 @@ fn status_shows_numbered_history_without_credentials_or_log_changes() {
     );
     // Repeated reads keep the same IDs and do not rewrite the session log.
     for _ in 0..2 {
-        let output = lm(temp.path(), temp.path())
+        let output = integrated_lm(temp.path(), temp.path())
             .arg("history")
             .output()
             .unwrap();
@@ -681,8 +751,8 @@ fn status_shows_numbered_history_without_credentials_or_log_changes() {
 #[test]
 fn status_of_empty_session_shows_only_metadata() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
-    let (path, original) = seed_status_session(temp.path(), &[]);
-    let output = lm(temp.path(), temp.path())
+    let (path, original) = seed_selected_status_session(temp.path(), &[]);
+    let output = integrated_lm(temp.path(), temp.path())
         .arg("history")
         .output()
         .unwrap();
@@ -700,27 +770,27 @@ fn history_matches_project_root_from_subdirectory() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let nested = temp.path().join("nested");
     std::fs::create_dir(&nested).unwrap();
-    let (path, original) = seed_status_session(
+    let (path, original) = seed_selected_status_session(
         temp.path(),
         &[
             ("First\n prompt", "First\tresponse"),
             ("Second", &"x".repeat(150)),
         ],
     );
-    let current = temp.path().join(".lm/current");
-    let target = std::fs::read_link(&current).unwrap();
-    let status = lm(temp.path(), temp.path())
+    let status = integrated_lm(temp.path(), temp.path())
         .arg("history")
         .output()
         .unwrap();
     assert!(status.status.success());
     for _ in 0..2 {
-        let output = lm(&nested, temp.path()).arg("history").output().unwrap();
+        let output = integrated_lm(&nested, temp.path())
+            .arg("history")
+            .output()
+            .unwrap();
         assert!(output.status.success());
         assert!(output.stderr.is_empty());
         assert_eq!(output.stdout, status.stdout);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
-        assert_eq!(std::fs::read_link(&current).unwrap(), target);
     }
 }
 
@@ -729,7 +799,7 @@ fn full_history_prints_only_complete_user_and_final_assistant_messages() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let prompt = format!("Review:\n\n```rust\n    {}\n```", "界".repeat(150));
     let response = format!("Final answer:\n\n  {}", "z".repeat(200));
-    let (path, log) = seed_status_session(temp.path(), &[(&prompt, &response), ("", "")]);
+    let (path, log) = seed_selected_status_session(temp.path(), &[(&prompt, &response), ("", "")]);
     // Keep provider history in the fixture to catch accidental raw-history rendering.
     let mut records = log
         .lines()
@@ -756,13 +826,11 @@ fn full_history_prints_only_complete_user_and_final_assistant_messages() {
     }
     let original = jsonl(&records);
     std::fs::write(&path, &original).unwrap();
-    let current = temp.path().join(".lm/current");
-    let target = std::fs::read_link(&current).unwrap();
     let expected = format!(
         "Session: 00000000-0000-4000-8000-000000000001\nModel: not configured\nStarted: 2026-01-01T00:00:00Z\n\n1  User:\n{prompt}\n\n   Assistant:\n{response}\n\n2  User:\n(empty)\n\n   Assistant:\n(empty)\n"
     );
     for flag in ["-f", "--full"] {
-        let output = lm(temp.path(), temp.path())
+        let output = integrated_lm(temp.path(), temp.path())
             .args(["history", flag])
             .output()
             .unwrap();
@@ -770,9 +838,8 @@ fn full_history_prints_only_complete_user_and_final_assistant_messages() {
         assert!(output.stderr.is_empty());
         assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
-        assert_eq!(std::fs::read_link(&current).unwrap(), target);
     }
-    let compact = lm(temp.path(), temp.path())
+    let compact = integrated_lm(temp.path(), temp.path())
         .arg("history")
         .output()
         .unwrap();
@@ -786,7 +853,7 @@ fn full_history_prints_only_complete_user_and_final_assistant_messages() {
     ] {
         assert!(!compact.contains(hidden));
     }
-    let events = lm(temp.path(), temp.path())
+    let events = integrated_lm(temp.path(), temp.path())
         .args(["show", "1", "--events"])
         .output()
         .unwrap();
@@ -807,16 +874,14 @@ fn full_history_matches_compact_metadata_for_absent_and_empty_sessions() {
                 assert!(output.status.success());
                 None
             }
-            2 => Some(seed_status_session(temp.path(), &[])),
+            2 => Some(seed_selected_status_session(temp.path(), &[])),
             _ => None,
         };
-        let status = lm(temp.path(), temp.path())
-            .arg("history")
-            .output()
-            .unwrap();
+        let run = || integrated_lm(temp.path(), temp.path());
+        let status = run().arg("history").output().unwrap();
         assert!(status.status.success());
         for args in [vec!["history", "-f"], vec!["history", "--full"]] {
-            let output = lm(temp.path(), temp.path()).args(args).output().unwrap();
+            let output = run().args(args).output().unwrap();
             assert!(output.status.success());
             assert!(output.stderr.is_empty());
             assert_eq!(output.stdout, status.stdout);
@@ -842,7 +907,7 @@ fn show_selects_full_turn_without_events_or_mutations() {
     let mut turns = vec![("other prompt", "other response"); 9];
     turns[0] = ("", "\x1b[31mred\x1b[0m\x07\r\n\ttext");
     turns.push((&prompt, &response));
-    let (path, log) = seed_status_session(temp.path(), &turns);
+    let (path, log) = seed_selected_status_session(temp.path(), &turns);
     let messages = serde_json::json!([
         {"role": "assistant", "content": [
             {"type": "text", "text": "INTERMEDIATE_PROSE"},
@@ -860,8 +925,6 @@ fn show_selects_full_turn_without_events_or_mutations() {
     std::fs::write(&path, &original).unwrap();
     // Showing saved text must not require even valid model configuration.
     std::fs::write(temp.path().join(".lm/config.toml"), "invalid toml [").unwrap();
-    let current = temp.path().join(".lm/current");
-    let target = std::fs::read_link(&current).unwrap();
     for (args, expected) in [
         (
             vec!["show"],
@@ -876,14 +939,16 @@ fn show_selects_full_turn_without_events_or_mutations() {
             "1  User:\n(empty)\n\n   Assistant:\nred\n    text\n".into(),
         ),
     ] {
-        let output = lm(&nested, temp.path()).args(args).output().unwrap();
+        let output = integrated_lm(&nested, temp.path())
+            .args(args)
+            .output()
+            .unwrap();
         assert!(output.status.success(), "{:?}", output);
         assert!(output.stderr.is_empty());
         assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
-        assert_eq!(std::fs::read_link(&current).unwrap(), target);
     }
-    let output = lm(&nested, temp.path())
+    let output = integrated_lm(&nested, temp.path())
         .args(["show", "11"])
         .output()
         .unwrap();
@@ -906,7 +971,7 @@ fn saved_transcripts_render_only_assistant_markdown_on_terminal_stdout() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let prompt = "# Literal **prompt**\n```";
     let response = "# Heading\n\n**answer**\x1b]0;UNSAFE\x07";
-    seed_status_session(temp.path(), &[("first", "**earlier**"), (prompt, response)]);
+    seed_selected_status_session(temp.path(), &[("first", "**earlier**"), (prompt, response)]);
     for args in ["show", "show 2", "history --full"] {
         let output = Command::new("script")
             .args([
@@ -919,6 +984,8 @@ fn saved_transcripts_render_only_assistant_markdown_on_terminal_stdout() {
             .env("LM_TEST_BIN", assert_cmd::cargo::cargo_bin!("lm"))
             .env("HOME", temp.path())
             .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_RUNTIME_DIR")
+            .env("LM_SHELL_ID", SHELL.with(|shell| shell.id.clone()))
             .current_dir(temp.path())
             .output()
             .unwrap();
@@ -938,7 +1005,7 @@ fn saved_transcripts_render_only_assistant_markdown_on_terminal_stdout() {
         assert_eq!(text.contains("earlier"), args.starts_with("history"));
         assert!(!text.contains("**earlier**"));
 
-        let piped = lm(temp.path(), temp.path())
+        let piped = integrated_lm(temp.path(), temp.path())
             .args(args.split_whitespace())
             .output()
             .unwrap();
@@ -971,11 +1038,12 @@ fn show_reports_absent_and_empty_sessions_without_creating_them() {
                 );
                 None
             }
-            2 => Some(seed_status_session(temp.path(), &[])),
+            2 => Some(seed_selected_status_session(temp.path(), &[])),
             _ => None,
         };
+        let run = || integrated_lm(temp.path(), temp.path());
         for args in [vec!["show"], vec!["show", "1"]] {
-            let output = lm(temp.path(), temp.path()).args(args).output().unwrap();
+            let output = run().args(args).output().unwrap();
             assert_eq!(output.status.code(), Some(1));
             assert!(output.stdout.is_empty());
             assert!(String::from_utf8(output.stderr).unwrap().contains(message));
@@ -994,7 +1062,7 @@ fn show_reports_absent_and_empty_sessions_without_creating_them() {
 #[test]
 fn history_and_show_include_interrupted_invocations_without_repairing_the_log() {
     let tmp = tempfile::tempdir().unwrap();
-    let (path, mut contents) = seed_status_session(tmp.path(), &[("Earlier", "Done")]);
+    let (path, mut contents) = seed_selected_status_session(tmp.path(), &[("Earlier", "Done")]);
     let at = "2026-01-01T00:00:02Z";
     contents.push_str(&jsonl(&[
         serde_json::json!({"type":"invocation_started", "seq":3, "invocation":2, "at":at,
@@ -1017,7 +1085,10 @@ fn history_and_show_include_interrupted_invocations_without_repairing_the_log() 
             "Tool \"bash\": outcome unknown",
         ),
     ] {
-        let output = lm(tmp.path(), tmp.path()).args(&args).output().unwrap();
+        let output = integrated_lm(tmp.path(), tmp.path())
+            .args(&args)
+            .output()
+            .unwrap();
         assert!(output.status.success(), "{args:?}: {output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
         assert!(stdout.contains(expected), "{stdout}");
@@ -1029,7 +1100,7 @@ fn history_and_show_include_interrupted_invocations_without_repairing_the_log() 
 #[test]
 fn show_retains_a_failed_prompt_under_its_original_number() {
     let tmp = tempfile::tempdir().unwrap();
-    let (path, mut contents) = seed_status_session(tmp.path(), &[("Earlier", "Done")]);
+    let (path, mut contents) = seed_selected_status_session(tmp.path(), &[("Earlier", "Done")]);
     let at = "2026-01-01T00:00:02Z";
     contents.push_str(&jsonl(&[
         serde_json::json!({"type":"invocation_started", "seq":3, "invocation":2, "at":at,
@@ -1039,7 +1110,7 @@ fn show_retains_a_failed_prompt_under_its_original_number() {
     ]));
     contents.push_str(&jsonl(&completed_invocation(3, "Later", "Done", at, at)));
     std::fs::write(&path, &contents).unwrap();
-    let output = lm(tmp.path(), tmp.path())
+    let output = integrated_lm(tmp.path(), tmp.path())
         .args(["show", "2"])
         .output()
         .unwrap();
@@ -1107,10 +1178,8 @@ fn sessions_omits_unsupported_logs_without_changing_them_or_the_current_session(
     let good = seed_named_session(root, 3, created, None);
     let good_path = sessions.join(&good).join("log.jsonl");
     let good_log = std::fs::read(&good_path).unwrap();
-    let current = root.join(".lm/current");
-    let target = std::path::PathBuf::from("sessions").join(&good);
-    std::os::unix::fs::symlink(&target, &current).unwrap();
-    let run = |args: &[&str]| lm(root, root).args(args).output().unwrap();
+    select(root, &good);
+    let run = |args: &[&str]| integrated_lm(root, root).args(args).output().unwrap();
     let check_listing = |expected_ids: &[&str]| {
         let output = run(&["sessions"]);
         assert!(output.status.success(), "{output:?}");
@@ -1121,9 +1190,8 @@ fn sessions_omits_unsupported_logs_without_changing_them_or_the_current_session(
         assert!(stderr.contains("skipped 2 session logs: unsupported format"));
         stdout
     };
-    let check_rejection = |args: &[&str], path: &Path| {
-        let output = run(args);
-        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+    let check_rejection = |output: std::process::Output, path: &Path| {
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
         assert!(output.stdout.is_empty());
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(stderr.contains("unsupported format"), "{stderr}");
@@ -1133,14 +1201,15 @@ fn sessions_omits_unsupported_logs_without_changing_them_or_the_current_session(
 
     assert!(check_listing(&[&good]).contains(&format!("* {good}")));
     for (id, path) in [(&old, &old_path), (&corrupt, &corrupt_path)] {
-        check_rejection(&["switch", id], path);
-        assert_eq!(std::fs::read_link(&current).unwrap(), target);
+        check_rejection(switch(root, id), path);
+        assert_selected(root, &good);
     }
     assert_eq!(std::fs::read(&good_path).unwrap(), good_log);
 
-    std::fs::remove_file(&current).unwrap();
-    let target = std::path::PathBuf::from("sessions").join(&old);
-    std::os::unix::fs::symlink(&target, &current).unwrap();
+    // A selected log can subsequently become unreadable.
+    std::fs::write(&old_path, jsonl(&[session_header(&old, created)])).unwrap();
+    select(root, &old);
+    std::fs::write(&old_path, &old_log).unwrap();
     assert!(!check_listing(&[&good]).contains(&format!("* {good}")));
     for args in [
         &["history"][..],
@@ -1148,13 +1217,11 @@ fn sessions_omits_unsupported_logs_without_changing_them_or_the_current_session(
         &["--model", "openai/test", "resume"],
         &["--btw", "--model", "openai/test", "aside"],
     ] {
-        check_rejection(args, &old_path);
-        assert_eq!(std::fs::read_link(&current).unwrap(), target);
+        check_rejection(run(args), &old_path);
     }
 
     std::fs::remove_dir_all(sessions.join(good)).unwrap();
     assert_eq!(check_listing(&[]), "No sessions found.\n");
-    assert_eq!(std::fs::read_link(current).unwrap(), target);
     assert_eq!(std::fs::read_to_string(old_path).unwrap(), old_log);
     assert_eq!(std::fs::read_to_string(corrupt_path).unwrap(), corrupt_log);
 }
@@ -1167,9 +1234,6 @@ fn invalid_headers_are_omitted_from_listing_and_rejected_by_switch() {
     let good = seed_named_session(root, 1, created, None);
     let bad = seed_named_session(root, 2, created, None);
     let path = root.join(".lm/sessions").join(&bad).join("log.jsonl");
-    let current = root.join(".lm/current");
-    let target = std::path::PathBuf::from("sessions").join(&good);
-    std::os::unix::fs::symlink(&target, &current).unwrap();
     let mut cases = vec![
         (
             serde_json::json!(["session", 7, &bad, created]),
@@ -1202,11 +1266,11 @@ fn invalid_headers_are_omitted_from_listing_and_rejected_by_switch() {
         }
         cases.push((header, expected));
     }
-    let run = |args: &[&str]| lm(root, root).args(args).output().unwrap();
+    select(root, &good);
     for (header, expected) in cases {
         let log = jsonl(&[header]);
         std::fs::write(&path, &log).unwrap();
-        let output = run(&["sessions"]);
+        let output = integrated_lm(root, root).arg("sessions").output().unwrap();
         assert!(output.status.success(), "{output:?}");
         assert_eq!(
             listed_ids(&String::from_utf8(output.stdout).unwrap()),
@@ -1216,7 +1280,7 @@ fn invalid_headers_are_omitted_from_listing_and_rejected_by_switch() {
             String::from_utf8_lossy(&output.stderr)
                 .contains("skipped 1 session log: unsupported format")
         );
-        let output = run(&["switch", &bad]);
+        let output = switch(root, &bad);
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         assert!(output.stdout.is_empty());
         let stderr = String::from_utf8(output.stderr).unwrap();
@@ -1224,7 +1288,7 @@ fn invalid_headers_are_omitted_from_listing_and_rejected_by_switch() {
             stderr.contains("unsupported format") && stderr.contains(expected),
             "{stderr}"
         );
-        assert_eq!(std::fs::read_link(&current).unwrap(), target);
+        assert_selected(root, &good);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), log);
     }
 }
@@ -1232,7 +1296,7 @@ fn invalid_headers_are_omitted_from_listing_and_rejected_by_switch() {
 #[test]
 fn invalid_checkpoint_content_is_omitted_from_listing_and_rejected_by_show_and_switch() {
     let temp = tempfile::tempdir().unwrap();
-    let (path, mut log) = seed_status_session(temp.path(), &[]);
+    let (path, mut log) = seed_selected_status_session(temp.path(), &[]);
     let at = "2026-01-01T00:00:01Z";
     let [start, _] = completed_invocation(1, "hello", "done", at, at);
     log.push_str(&jsonl(&[
@@ -1242,7 +1306,7 @@ fn invalid_checkpoint_content_is_omitted_from_listing_and_rejected_by_show_and_s
         }),
     ]));
     std::fs::write(&path, &log).unwrap();
-    let output = lm(temp.path(), temp.path())
+    let output = integrated_lm(temp.path(), temp.path())
         .args(["show", "--events"])
         .output()
         .unwrap();
@@ -1257,10 +1321,11 @@ fn invalid_checkpoint_content_is_omitted_from_listing_and_rejected_by_show_and_s
     assert!(stderr.contains(expected.to_str().unwrap()), "{stderr}");
 
     let good = seed_named_session(temp.path(), 2, at, None);
-    let run = |args: &[&str]| lm(temp.path(), temp.path()).args(args).output().unwrap();
-    let output = run(&["switch", &good]);
-    assert!(output.status.success(), "{output:?}");
-    let output = run(&["sessions"]);
+    select(temp.path(), &good);
+    let output = integrated_lm(temp.path(), temp.path())
+        .arg("sessions")
+        .output()
+        .unwrap();
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         listed_ids(&String::from_utf8(output.stdout).unwrap()),
@@ -1279,7 +1344,7 @@ fn invalid_checkpoint_content_is_omitted_from_listing_and_rejected_by_show_and_s
         .unwrap()
         .to_str()
         .unwrap();
-    let output = run(&["switch", bad]);
+    let output = switch(temp.path(), bad);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(output.stdout.is_empty());
     let stderr = String::from_utf8(output.stderr).unwrap();
@@ -1288,10 +1353,7 @@ fn invalid_checkpoint_content_is_omitted_from_listing_and_rejected_by_show_and_s
         "{stderr}"
     );
     assert!(stderr.contains(expected.to_str().unwrap()), "{stderr}");
-    assert_eq!(
-        std::fs::read_link(temp.path().join(".lm/current")).unwrap(),
-        std::path::PathBuf::from("sessions").join(good)
-    );
+    assert_selected(temp.path(), &good);
     assert_eq!(std::fs::read_to_string(path).unwrap(), log);
 }
 
@@ -1309,11 +1371,10 @@ fn sessions_limits_order_and_footer_without_pager_or_configuration() {
             None,
         ));
     }
-    let current = temp.path().join(".lm/current");
-    std::os::unix::fs::symlink(format!("sessions/{}", ids[0]), &current).unwrap();
     std::fs::write(temp.path().join(".lm/config.toml"), "invalid toml [").unwrap();
     let nested = temp.path().join("nested");
     std::fs::create_dir(&nested).unwrap();
+    select(&nested, &ids[0]);
     for (args, count, hint) in [
         (vec!["sessions"], 20, true),
         (vec!["sessions", "--limit", "20"], 20, false),
@@ -1321,7 +1382,7 @@ fn sessions_limits_order_and_footer_without_pager_or_configuration() {
         (vec!["sessions", "--limit", "200"], 137, false),
         (vec!["sessions", "--all"], 137, false),
     ] {
-        let output = lm(&nested, temp.path())
+        let output = integrated_lm(&nested, temp.path())
             .args(args)
             .env("PAGER", "/does/not/exist")
             .env("LESS", "invalid")
@@ -1352,10 +1413,6 @@ fn sessions_limits_order_and_footer_without_pager_or_configuration() {
         if count == 137 {
             assert!(text.contains(&format!("* {}", ids[0])));
         }
-        assert_eq!(
-            std::fs::read_link(&current).unwrap(),
-            std::path::PathBuf::from(format!("sessions/{}", ids[0]))
-        );
     }
 }
 
@@ -1394,21 +1451,11 @@ fn sessions_sort_by_activity_and_switch_preserves_logs_and_order() {
     let nested = temp.path().join("nested");
     std::fs::create_dir(&nested).unwrap();
     for id in [&empty, &empty, &old] {
-        let output = lm(&nested, temp.path())
-            .args(["switch", id])
+        select(&nested, id);
+        let output = integrated_lm(&nested, temp.path())
+            .arg("sessions")
             .output()
             .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        assert_eq!(
-            String::from_utf8(output.stdout).unwrap(),
-            format!("Switched to session {id}.\n")
-        );
-        assert!(output.stderr.is_empty());
-        assert_eq!(
-            std::fs::read_link(temp.path().join(".lm/current")).unwrap(),
-            std::path::PathBuf::from(format!("sessions/{id}"))
-        );
-        let output = lm(&nested, temp.path()).arg("sessions").output().unwrap();
         assert!(output.status.success(), "{output:?}");
         let text = String::from_utf8(output.stdout).unwrap();
         assert_eq!(
@@ -1429,8 +1476,11 @@ fn sessions_sort_by_activity_and_switch_preserves_logs_and_order() {
             assert_eq!(&std::fs::read(path).unwrap(), original);
         }
     }
-    // The existing show handler should immediately use the selected session.
-    let output = lm(&nested, temp.path()).arg("show").output().unwrap();
+    // No explicit ID: show must see the last successful switch.
+    let output = integrated_lm(&nested, temp.path())
+        .arg("show")
+        .output()
+        .unwrap();
     assert!(output.status.success());
     assert!(
         String::from_utf8(output.stdout)
@@ -1497,9 +1547,6 @@ fn sessions_empty_missing_context_and_invalid_arguments() {
 fn switch_failures_preserve_current_and_listing_reports_io_errors() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let good = seed_named_session(temp.path(), 1, "2026-01-01T00:00:00Z", None);
-    let pointer = temp.path().join(".lm/current");
-    let target = std::path::PathBuf::from(format!("sessions/{good}"));
-    std::os::unix::fs::symlink(&target, &pointer).unwrap();
     let missing = uuid::Uuid::from_u128(2).to_string();
     let corrupt = seed_named_session(temp.path(), 3, "2026-01-01T00:00:00Z", None);
     let corrupt_log = temp
@@ -1514,15 +1561,13 @@ fn switch_failures_preserve_current_and_listing_reports_io_errors() {
         temp.path().join(".lm/sessions").join(&linked),
     )
     .unwrap();
+    select(temp.path(), &good);
     for id in [&missing, &corrupt, &linked] {
-        let output = lm(temp.path(), temp.path())
-            .args(["switch", id])
-            .output()
-            .unwrap();
+        let output = switch(temp.path(), id);
+        assert_selected(temp.path(), &good);
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         assert!(output.stdout.is_empty());
         assert!(!output.stderr.is_empty());
-        assert_eq!(std::fs::read_link(&pointer).unwrap(), target);
     }
     std::fs::remove_file(temp.path().join(".lm/sessions").join(&linked)).unwrap();
     std::fs::remove_file(&corrupt_log).unwrap();
@@ -1547,17 +1592,14 @@ fn switch_failures_preserve_current_and_listing_reports_io_errors() {
         &corrupt_log,
     )
     .unwrap();
-    let output = lm(temp.path(), temp.path())
-        .args(["switch", &corrupt])
-        .output()
-        .unwrap();
+    let output = switch(temp.path(), &corrupt);
     assert_eq!(output.status.code(), Some(1));
     assert!(
         String::from_utf8(output.stderr)
             .unwrap()
             .contains("does not match directory")
     );
-    assert_eq!(std::fs::read_link(&pointer).unwrap(), target);
+    assert_selected(temp.path(), &good);
 }
 
 fn write_skill(root: &Path, name: &str, yaml_description: &str) {
@@ -1974,3 +2016,253 @@ fn bind_mount_cannot_expose_forwarding_staging() {
     );
     assert!(!tmp.path().join(".lm").exists());
 }
+
+#[test]
+fn workspace_and_extra_mounts_cannot_expose_shell_storage() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Establish a real selection without XDG, then check mounts from a different environment.
+    let outside = tempfile::tempdir_in("/tmp").unwrap();
+    seed_selected_status_session(outside.path(), &[]);
+    let shell_dir = SHELL.with(TestShell::dir);
+    let project = tempfile::tempdir_in(&shell_dir).unwrap();
+    let workspace = project.path();
+    let xdg = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let history = integrated_lm(outside.path(), outside.path())
+        .env("XDG_RUNTIME_DIR", xdg.path())
+        .arg("history")
+        .output()
+        .unwrap();
+    assert!(history.status.success(), "{history:?}");
+    assert!(String::from_utf8_lossy(&history.stdout).contains(STATUS_SESSION));
+    let reject = |mut command: Command, args: &[&str]| {
+        command.env("XDG_RUNTIME_DIR", xdg.path());
+        let output = command
+            .args(["-m", "openai/test"])
+            .args(args)
+            .arg("prompt")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("overlaps shell selection storage"),
+            "{output:?}"
+        );
+    };
+    reject(lm(Path::new("/tmp"), outside.path()), &["-w"]); // Ancestor of storage.
+    reject(lm(workspace, workspace), &["-w"]); // Inside storage, without integration.
+    assert!(!workspace.join(".lm").exists());
+    let (log, contents) = seed_status_session(workspace, &[]);
+    reject(lm(workspace, workspace), &[]);
+    for args in [&["--detached"][..], &["--session", STATUS_SESSION]] {
+        reject(integrated_lm(workspace, workspace), args);
+    }
+    assert_eq!(
+        workspace.join(".lm/sessions").read_dir().unwrap().count(),
+        1
+    );
+    assert_eq!(std::fs::read_to_string(log).unwrap(), contents);
+    let mount = format!("{}:/data:rw", shell_dir.display());
+    reject(lm(outside.path(), outside.path()), &["-v", &mount]);
+}
+
+#[test]
+fn unrelated_prompt_does_not_require_a_private_xdg_runtime() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let project = tempfile::tempdir().unwrap();
+    let xdg = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(xdg.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let output = lm(project.path(), project.path())
+        .env("XDG_RUNTIME_DIR", xdg.path())
+        .arg("prompt")
+        .output()
+        .unwrap();
+    // Model validation follows mount preflight; no sandbox or credentials required.
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("no model configured"),
+        "{output:?}"
+    );
+    assert!(!xdg.path().join("lm").exists());
+}
+
+#[test]
+fn unintegrated_show_and_aside_suggest_an_explicit_session() {
+    let temp = tempfile::tempdir().unwrap();
+    seed_status_session(temp.path(), &[]);
+    for args in [&["show"][..], &["-m", "openai/test", "--btw", "aside"]] {
+        let output = lm(temp.path(), temp.path()).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("--session UUID"),
+            "{output:?}"
+        );
+    }
+}
+
+#[test]
+fn selection_is_scoped_to_the_discovered_project_and_ignores_legacy_symlinks() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let root = temp.path();
+    seed_status_session(root, &[("outer prompt", "done")]);
+    let legacy = root.join(".lm/current");
+    let target = format!("sessions/{STATUS_SESSION}");
+    std::os::unix::fs::symlink(&target, &legacy).unwrap();
+    let inner = root.join("inner");
+    std::fs::create_dir(&inner).unwrap();
+    // Use the same ID in both projects to detect resolution by UUID alone.
+    seed_status_session(&inner, &[("inner prompt", "done")]);
+    for (cwd, project, expected) in [
+        (root, None, false),
+        (&inner, Some(root), false),
+        (root, Some(root), true),
+        (&inner, Some(inner.as_path()), true),
+    ] {
+        if let Some(project) = project {
+            select(project, STATUS_SESSION);
+        }
+        let output = integrated_lm(cwd, root).arg("history").output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(stdout.contains(STATUS_SESSION), expected, "{stdout}");
+        assert_eq!(stdout.contains("inner prompt"), expected && cwd == inner);
+        assert_eq!(stdout.contains("outer prompt"), expected && cwd == root);
+    }
+    assert_eq!(std::fs::read_link(legacy).unwrap(), Path::new(&target));
+    let output = lm(root, root)
+        .args(["switch", STATUS_SESSION])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("requires shell integration"));
+}
+
+// Used only to inject broken selection storage after a real switch.
+fn selection_file() -> std::path::PathBuf {
+    SHELL.with(|shell| {
+        shell
+            .dir()
+            .read_dir()
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_none())
+            .unwrap()
+    })
+}
+
+#[test]
+fn publication_failure_settles_the_recorded_prompt() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    seed_selected_status_session(root, &[]);
+    let path = selection_file();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap(); // Cannot replace a directory by rename.
+    let output = integrated_lm(root, root)
+        .args(["--new", "-m", "openai/test", "unpublished"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("replace"),
+        "{output:?}"
+    );
+    let id = root
+        .join(".lm/sessions")
+        .read_dir()
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .find(|id| id != STATUS_SESSION)
+        .unwrap();
+    let history = lm(root, root)
+        .args(["history", "--full", "--session"])
+        .arg(id)
+        .output()
+        .unwrap();
+    assert!(history.status.success(), "{history:?}");
+    let text = String::from_utf8_lossy(&history.stdout);
+    assert!(
+        text.contains("unpublished") && text.contains("Status: failed (session selection)"),
+        "{text}"
+    );
+}
+
+#[test]
+fn stale_or_malformed_selection_requires_explicit_recovery() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let root = temp.path();
+    seed_status_session(root, &[]);
+    let missing = seed_named_session(root, 2, "2026-01-02T00:00:00Z", None);
+    select(root, &missing);
+    std::fs::remove_dir_all(root.join(".lm/sessions").join(&missing)).unwrap();
+    let command = || integrated_lm(root, root);
+    for malformed in [false, true] {
+        if malformed {
+            std::fs::write(selection_file(), "not a UUID").unwrap();
+        }
+        for args in [&["history"][..], &["-m", "openai/test", "resume"]] {
+            let output = command().args(args).output().unwrap();
+            assert_eq!(output.status.code(), Some(1));
+            assert!(String::from_utf8_lossy(&output.stderr).contains("session selection"));
+        }
+        assert!(!root.join(".lm/sessions").join(&missing).exists());
+        let list = command().arg("sessions").output().unwrap();
+        assert!(list.status.success(), "{list:?}");
+        assert!(!String::from_utf8_lossy(&list.stdout).contains('*'));
+        select(root, STATUS_SESSION);
+        let history = command().arg("history").output().unwrap();
+        assert!(String::from_utf8_lossy(&history.stdout).contains(STATUS_SESSION));
+    }
+}
+
+#[test]
+fn concurrent_first_prompts_share_one_session_and_overrides_leave_it_selected() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let root = temp.path();
+    seed_status_session(root, &[]);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let command = || integrated_lm(root, root);
+    let prompt = |args: &[&str]| {
+        command()
+            .args(["-m", "openai/test", "-L", &port])
+            .args(args)
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let failed_after_start = |child: std::process::Child| {
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("publish TCP port"),
+            "{output:?}"
+        );
+    };
+    for child in [prompt(&["left"]), prompt(&["right"])] {
+        failed_after_start(child);
+    }
+    assert_eq!(root.join(".lm/sessions").read_dir().unwrap().count(), 2);
+    failed_after_start(prompt(&["--session", STATUS_SESSION, "explicit"]));
+    failed_after_start(prompt(&["--detached", "independent"]));
+    failed_after_start(prompt(&["--btw", "aside"]));
+    let history = command().args(["history", "--full"]).output().unwrap();
+    let text = String::from_utf8_lossy(&history.stdout);
+    assert!(text.contains("left") && text.contains("right"), "{text}");
+    for other in ["explicit", "independent", "aside"] {
+        assert!(!text.contains(other), "{text}");
+    }
+    let explicit = lm(root, root)
+        .args(["history", "--session", STATUS_SESSION])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&explicit.stdout).contains("explicit"));
+    assert_eq!(root.join(".lm/sessions").read_dir().unwrap().count(), 3);
+}
+
+#[path = "cli/shell.rs"]
+mod shell;

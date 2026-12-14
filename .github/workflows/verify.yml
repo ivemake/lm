@@ -47,8 +47,10 @@ jobs:
         include:
           - platform: Linux x86_64
             runner: ubuntu-24.04
+            nu_target: x86_64-unknown-linux-gnu
           - platform: macOS arm64
             runner: macos-15
+            nu_target: aarch64-apple-darwin
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -57,10 +59,32 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential pkg-config libcap-ng-dev
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libcap-ng-dev fish zsh
+      - name: Install Fish on macOS
+        if: runner.os == 'macOS'
+        run: brew install fish
       - name: Install Rust and Clippy
         run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy
+      - name: Install Nushell for shell integration tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NU_VERSION: '0.111.0'
+          NU_TARGET: ${{ matrix.nu_target }}
+        run: |
+          gh release download "$NU_VERSION" --repo nushell/nushell \
+            --pattern "nu-$NU_VERSION-$NU_TARGET.tar.gz" --output "$RUNNER_TEMP/nu.tar.gz"
+          mkdir -p "$RUNNER_TEMP/nu-bin"
+          tar -xzf "$RUNNER_TEMP/nu.tar.gz" --strip-components=1 -C "$RUNNER_TEMP/nu-bin"
+          echo "$RUNNER_TEMP/nu-bin" >> "$GITHUB_PATH"
+      - name: Test shell session wrappers
+        run: |
+          bash shell/tests/bash.sh
+          bash shell/tests/zsh-fish.sh
       - name: Test the workspace
+        env:
+          LM_TEST_REQUIRE_FISH: '1'
+          LM_TEST_REQUIRE_NU: '1'
+          LM_TEST_REQUIRE_ZSH: '1'
         run: cargo +"$RUST_TOOLCHAIN" test --locked --workspace --all-targets
       - name: Lint the workspace
         run: cargo +"$RUST_TOOLCHAIN" clippy --locked --workspace --all-targets -- -D warnings

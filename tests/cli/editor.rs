@@ -27,6 +27,8 @@ impl Pty {
             .env("HOME", self.root())
             .env("TMPDIR", "/tmp")
             .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_RUNTIME_DIR")
+            .env_remove("LM_SHELL_ID")
             .current_dir(self.root());
         run
     }
@@ -156,6 +158,47 @@ fn provider_check_uses_the_model_saved_by_the_editor() {
         1,
         "no model configured",
     );
+}
+
+#[test]
+fn bash_keeps_the_previous_selection_when_the_editor_is_cancelled() {
+    let Some(pty) = Pty::new() else { return };
+    super::seed_status_session(pty.root(), &[]);
+    let output = pty
+        .mock_editor(
+            r#"exec bash --noprofile --norc -c '
+        set -eu
+        export PATH="${LM_BIN%/*}:$PATH"
+        eval "$(command lm shell init bash)"
+        lm switch "$FIRST"
+        stty -g >original-tty
+        status=0
+        lm --new >answer || status=$?
+        [[ $status == 130 ]]
+        stty -g >final-tty
+        lm history
+    '"#,
+            "INT",
+        )
+        .env("FIRST", super::STATUS_SESSION)
+        .output()
+        .unwrap();
+    let tty = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success()
+            && tty.contains("interrupted")
+            && tty.contains(super::STATUS_SESSION),
+        "{tty}"
+    );
+    assert_eq!(pty.read("original-tty"), pty.read("final-tty"));
+    assert!(pty.read("answer").is_empty());
+    assert_eq!(
+        fs::read_dir(pty.root().join(".lm/sessions"))
+            .unwrap()
+            .count(),
+        1
+    );
+    pty.assert_draft_removed();
 }
 
 #[test]

@@ -3,6 +3,7 @@ pub mod context;
 pub mod frontmatter;
 pub mod history;
 pub mod private_fs;
+pub mod selection;
 pub mod session;
 pub mod skills;
 pub mod tempdir;

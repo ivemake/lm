@@ -40,11 +40,19 @@ pub struct Cli {
     pub template_args: Vec<String>,
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug, Args, Default)]
 pub struct PromptOptions {
     /// Start a new session before sending the prompt.
     #[arg(long, conflicts_with = "btw")]
     pub new: bool,
+
+    /// Record a separate session without selecting it.
+    #[arg(long, conflicts_with_all = ["btw", "new", "session"])]
+    pub detached: bool,
+
+    /// Use a saved session without changing the shell selection.
+    #[arg(long, value_name = "UUID", value_parser = parse_session_id, conflicts_with = "new")]
+    pub session: Option<uuid::Uuid>,
 
     /// Use current session history without logging this invocation.
     #[arg(long, conflicts_with = "new")]
@@ -92,12 +100,18 @@ pub enum Command {
     Init,
     /// Print the current session metadata and saved chat history.
     History {
+        /// Inspect a saved session without changing the shell selection.
+        #[arg(long, value_name = "UUID", value_parser = parse_session_id)]
+        session: Option<uuid::Uuid>,
         /// Show complete prompts, responses, and interruption or failure status.
         #[arg(short, long)]
         full: bool,
     },
     /// Show a saved invocation.
     Show {
+        /// Inspect a saved session without changing the shell selection.
+        #[arg(long, value_name = "UUID", value_parser = parse_session_id)]
+        session: Option<uuid::Uuid>,
         /// One-based invocation number from history (defaults to the latest).
         #[arg(value_name = "TURN")]
         turn: Option<std::num::NonZeroUsize>,
@@ -118,16 +132,40 @@ pub enum Command {
         #[arg(long, value_name = "N")]
         limit: Option<std::num::NonZeroUsize>,
     },
-    /// Select an existing session for subsequent invocations.
+    /// Select an existing session in the calling shell (requires shell integration).
     Switch {
         /// Full session UUID from `lm sessions`.
         #[arg(value_name = "SESSION_ID", value_parser = parse_session_id)]
-        session_id: String,
+        session_id: uuid::Uuid,
+    },
+    /// Generate shell integration code or an identity.
+    Shell {
+        #[command(subcommand)]
+        operation: ShellOperation,
     },
     /// Read or update configuration.
     Config(ConfigArgs),
     /// Manage provider authentication.
     Auth(AuthArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ShellOperation {
+    /// Generate a random shell identity.
+    Id,
+    /// Print the integration script for a supported shell.
+    Init {
+        #[arg(value_enum)]
+        shell: Shell,
+    },
+}
+
+#[derive(Clone, Debug, clap::ValueEnum)]
+pub enum Shell {
+    Bash,
+    Fish,
+    Nushell,
+    Zsh,
 }
 
 fn effort_parser() -> impl TypedValueParser<Value = ReasoningEffort> {
@@ -139,12 +177,8 @@ fn parse_model(value: &str) -> Result<ModelSelection, String> {
     ModelSelection::parse(value).map_err(|error| error.to_string())
 }
 
-fn parse_session_id(value: &str) -> Result<String, String> {
-    let id = uuid::Uuid::parse_str(value).map_err(|_| "expected a full session UUID".to_owned())?;
-    if value.len() != 36 {
-        return Err("expected a full hyphenated session UUID".into());
-    }
-    Ok(id.to_string())
+fn parse_session_id(value: &str) -> Result<uuid::Uuid, &'static str> {
+    lm_state::session::parse_id(value)
 }
 
 #[derive(Debug, Args)]
@@ -291,7 +325,7 @@ mod tests {
         ));
         let id = "550e8400-e29b-41d4-a716-446655440000";
         assert!(matches!(parse(&["lm", "switch", id]).unwrap().command,
-            Some(super::Command::Switch { session_id }) if session_id == id));
+            Some(super::Command::Switch { session_id }) if session_id == uuid::Uuid::parse_str(id).unwrap()));
         for name in ["sessions", "switch"] {
             let cli = parse(&["lm", "--", name]).unwrap();
             assert_eq!(cli.prompt.as_deref(), Some(name));
@@ -309,7 +343,14 @@ mod tests {
         assert!(cli.options.new);
         assert_eq!(cli.prompt.as_deref(), Some("hello"));
         assert!(parse(&["lm", "--new"]).is_ok());
-        assert!(parse(&["lm", "--new", "--btw", "hello"]).is_err());
+        let id = "550e8400-e29b-41d4-a716-446655440000";
+        assert!(parse(&["lm", "--btw", "--session", id, "hello"]).is_ok());
+        assert!(parse(&["lm", "--session", "bad", "hello"]).is_err());
+        for flag in ["--new", "--detached"] {
+            assert!(parse(&["lm", flag, "--session", id, "hello"]).is_err());
+            assert!(parse(&["lm", flag, "--btw", "hello"]).is_err());
+        }
+        assert!(parse(&["lm", "--detached", "--new", "hello"]).is_err());
         assert!(parse(&["lm", "show", "--new"]).is_err());
         assert!(parse(&["lm", "history", "--new"]).is_err());
         assert!(parse(&["lm", "--new", "hello", "show"]).is_err());
@@ -331,7 +372,7 @@ mod tests {
         ] {
             assert!(matches!(
                 parse(&args).unwrap().command,
-                Some(super::Command::Show { turn, events: false }) if turn.map(std::num::NonZeroUsize::get) == expected
+                Some(super::Command::Show { turn, events: false, .. }) if turn.map(std::num::NonZeroUsize::get) == expected
             ));
         }
         for args in [
@@ -365,7 +406,7 @@ mod tests {
         ] {
             assert!(matches!(
                 parse(&args).unwrap().command,
-                Some(super::Command::History { full }) if full == expected
+                Some(super::Command::History { full, .. }) if full == expected
             ));
         }
         for args in [
