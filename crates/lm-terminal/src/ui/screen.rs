@@ -62,6 +62,51 @@ struct Entry {
     dirty: bool,
 }
 
+enum ReflowAnchor {
+    Markdown(ui_markdown::Position),
+    Characters(usize),
+    Separator,
+}
+
+impl ReflowAnchor {
+    fn capture(rows: &[RenderedRow], offset: usize) -> Self {
+        match rows.get(offset) {
+            Some(RenderedRow::Markdown(row)) => Self::Markdown(row.position()),
+            Some(_) => Self::Characters(rows[..offset].iter().map(row_characters).sum()),
+            None => Self::Separator,
+        }
+    }
+
+    fn resolve(&self, rows: &[RenderedRow]) -> usize {
+        match self {
+            Self::Markdown(position) => position.resolve(rows.iter().filter_map(|row| match row {
+                RenderedRow::Markdown(row) => Some(row),
+                _ => None,
+            })),
+            Self::Characters(characters) => {
+                let mut consumed = 0;
+                rows.iter()
+                    .position(|row| {
+                        consumed += row_characters(row);
+                        consumed > *characters
+                    })
+                    .unwrap_or(rows.len())
+            }
+            Self::Separator => rows.len(),
+        }
+    }
+}
+
+fn row_characters(row: &RenderedRow) -> usize {
+    let (RenderedRow::Plain(line) | RenderedRow::Card { line, .. }) = row else {
+        unreachable!("Markdown entries have their own reflow coordinates");
+    };
+    line.iter()
+        .map(|span| span.text.chars().count())
+        .sum::<usize>()
+        .max(1)
+}
+
 pub(super) struct Screen {
     entries: Vec<Entry>,
     prose: Option<usize>,
@@ -73,6 +118,9 @@ pub(super) struct Screen {
     top: usize,
     /// Stable entry and wrapped-row offset, independent of rows in earlier entries.
     anchor: Option<(usize, usize)>,
+    // Keep the original cell even if a resize introduces earlier text above it
+    // on the same display row. Explicit scrolling starts a new anchor.
+    markdown_anchor: Option<ui_markdown::Position>,
     pub(super) following: bool,
     pub(super) awaiting_dismissal: bool,
     completed: bool,
@@ -94,6 +142,7 @@ impl Screen {
             height: usize::from(height).max(1),
             top: 0,
             anchor: None,
+            markdown_anchor: None,
             following: true,
             awaiting_dismissal: false,
             completed: false,
@@ -332,53 +381,35 @@ impl Screen {
     }
 
     pub(super) fn resize(&mut self, width: u16, height: u16) {
-        // Preserve the content at the top, not its old wrapped row number.
-        // Empty rows count as a position so separators can also be anchored.
-        let position = self.anchor.filter(|_| !self.following).map(|(index, row)| {
-            let characters: usize = self.entries[index]
-                .rows
-                .iter()
-                .take(row)
-                .map(Self::row_characters)
-                .sum();
-            (index, characters)
-        });
-        self.width = usize::from(width).max(1);
+        let width = usize::from(width).max(1);
         self.height = usize::from(height).max(1);
-        for entry in &mut self.entries {
-            entry.dirty = true;
-        }
-        self.layout_rows();
-        if let Some((index, characters)) = position {
-            let mut consumed = 0;
-            let rows = &self.entries[index].rows;
-            let row = rows
-                .iter()
-                .position(|row| {
-                    consumed += Self::row_characters(row);
-                    consumed > characters
-                })
-                .unwrap_or(rows.len());
-            self.anchor = Some((index, row));
-        }
-        self.layout();
-        // Resizing may make the whole transcript fit, even without changing
-        // its row count (for example, when only terminal height changes).
-        let bottom = self.display_bottom();
-        self.top = self.top.min(bottom);
-        self.following = self.top == bottom;
-        self.remember_anchor();
-    }
-
-    fn row_characters(row: &RenderedRow) -> usize {
-        let line = match row {
-            RenderedRow::Markdown(row) => return row.content_len().max(1),
-            RenderedRow::Plain(line) | RenderedRow::Card { line, .. } => line,
+        let position = if self.width != width {
+            let position = self.anchor.filter(|_| !self.following).map(|(index, row)| {
+                let position = self.markdown_anchor.map_or_else(
+                    || ReflowAnchor::capture(&self.entries[index].rows, row),
+                    ReflowAnchor::Markdown,
+                );
+                (index, position)
+            });
+            self.width = width;
+            for entry in &mut self.entries {
+                entry.dirty = true;
+            }
+            position
+        } else {
+            // No reflow: retain the exact top row, including table decoration.
+            None
         };
-        line.iter()
-            .map(|span| span.text.chars().count())
-            .sum::<usize>()
-            .max(1)
+        self.layout_rows();
+        if let Some((index, position)) = position {
+            self.anchor = Some((index, position.resolve(&self.entries[index].rows)));
+            self.markdown_anchor = match position {
+                ReflowAnchor::Markdown(position) => Some(position),
+                _ => None,
+            };
+        }
+        // A height change alone may make the transcript fit.
+        self.position_viewport(true);
     }
 
     fn layout_rows(&mut self) {
@@ -406,6 +437,10 @@ impl Screen {
     fn layout(&mut self) {
         let previous_count = self.row_count;
         self.layout_rows();
+        self.position_viewport(previous_count != self.row_count);
+    }
+
+    fn position_viewport(&mut self, clamp: bool) {
         let bottom = self.display_bottom();
         if self.following {
             self.top = bottom;
@@ -415,7 +450,7 @@ impl Screen {
             {
                 self.top = start + offset.min(self.entries[entry].rows.len());
             }
-            if previous_count != self.row_count {
+            if clamp {
                 self.top = self.top.min(bottom);
                 self.following = self.top == bottom;
             }
@@ -424,17 +459,22 @@ impl Screen {
     }
 
     fn remember_anchor(&mut self) {
-        self.anchor = self
+        let anchor = self
             .offsets
             .iter()
             .enumerate()
             .rev()
             .find(|(_, start)| **start <= self.top)
             .map(|(index, start)| (index, self.top - start));
+        if self.following || anchor != self.anchor {
+            self.markdown_anchor = None;
+        }
+        self.anchor = anchor;
     }
 
     pub(super) fn scroll(&mut self, amount: isize) {
         self.layout();
+        self.markdown_anchor = None;
         let bottom = self.display_bottom();
         self.top = self.top.saturating_add_signed(amount).min(bottom);
         self.following = self.top == bottom;
@@ -556,6 +596,111 @@ mod tests {
         assert_eq!(visible(&mut screen).first().unwrap(), "Context: /project");
         assert!(screen.entries[0].rows.len() > wide_rows);
         assert!(!screen.following);
+    }
+
+    #[test]
+    fn resizing_a_prompt_table_keeps_the_same_data_row_in_view() {
+        let mut screen = Screen::new(60, 6);
+        let mut heading = super::super::tests::invocation_heading();
+        heading.prompt = "\
+| Name | Details | Status |
+| --- | --- | --- |
+| read | Read configuration from the workspace | OK |
+| edit | Update configuration in the workspace | OK |
+| test | Run tests | OK |"
+            .into();
+        screen.handle(UiEvent::InvocationHeading(Box::new(heading)));
+        screen.handle(UiEvent::TextDelta(text_rows(20)));
+        scroll_to(&mut screen, "edit │");
+        screen.resize(22, 6);
+        assert_eq!(visible(&mut screen)[0], "edit │ Update │ OK");
+        screen.resize(18, 6);
+        assert_eq!(visible(&mut screen)[0], "edit │ Update");
+        screen.resize(60, 6);
+        assert!(visible(&mut screen)[0].starts_with("edit │ Update configuration"));
+        assert!(!screen.following);
+    }
+
+    fn scroll_to(screen: &mut Screen, prefix: &str) {
+        screen.scroll(isize::MIN);
+        while !visible(screen)[0].starts_with(prefix) {
+            assert!(!screen.following, "could not reach {prefix:?}");
+            screen.scroll(1);
+        }
+    }
+
+    #[test]
+    fn resizing_a_wrapped_table_keeps_the_same_cell_content_in_view() {
+        let mut screen = Screen::new(28, 6);
+        let mut heading = super::super::tests::invocation_heading();
+        let words: String = (0..100).map(|i| format!("p{i:03} ")).collect();
+        // Extra columns force the compact layout at width 14. Both long cells
+        // wrap in the grid, but the left one ends well before p080.
+        heading.prompt = format!(
+            "| Key | Details | OK |\n| --- | --- | --- |\n| abcdefghijklmnop | {words} | yes |"
+        );
+        screen.handle(UiEvent::InvocationHeading(Box::new(heading)));
+        screen.handle(UiEvent::TextDelta(text_rows(20)));
+        screen.scroll(isize::MIN);
+        while !visible(&mut screen)[0].contains("p080") {
+            assert!(!screen.following, "could not reach p080");
+            screen.scroll(1);
+        }
+        let original = visible(&mut screen)[0].clone();
+        screen.resize(28, 7);
+        assert_eq!(visible(&mut screen)[0], original);
+        for width in [29, 14, 28] {
+            screen.resize(width, 7);
+            assert!(
+                visible(&mut screen)[0].contains("p080"),
+                "width {width}: {:?}",
+                visible(&mut screen)[0]
+            );
+        }
+        assert_eq!(visible(&mut screen)[0], original);
+        assert!(!screen.following);
+    }
+
+    #[test]
+    fn compact_reflow_keeps_the_cell_after_a_long_value_in_view() {
+        let mut screen = Screen::new(18, 6);
+        let mut heading = super::super::tests::invocation_heading();
+        heading.prompt = format!(
+            "| Name | Details | Status |\n|---|---|---|\n| read | {} | completed-test |",
+            "x".repeat(150),
+        );
+        screen.handle(UiEvent::InvocationHeading(Box::new(heading)));
+        screen.handle(UiEvent::TextDelta(text_rows(20)));
+        scroll_to(&mut screen, "┊│ completed-test");
+        screen.resize(17, 6);
+        assert_eq!(visible(&mut screen)[..2], ["┊│ completed-tes", "┊ t"]);
+        screen.resize(100, 6);
+        assert!(visible(&mut screen)[0].contains("completed-test"));
+        screen.resize(18, 6);
+        assert_eq!(visible(&mut screen)[0], "┊│ completed-test");
+        assert!(!screen.following);
+    }
+
+    #[test]
+    fn reflow_preserves_a_compact_table_row_and_text_after_the_table() {
+        let mut screen = Screen::new(18, 6);
+        let mut heading = super::super::tests::invocation_heading();
+        heading.prompt = format!(
+            "| {} | Name | Note |\n| --- | --- | --- |\n{}target | b | c\n\nAfter the table.\n",
+            "X".repeat(400),
+            "other\n".repeat(50),
+        );
+        screen.handle(UiEvent::InvocationHeading(Box::new(heading)));
+        screen.handle(UiEvent::TextDelta(text_rows(20)));
+
+        scroll_to(&mut screen, "target │ b │ c");
+        screen.resize(60, 6);
+        assert!(visible(&mut screen)[0].starts_with("target "));
+        screen.resize(18, 6);
+        assert_eq!(visible(&mut screen)[0], "target │ b │ c");
+        scroll_to(&mut screen, "After the table.");
+        screen.resize(60, 6);
+        assert_eq!(visible(&mut screen)[0], "After the table.");
     }
 
     #[test]

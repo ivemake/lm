@@ -1,15 +1,20 @@
+mod table;
+mod text;
+
 use std::io::{self, Write};
 
-use crate::{
-    ui_layout::sanitize,
-    ui_text::{character_width, clip_to_width, display_width},
-};
+use crate::{ui_layout::sanitize, ui_text::display_width};
 use crossterm::{
     queue,
     style::{Attribute, Color, SetAttribute, SetForegroundColor},
 };
 use pulldown_cmark::{
     Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd, TextMergeStream,
+};
+
+use self::{
+    table::{Table, TableBuilder},
+    text::Text,
 };
 
 /// A restrained green that remains legible beside successful tool cards.
@@ -48,13 +53,26 @@ struct Style {
 struct Span {
     text: String,
     style: Style,
+    preserve_space: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Line {
-    spans: Vec<Span>,
+    content: Content,
     prefix: String,
     continuation: String,
+}
+
+#[derive(Clone, Debug)]
+enum Content {
+    Text(Vec<Span>),
+    Table(Table),
+}
+
+impl Default for Content {
+    fn default() -> Self {
+        Self::Text(Vec::new())
+    }
 }
 
 impl Line {
@@ -79,26 +97,35 @@ impl Line {
     }
 
     fn push(&mut self, text: impl AsRef<str>, style: Style) {
-        push_span(&mut self.spans, text.as_ref(), style);
+        let Content::Text(spans) = &mut self.content else {
+            unreachable!("cannot append text to a table block");
+        };
+        push_span(spans, text.as_ref(), style);
     }
 
     fn is_empty(&self) -> bool {
-        self.spans.is_empty() && self.prefix.is_empty()
+        matches!(&self.content, Content::Text(spans) if spans.is_empty()) && self.prefix.is_empty()
     }
 }
 
 fn push_span(spans: &mut Vec<Span>, text: &str, style: Style) {
+    push_run(spans, text, style, false);
+}
+
+fn push_run(spans: &mut Vec<Span>, text: &str, style: Style, preserve_space: bool) {
     if text.is_empty() {
         return;
     }
     if let Some(last) = spans.last_mut()
         && last.style == style
+        && last.preserve_space == preserve_space
     {
         last.text.push_str(text);
     } else {
         spans.push(Span {
             text: text.to_owned(),
             style,
+            preserve_space,
         });
     }
 }
@@ -164,16 +191,19 @@ impl Document {
             let Some(line) = self.lines.last_mut() else {
                 return;
             };
-            while let Some(last) = line.spans.last_mut() {
+            let Content::Text(spans) = &mut line.content else {
+                return;
+            };
+            while let Some(last) = spans.last_mut() {
                 let length = last.text.trim_end().len();
                 last.text.truncate(length);
                 if last.text.is_empty() {
-                    line.spans.pop();
+                    spans.pop();
                 } else {
                     break;
                 }
             }
-            if line.spans.is_empty() {
+            if spans.is_empty() {
                 line.prefix.truncate(line.prefix.trim_end().len());
             }
             if line.is_empty() {
@@ -240,29 +270,6 @@ impl List {
     }
 }
 
-#[derive(Default)]
-struct Table {
-    rows: Vec<Vec<Vec<Span>>>,
-    row: Vec<Vec<Span>>,
-    cell: Vec<Span>,
-}
-
-impl Table {
-    fn push(&mut self, text: &str, style: Style) {
-        push_span(&mut self.cell, text, style);
-    }
-
-    fn finish_cell(&mut self) {
-        self.row.push(std::mem::take(&mut self.cell));
-    }
-
-    fn finish_row(&mut self) {
-        if !self.row.is_empty() {
-            self.rows.push(std::mem::take(&mut self.row));
-        }
-    }
-}
-
 /// Parse and write CommonMark plus tables using crossterm style commands.
 /// Model-provided controls are removed before parsing, and terminal state is
 /// reset after the document so styling cannot leak into subsequent output.
@@ -281,34 +288,152 @@ pub(crate) fn parse_lines(markdown: &str) -> Vec<Line> {
 pub(crate) fn rows(lines: &[Line], width: usize) -> impl Iterator<Item = Row> {
     // Leave the final column unused to avoid terminal autowrap.
     let width = width.saturating_sub(1).max(1);
-    lines.iter().flat_map(move |line| wrap_line(line, width))
+    lines.iter().enumerate().flat_map(move |(block, line)| {
+        let (text, table) = match &line.content {
+            Content::Text(spans) => (Some(wrap_line(line, spans, width)), None),
+            Content::Table(table) => (
+                None,
+                Some(table.rows(&line.prefix, &line.continuation, width)),
+            ),
+        };
+        text.into_iter()
+            .flatten()
+            .chain(table.into_iter().flatten())
+            .map(move |mut row| {
+                row.position.block = block;
+                row
+            })
+    })
+}
+
+/// Coordinates in the parsed document, not in the rendered table or viewport.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Position {
+    block: usize,
+    part: BlockPosition,
+    cell: Option<(usize, usize)>, // Column and byte offset inside the cell.
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockPosition {
+    Text(usize), // Byte offset in the visible text of this block.
+    TableHeader,
+    TableBody(usize),
+}
+
+impl Default for BlockPosition {
+    fn default() -> Self {
+        Self::Text(0)
+    }
+}
+
+impl Position {
+    pub(crate) fn resolve<'a>(self, rows: impl Iterator<Item = &'a Row>) -> usize {
+        let mut record_start = None;
+        let mut nearest = None;
+        for (index, row) in rows.enumerate() {
+            if row.position.block < self.block {
+                continue;
+            }
+            if row.position.block > self.block {
+                return nearest.or(record_start).unwrap_or(index);
+            }
+            if let (BlockPosition::Text(target), BlockPosition::Text(start)) =
+                (self.part, row.position.part)
+            {
+                if start > target {
+                    return nearest.unwrap_or(index);
+                }
+                nearest = Some(index);
+            } else if row.position.part == self.part {
+                record_start.get_or_insert(index);
+                let Some((column, byte)) = self.cell else {
+                    return index;
+                };
+                for fragment in row
+                    .fragments
+                    .iter()
+                    .filter(|fragment| fragment.column == column)
+                {
+                    // A soft break may have swallowed the anchored whitespace.
+                    // Prefer the next fragment of that cell if it still exists.
+                    if byte == fragment.bytes.start || byte < fragment.bytes.end {
+                        return index;
+                    }
+                    nearest = Some(index);
+                }
+            } else if record_start.is_some() {
+                break;
+            }
+        }
+        nearest.or(record_start).unwrap_or(0)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CellFragment {
+    column: usize,
+    bytes: std::ops::Range<usize>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Row {
     spans: Vec<Span>,
-    /// Excludes structural prefixes, which repeat when a line wraps.
-    content_len: usize,
+    position: Position,
+    fragments: Vec<CellFragment>,
+    width: usize,
 }
 
 impl Row {
+    fn at(part: BlockPosition) -> Self {
+        Self {
+            position: Position {
+                part,
+                ..Position::default()
+            },
+            ..Self::default()
+        }
+    }
+
+    fn locate(&mut self, column: usize, bytes: std::ops::Range<usize>) {
+        if !bytes.is_empty() {
+            self.position.cell.get_or_insert((column, bytes.start));
+        }
+        self.fragments.push(CellFragment { column, bytes });
+    }
+
     #[cfg(test)]
     pub(crate) fn text(&self) -> impl Iterator<Item = &str> {
         self.spans.iter().map(|span| span.text.as_str())
     }
 
-    pub(crate) fn content_len(&self) -> usize {
-        self.content_len
+    pub(crate) fn position(&self) -> Position {
+        // A compact line with only an empty-cell marker has no byte offset,
+        // but can still be anchored to that column.
+        Position {
+            cell: self
+                .position
+                .cell
+                .or_else(|| self.fragments.first().map(|fragment| (fragment.column, 0))),
+            ..self.position
+        }
     }
 
-    pub(crate) fn write(&self, out: &mut impl Write, mut remaining: usize) -> io::Result<()> {
+    pub(crate) fn write(&self, out: &mut impl Write, width: usize) -> io::Result<()> {
+        let mut remaining = if width >= self.width {
+            usize::MAX
+        } else {
+            let visible = text::visible(&self.spans);
+            text::fitting_bytes(&visible, width)
+        };
         for span in &self.spans {
-            apply_style(out, span.style)?;
-            let text = clip_to_width(&span.text, &mut remaining);
-            out.write_all(text.as_bytes())?;
-            if text.len() < span.text.len() {
+            if remaining == 0 {
                 break;
             }
+            let bytes = remaining.min(span.text.len());
+            apply_style(out, span.style)?;
+            out.write_all(&span.text.as_bytes()[..bytes])?;
+            remaining -= bytes;
         }
         queue!(out, SetAttribute(Attribute::Reset))
     }
@@ -337,25 +462,22 @@ fn apply_style(writer: &mut impl Write, style: Style) -> io::Result<()> {
     Ok(())
 }
 
-fn wrap_line(line: &Line, width: usize) -> Vec<Row> {
+fn wrap_line(line: &Line, spans: &[Span], width: usize) -> Vec<Row> {
     let initial = (&line.prefix, display_width(&line.prefix));
     let continuation = (&line.continuation, display_width(&line.continuation));
-    let mut characters = line
-        .spans
-        .iter()
-        .flat_map(|span| span.text.chars().map(|ch| (ch, span.style)))
-        .peekable();
+    let text = Text::new(spans);
     let mut rows = Vec::new();
+    let mut start = 0;
     loop {
         let (prefix, prefix_width) = if rows.is_empty() {
             initial
         } else {
             continuation
         };
-        let next_width = characters.peek().map_or(0, |&(ch, _)| character_width(ch));
-        let mut row = Row::default();
+        let next_width = text.clusters.get(start).map_or(0, |cluster| cluster.width);
+        let mut row = Row::at(BlockPosition::Text(text.offset(start)));
         let mut remaining = width;
-        // Drop decoration if it would keep the next character off the row.
+        // Drop decoration if it would keep the next cluster off the row.
         if prefix_width + next_width <= width {
             push_span(
                 &mut row.spans,
@@ -365,22 +487,24 @@ fn wrap_line(line: &Line, width: usize) -> Vec<Row> {
                     ..Style::default()
                 },
             );
+            row.width += prefix_width;
             remaining -= prefix_width;
         }
-        while let Some(&(ch, style)) = characters.peek() {
-            let cells = character_width(ch);
-            if cells > remaining && row.content_len != 0 {
+        let mut end = start;
+        while let Some(cluster) = text.clusters.get(end) {
+            if cluster.width > remaining && end != start {
                 break;
             }
-            characters.next();
-            push_span(&mut row.spans, ch.encode_utf8(&mut [0; 4]), style);
-            row.content_len += 1;
-            remaining = remaining.saturating_sub(cells);
+            remaining = remaining.saturating_sub(cluster.width);
+            row.width += cluster.width;
+            end += 1;
         }
+        text.append(start..end, &mut row, false);
         rows.push(row);
-        if characters.peek().is_none() {
+        if end == text.clusters.len() {
             return rows;
         }
+        start = end;
     }
 }
 
@@ -403,7 +527,7 @@ struct Renderer {
     lists: Vec<List>,
     pending_item_marker: Option<String>,
     styles: Styles,
-    table: Option<Table>,
+    table: Option<TableBuilder>,
 }
 
 impl Renderer {
@@ -453,7 +577,7 @@ impl Renderer {
 
     fn push_text(&mut self, text: &str, style: Style) {
         if let Some(table) = &mut self.table {
-            table.push(text, style);
+            table.push(text, style, self.styles.code > 0);
         } else {
             self.line_prefix();
             self.document.push(text, style);
@@ -581,12 +705,7 @@ impl Renderer {
                 destination: dest_url.into_string(),
                 has_alt_text: false,
             }),
-            Tag::Table(_) => self.table = Some(Table::default()),
-            Tag::TableCell => {
-                if let Some(table) = &mut self.table {
-                    table.cell.clear();
-                }
-            }
+            Tag::Table(alignments) => self.table = Some(TableBuilder::new(alignments)),
             _ => {}
         }
     }
@@ -647,40 +766,28 @@ impl Renderer {
                     table.finish_cell();
                 }
             }
-            TagEnd::TableHead | TagEnd::TableRow => {
+            TagEnd::TableHead => {
+                if let Some(table) = &mut self.table {
+                    table.finish_header();
+                }
+            }
+            TagEnd::TableRow => {
                 if let Some(table) = &mut self.table {
                     table.finish_row();
                 }
             }
-            TagEnd::Table => self.render_table(),
+            TagEnd::Table => self.finish_table(),
             _ => {}
         }
     }
 
-    fn render_table(&mut self) {
+    fn finish_table(&mut self) {
         let Some(table) = self.table.take() else {
             return;
         };
         self.blank_line();
-        for (index, row) in table.rows.into_iter().enumerate() {
-            let columns = row.len();
-            self.line_prefix();
-            for (cell_index, cell) in row.into_iter().enumerate() {
-                if cell_index > 0 {
-                    self.document.push(" | ", Style::default());
-                }
-                for span in cell {
-                    self.document.push(span.text, span.style);
-                }
-            }
-            self.newline();
-            if index == 0 {
-                self.line_prefix();
-                let separator = (0..columns).map(|_| "---").collect::<Vec<_>>().join(" | ");
-                self.document.push(separator, Style::default());
-                self.newline();
-            }
-        }
+        self.line_prefix();
+        self.document.current_mut().content = Content::Table(table.finish());
         self.blank_line();
     }
 
@@ -717,7 +824,10 @@ mod tests {
         let spans = document
             .lines
             .iter()
-            .flat_map(|line| &line.spans)
+            .flat_map(|line| match &line.content {
+                Content::Text(spans) => spans.as_slice(),
+                Content::Table(_) => &[],
+            })
             .collect::<Vec<_>>();
 
         assert!(spans.iter().any(|span| {
@@ -788,9 +898,382 @@ mod tests {
     #[test]
     fn renders_header_only_and_styled_tables() {
         let (rendered, plain) = render("| *a* | `b` |\n|---|---|", 80);
-        assert_eq!(plain, "a | b\n--- | ---\n");
+        assert_eq!(plain, "a │ b\n──┼──\n");
         assert!(rendered.contains("\x1b[3m"));
         assert!(rendered.contains("\x1b[2m"));
+    }
+
+    const COMMANDS: &str = "\
+| Command | Description | Status | Duration |
+| --- | --- | --- | ---: |
+| read | Read files from the workspace | OK | 12ms |
+| write | Create or update files | OK | 34ms |
+| bash | Execute commands inside an isolated environment | OK | 142ms |";
+
+    #[test]
+    fn table_uses_natural_width_then_wraps_the_long_column() {
+        assert_eq!(
+            render(COMMANDS, 120).1,
+            "\
+Command │ Description                                     │ Status │ Duration
+────────┼─────────────────────────────────────────────────┼────────┼─────────
+read    │ Read files from the workspace                   │ OK     │     12ms
+write   │ Create or update files                          │ OK     │     34ms
+bash    │ Execute commands inside an isolated environment │ OK     │    142ms
+"
+        );
+        assert_eq!(
+            render(COMMANDS, 60).1,
+            "\
+Command │ Description                   │ Status │ Duration
+────────┼───────────────────────────────┼────────┼─────────
+read    │ Read files from the workspace │ OK     │     12ms
+write   │ Create or update files        │ OK     │     34ms
+bash    │ Execute commands inside an    │ OK     │    142ms
+        ┊ isolated environment          ┊        ┊
+"
+        );
+        assert_eq!(
+            render(COMMANDS, 40).1,
+            "\
+Command │ Descripti │ Status │ Duration
+        ┊ on        ┊        ┊
+────────┼───────────┼────────┼─────────
+read    │ Read      │ OK     │     12ms
+        ┊ files     ┊        ┊
+        ┊ from the  ┊        ┊
+        ┊ workspace ┊        ┊
+write   │ Create or │ OK     │     34ms
+        ┊ update    ┊        ┊
+        ┊ files     ┊        ┊
+bash    │ Execute   │ OK     │    142ms
+        ┊ commands  ┊        ┊
+        ┊ inside an ┊        ┊
+        ┊ isolated  ┊        ┊
+        ┊ environme ┊        ┊
+        ┊ nt        ┊        ┊
+"
+        );
+    }
+
+    #[test]
+    fn compact_table_wraps_once_without_repeating_headers() {
+        let markdown = "| *Name* | Long description | |\n| --- | --- | --- |\n| aa | Read **many** files | \n| bb | Go | yes |";
+        let document = parse_lines(markdown);
+        let compact: Vec<_> = rows(&document, 14).collect();
+        let plain: Vec<_> = compact
+            .iter()
+            .map(|row| row.text().collect::<String>())
+            .collect();
+        assert_eq!(
+            plain,
+            [
+                "Name │ Long",
+                "┊ description",
+                "aa │ Read",
+                "┊ many files",
+                "bb │ Go │ yes"
+            ]
+        );
+        assert!(
+            compact[0]
+                .spans
+                .iter()
+                .any(|span| span.text == "Name" && span.style.bold && span.style.italic)
+        );
+        assert!(
+            compact[3]
+                .spans
+                .iter()
+                .any(|span| span.text == "many" && span.style.bold)
+        );
+        assert!(render(COMMANDS, 26).1.contains('┼'));
+        assert!(!render(COMMANDS, 25).1.contains('┼'));
+    }
+
+    #[test]
+    fn compact_wrap_keeps_separators_attached_to_cells() {
+        let document = parse_lines(
+            "| Name | Details | Status |\n|---|---|---|\n| read | Read configuration | completed-test |",
+        );
+        let compact: Vec<_> = rows(&document, 16).collect();
+        assert_eq!(
+            compact
+                .iter()
+                .map(|row| row.text().collect::<String>())
+                .collect::<Vec<_>>(),
+            [
+                "Name │ Details",
+                "┊│ Status",
+                "read │ Read",
+                "┊ configuration",
+                "┊│ completed-te",
+                "┊ st"
+            ]
+        );
+        assert!(compact.iter().all(|row| row.position().cell.is_some()));
+
+        let sparse = "|A|B|C|\n|-|-|-|\n|a||c|";
+        assert!(render(sparse, 4).1.ends_with("a\n┊│∅\n┊│c\n"));
+    }
+
+    #[test]
+    fn compact_wrap_limits_repeated_quote_decoration() {
+        let quote = "> ".repeat(38);
+        let markdown = format!(
+            "{quote}| A | B |\n{quote}| - | - |\n{quote}| {} | OK |",
+            "x".repeat(5_000)
+        );
+        let (rendered, plain) = render(&markdown, 80);
+        assert_eq!(plain.matches('x').count(), 5_000);
+        assert!(plain.lines().count() < 100);
+        assert!(rendered.len() < 2 * markdown.len());
+    }
+
+    #[test]
+    fn wrapped_grid_record_is_distinguishable_from_two_records() {
+        let wrapped = "|A|B|\n|-|-|\n|123456|789012|";
+        let separate = "|A|B|\n|-|-|\n|1234|7890|\n|56|12|";
+        assert!(render(wrapped, 12).1.ends_with("1234 │ 7890\n56   ┊ 12\n"));
+        assert!(render(separate, 12).1.ends_with("1234 │ 7890\n56   │ 12\n"));
+        assert!(
+            render("|A|\n|-|\n|123456|\n|7890|", 5)
+                .1
+                .ends_with("1234\n┊ 56\n7890\n")
+        );
+    }
+
+    #[test]
+    fn grid_aligns_each_wrapped_cell_and_preserves_styles() {
+        let document = parse_lines(
+            "| *Wide* head | `Center` | Right |\n| :--- | :---: | ---: |\n| 界界界 | **abcdefgh** | ~~xy~~ z |\n| short | | | ",
+        );
+        let grid: Vec<_> = rows(&document, 22).collect();
+        let plain: Vec<_> = grid
+            .iter()
+            .map(|row| row.text().collect::<String>())
+            .collect();
+        assert_eq!(
+            plain,
+            [
+                "Wide  │ Cente │ Right",
+                "head  ┊   r   ┊",
+                "──────┼───────┼──────",
+                "界界  │ abcde │  xy z",
+                "界    ┊  fgh  ┊",
+                "short │       │",
+            ]
+        );
+        assert!(
+            grid[0]
+                .spans
+                .iter()
+                .any(|span| span.text == "Wide" && span.style.bold && span.style.italic)
+        );
+        assert!(
+            grid[0]
+                .spans
+                .iter()
+                .any(|span| span.text == "Cente" && span.style.bold && span.style.dim)
+        );
+        assert!(
+            grid[0]
+                .spans
+                .iter()
+                .any(|span| span.text == "│" && span.style.dim && !span.style.bold)
+        );
+        assert!(
+            grid[3]
+                .spans
+                .iter()
+                .any(|span| span.text == "xy" && span.style.crossed_out && !span.style.dim)
+        );
+        assert!(
+            grid[4]
+                .spans
+                .iter()
+                .any(|span| span.text == "fgh" && span.style.bold)
+        );
+    }
+
+    #[test]
+    fn table_preserves_block_spacing_and_nested_prefixes() {
+        let markdown =
+            "before\n\n> 7. | Name | Value |\n>    | --- | --- |\n>    | item | here |\n\nafter";
+        assert_eq!(
+            render(markdown, 40).1,
+            "before\n\n│ 7. Name │ Value\n│    ─────┼──────\n│    item │ here\n\nafter\n"
+        );
+        assert_eq!(
+            render(markdown, 16).1,
+            "before\n\n│ 7. Name\n│    ┊│ Value\n│    item\n│    ┊│ here\n\nafter\n"
+        );
+        assert_eq!(
+            render("| Field |\n| --- |\n| &Tab;x&#7;y |", 80).1,
+            "Field\n──────\n    xy\n"
+        );
+    }
+
+    #[test]
+    fn table_reflow_stays_within_width() {
+        let document = parse_lines(
+            "| Key | Path | Note |\n| --- | --- | --- |\n| 界 | `/tmp/long_filename` | e&#769; ## |\n| a | <https://example.test/long> | [link](https://test) |",
+        );
+        let wide: Vec<_> = rows(&document, 120).collect();
+        assert!(
+            wide.iter()
+                .flat_map(|row| row.text())
+                .any(|span| span == "link")
+        );
+        for width in 3..120 {
+            let rendered: Vec<_> = rows(&document, width).collect();
+            for row in rendered {
+                let text: String = row.text().collect();
+                assert!(
+                    unicode_width::UnicodeWidthStr::width(text.as_str()) < width,
+                    "width {width}: {text:?}"
+                );
+            }
+        }
+        assert_eq!(rows(&document, 120).collect::<Vec<_>>(), wide);
+        let narrow = render("| 界 | A |\n| - | - |\n| 界 | B |", 1).1;
+        assert!(narrow.contains("界\n"), "{narrow:?}");
+    }
+
+    #[test]
+    fn compact_tables_preserve_interior_empty_cells_and_scale_linearly() {
+        fn compact_fixture(size: usize) -> (usize, usize) {
+            let markdown = format!(
+                "| {} | Other | Last |\n| - | - | - |\n{}first | | end\n",
+                "X".repeat(4 * size),
+                "value\n".repeat(size),
+            );
+            let (_, plain) = render(&markdown, 18);
+            let lines = plain.lines().count();
+            assert_eq!(plain.lines().filter(|line| *line == "value").count(), size);
+            assert!(plain.ends_with("first │ ∅ │ end\n"), "{plain}");
+            assert_eq!(plain.matches('X').count(), 4 * size);
+            assert!(plain.len() < 2 * markdown.len());
+            assert!(lines <= 2 * size);
+            (plain.len(), lines)
+        }
+        let small = compact_fixture(100);
+        let large = compact_fixture(200);
+        assert!(large.0 <= 2 * small.0);
+        assert!(large.1 <= 2 * small.1);
+    }
+
+    #[test]
+    fn compact_tables_omit_trailing_empty_cells() {
+        let markdown = format!(
+            "| Key |{}\n|{}\n{}",
+            " |".repeat(19),
+            " - |".repeat(20),
+            "value\n".repeat(100)
+        );
+        let (_, plain) = render(&markdown, 18);
+        assert_eq!(plain, format!("Key\n{}", "value\n".repeat(100)));
+    }
+
+    #[test]
+    fn sparse_tables_bound_grid_expansion_even_when_the_grid_fits() {
+        let markdown = |count: usize| {
+            format!(
+                "{}|\n{}|\n{}",
+                "|x".repeat(30),
+                "|-".repeat(30),
+                "a\n".repeat(count)
+            )
+        };
+        for width in [117, 118, 120, 200] {
+            let small = render(&markdown(4_000), width).0;
+            let (large, plain) = render(&markdown(8_000), width);
+            assert_eq!(plain.lines().filter(|line| *line == "a").count(), 8_000);
+            assert!(
+                large.len() < 100_000,
+                "width {width}: {} bytes",
+                large.len()
+            );
+            assert!(large.len() <= 2 * small.len());
+        }
+        let dense = format!("|A|B|C|\n|-|-|-|\n{}", "|alpha|beta|gamma|\n".repeat(8_000));
+        assert!(render(&dense, 80).1.contains('┼'));
+    }
+
+    #[test]
+    fn table_writer_propagates_broken_pipe() {
+        struct HeaderOnly(Vec<u8>);
+        impl Write for HeaderOnly {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.0.contains(&b'\n') {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                self.0.write(bytes)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writer = HeaderOnly(Vec::new());
+        let markdown = "|A|B|\n|-|-|\n|alpha|beta|";
+        assert_eq!(
+            write(&mut writer, markdown, 80).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            sanitize(&String::from_utf8(writer.0).unwrap()),
+            "A     │ B\n"
+        );
+    }
+
+    #[test]
+    fn inline_code_keeps_its_break_space_in_a_table_cell() {
+        for (cell, first_row) in [("`ab /a/long/path`", "ab "), ("ab /a/long/path", "ab")] {
+            let (_, plain) = render(&format!("| A |\n| - |\n| {cell} |"), 6);
+            assert_eq!(plain.lines().nth(2), Some(first_row));
+        }
+    }
+
+    #[test]
+    fn emoji_align_and_fit_when_written_at_the_layout_width() {
+        use unicode_width::UnicodeWidthStr;
+
+        let document = parse_lines(
+            "| Status | Name |\n| --- | --- |\n| ⚠️ | error |\n| 👩‍💻 | admin |\n| 👍🏽 | hello |",
+        );
+        let rendered: Vec<_> = rows(&document, 15).collect();
+        assert_eq!(rendered.len(), 5);
+        for (index, row) in rendered.iter().enumerate() {
+            let text: String = row.text().collect();
+            let separator = if index == 1 { '┼' } else { '│' };
+            assert_eq!(text.split_once(separator).unwrap().0.width(), 7);
+            let mut out = Vec::new();
+            row.write(&mut out, 14).unwrap();
+            assert_eq!(sanitize(&String::from_utf8(out).unwrap()), text);
+        }
+        let (_, narrow) = render("| Status |\n| - |\n| 👩‍💻 |", 1);
+        assert!(narrow.lines().any(|line| line == "👩‍💻"));
+    }
+
+    #[test]
+    fn grapheme_wrapping_and_clipping_cross_style_boundaries() {
+        let mut line = Line::default();
+        let bold = Style {
+            bold: true,
+            ..Style::default()
+        };
+        line.push("👩", bold);
+        line.push("‍💻x", Style::default());
+        let rendered: Vec<_> = rows(&[line], 3).collect();
+        assert_eq!(rendered.len(), 2);
+        assert_eq!(rendered[0].text().collect::<String>(), "👩‍💻");
+        assert_eq!(rendered[0].spans[0].style, bold);
+        assert_eq!(rendered[1].text().collect::<String>(), "x");
+        for (width, expected) in [(1, ""), (2, "👩‍💻")] {
+            let mut out = Vec::new();
+            rendered[0].write(&mut out, width).unwrap();
+            assert_eq!(sanitize(&String::from_utf8(out).unwrap()), expected);
+        }
     }
 
     #[test]
@@ -835,7 +1318,7 @@ mod tests {
 
         assert!(plain.contains("│ quote"));
         assert!(plain.contains("• bold with code"));
-        assert!(plain.contains("a | b"));
+        assert!(plain.contains("a │ b"));
         assert!(rendered.contains('\x1b'));
     }
 }

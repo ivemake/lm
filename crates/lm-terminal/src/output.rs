@@ -132,6 +132,22 @@ mod tests {
     }
 
     #[test]
+    fn terminal_history_uses_the_table_layout_at_the_current_width() {
+        let turns = [SavedTurn {
+            id: 1,
+            prompt: "Check the tools".into(),
+            reply: SavedReply::Response("| Tool | Status |\n| --- | --- |\n| read | OK |".into()),
+        }];
+        let mut output = Vec::new();
+        write_transcript(&mut output, "", &turns, Some(11)).unwrap();
+        let plain = sanitize(&String::from_utf8(output).unwrap());
+        assert_eq!(
+            plain,
+            "1  User:\nCheck the tools\n\n   Assistant:\nTool\n┊│ Status\nread │ OK\n"
+        );
+    }
+
+    #[test]
     fn full_history_preserves_multiline_bodies_and_long_unicode_text() {
         let prompt = format!(
             "  Review:\n\n```rust\n    {}\n```\n\n",

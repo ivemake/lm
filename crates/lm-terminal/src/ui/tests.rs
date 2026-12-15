@@ -500,6 +500,26 @@ fn plain_terminal_output_preserves_table_spacing_and_literal_text() {
 }
 
 #[test]
+fn final_response_renders_tables_only_in_markdown_mode() {
+    let source = "| Tool | Status |\n| --- | --- |\n| read | OK |";
+    for format in [
+        StdoutFormat::Markdown,
+        StdoutFormat::Raw,
+        StdoutFormat::PlainTerminal,
+    ] {
+        let mut ui = Ui::with_output_format(Vec::new(), Vec::new(), false, format, 80);
+        ui.handle(UiEvent::TextDelta(source.into())).unwrap();
+        assert_eq!(strip_ansi(&ui.stderr), source);
+        ui.handle(UiEvent::FinalResponse(source.into())).unwrap();
+        let expected = match format {
+            StdoutFormat::Markdown => "Tool │ Status\n─────┼───────\nread │ OK\n".to_owned(),
+            _ => format!("{source}\n"),
+        };
+        assert_eq!(strip_ansi(&ui.stdout), expected);
+    }
+}
+
+#[test]
 fn terminal_markdown_is_streamed_to_stderr_and_rendered_once_on_stdout() {
     let mut ui = Ui::with_output_format(Vec::new(), Vec::new(), false, StdoutFormat::Markdown, 80);
     ui.handle(UiEvent::CompletionCall).unwrap();
