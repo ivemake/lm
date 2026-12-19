@@ -940,6 +940,11 @@ mod tests {
             delay: std::time::Duration::from_secs(1),
             reason: "offline".into(),
         };
+        let arguments = |fragment: &str| UiEvent::ToolCallDelta {
+            internal_call_id: "broken".into(),
+            update: ToolCallUpdate::Arguments(fragment.into()),
+        };
+        screen.handle(arguments("incomplete"));
         screen.handle(retry(1));
         screen.handle(retry(2));
         assert_eq!(screen.entries.len(), 3);
@@ -949,6 +954,8 @@ mod tests {
         screen.handle(UiEvent::Warning("warning".into()));
         screen.handle(retry(3));
         assert_eq!(screen.entries.len(), 5);
+        screen.handle(arguments("fresh"));
+        assert_eq!(screen.tool("broken".into()).args, "fresh");
         screen.scroll(-100);
         screen.complete(None, Some("failed"));
         assert!(screen.awaiting_dismissal);

@@ -358,6 +358,43 @@ fn tool_name_updates_replace_the_previous_name() {
 }
 
 #[test]
+fn tool_argument_deltas_accumulate_until_the_complete_call() {
+    let mut ui = Ui::new(Vec::new(), Vec::new(), true, 80);
+    for (id, fragment) in [
+        ("first", r#"{"path":"#),
+        ("second", r#"{"path":"b"}"#),
+        ("first", r#""a"}"#),
+    ] {
+        ui.handle(UiEvent::ToolCallDelta {
+            internal_call_id: id.into(),
+            update: ToolCallUpdate::Arguments(fragment.into()),
+        })
+        .unwrap();
+    }
+    let arguments = |ui: &Ui<Vec<u8>, Vec<u8>>| {
+        ui.active_transcript
+            .tools()
+            .map(|tool| tool.args.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(arguments(&ui), [r#"{"path":"a"}"#, r#"{"path":"b"}"#]);
+
+    let canonical = r#"{"path":"./a"}"#;
+    ui.handle(UiEvent::ToolCall {
+        name: "read".into(),
+        internal_call_id: "first".into(),
+        args: canonical.into(),
+    })
+    .unwrap();
+    ui.handle(UiEvent::ToolCallDelta {
+        internal_call_id: "first".into(),
+        update: ToolCallUpdate::Arguments("late fragment".into()),
+    })
+    .unwrap();
+    assert_eq!(arguments(&ui), [canonical, r#"{"path":"b"}"#]);
+}
+
+#[test]
 fn interleaved_tool_calls_and_prose_keep_arrival_order() {
     let mut ui = Ui::new(Vec::new(), Vec::new(), true, 80);
     ui.handle(UiEvent::ToolCallDelta {

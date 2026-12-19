@@ -101,7 +101,6 @@ struct ActiveTool {
     internal_call_id: String,
     name: String,
     args: String,
-    arguments_buffer: String,
     state: ActiveToolState,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
@@ -111,7 +110,8 @@ struct ActiveTool {
 
 #[derive(Debug)]
 enum ActiveToolState {
-    InProgress,
+    Streaming,
+    Discovered,
     Executing,
     Unfinished,
     Finished { result: String, outcome: Outcome },
@@ -171,8 +171,7 @@ impl ActiveTool {
             internal_call_id,
             name: "tool".into(),
             args: String::new(),
-            arguments_buffer: String::new(),
-            state: ActiveToolState::InProgress,
+            state: ActiveToolState::Streaming,
             stdout: Vec::new(),
             stderr: Vec::new(),
             edit: None,
@@ -186,7 +185,9 @@ impl ActiveTool {
 
     fn render(&self, width: usize) -> RenderedCard {
         match &self.state {
-            ActiveToolState::InProgress | ActiveToolState::Executing => {
+            ActiveToolState::Streaming
+            | ActiveToolState::Discovered
+            | ActiveToolState::Executing => {
                 let lines = if self.name == "bash"
                     && (!self.stdout.is_empty() || !self.stderr.is_empty())
                 {
@@ -235,20 +236,25 @@ impl ActiveTool {
     }
 
     fn apply_delta(&mut self, update: ToolCallUpdate) {
+        // A complete call replaces the streamed arguments. Late fragments
+        // must not be appended to the canonical JSON.
+        if !matches!(self.state, ActiveToolState::Streaming) {
+            return;
+        }
         match update {
             // Rig sends the latest complete name rather than a fragment.
             ToolCallUpdate::Name(name) if !name.is_empty() => self.name = name,
             ToolCallUpdate::Name(_) => {}
-            ToolCallUpdate::Arguments(delta) => {
-                self.arguments_buffer.push_str(&delta);
-                self.args.clone_from(&self.arguments_buffer);
-            }
+            ToolCallUpdate::Arguments(delta) => self.args.push_str(&delta),
         }
     }
 
     fn set_call(&mut self, name: String, args: String) {
         self.name = name;
         self.args = args;
+        if matches!(self.state, ActiveToolState::Streaming) {
+            self.state = ActiveToolState::Discovered;
+        }
     }
 
     fn start(&mut self, name: String, args: String) {

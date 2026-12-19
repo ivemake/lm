@@ -4,52 +4,28 @@ use serde_json::Value;
 
 use lm_core::error::{Error, Result};
 
-/// Report non-null values that decoding and re-encoding failed to preserve.
-/// Rig intentionally tolerates unknown fields, but persisted history must not
-/// silently discard provider state needed for a later request.
-fn keys_lost_in_round_trip(original: &Value, round_tripped: &Value) -> Vec<String> {
-    fn walk(original: &Value, round_tripped: &Value, path: &mut String, lost: &mut Vec<String>) {
-        match (original, round_tripped) {
-            (Value::Object(original), Value::Object(round_tripped)) => {
-                for (key, value) in original {
-                    if value.is_null() {
-                        continue;
+/// Check that the round trip preserved provider state. Added fields are fine;
+/// null object fields may change or disappear, and empty objects may be omitted.
+fn preserves_values(original: &Value, round_tripped: &Value) -> bool {
+    match (original, round_tripped) {
+        (Value::Object(original), Value::Object(round_tripped)) => {
+            original.iter().all(|(key, value)| {
+                value.is_null()
+                    || match round_tripped.get(key) {
+                        Some(other) => preserves_values(value, other),
+                        None => value.as_object().is_some_and(serde_json::Map::is_empty),
                     }
-                    let checkpoint = path.len();
-                    if !path.is_empty() {
-                        path.push('.');
-                    }
-                    path.push_str(key);
-                    match round_tripped.get(key) {
-                        Some(round_value) => walk(value, round_value, path, lost),
-                        None if value.as_object().is_some_and(serde_json::Map::is_empty) => {}
-                        None => lost.push(path.clone()),
-                    }
-                    path.truncate(checkpoint);
-                }
-            }
-            (Value::Array(original), Value::Array(round_tripped)) => {
-                for (index, value) in original.iter().enumerate() {
-                    let checkpoint = path.len();
-                    if !path.is_empty() {
-                        path.push('.');
-                    }
-                    path.push_str(&index.to_string());
-                    match round_tripped.get(index) {
-                        Some(round_value) => walk(value, round_value, path, lost),
-                        None => lost.push(path.clone()),
-                    }
-                    path.truncate(checkpoint);
-                }
-            }
-            (original, round_tripped) if original != round_tripped => lost.push(path.clone()),
-            _ => {}
+            })
         }
+        (Value::Array(original), Value::Array(round_tripped)) => {
+            original.len() <= round_tripped.len()
+                && original
+                    .iter()
+                    .zip(round_tripped)
+                    .all(|(value, other)| preserves_values(value, other))
+        }
+        _ => original == round_tripped,
     }
-
-    let mut lost = Vec::new();
-    walk(original, round_tripped, &mut String::new(), &mut lost);
-    lost
 }
 
 /// One opaque provider message, encoded with the current Rig codec.
@@ -63,7 +39,7 @@ impl EncodedMessage {
             .map_err(|error| Error::Agent(format!("decode session message: {error}")))?;
         let round_trip = serde_json::to_value(&message)
             .map_err(|error| Error::Agent(format!("encode session message: {error}")))?;
-        if !keys_lost_in_round_trip(&self.0, &round_trip).is_empty() {
+        if !preserves_values(&self.0, &round_trip) {
             return Err(Error::Agent(
                 "session message contains fields the current codec cannot preserve".into(),
             ));
@@ -82,6 +58,24 @@ impl EncodedMessage {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn round_trip_check_allows_additions_and_omitted_defaults_but_not_data_loss() {
+        let original = json!({"nested": [{"value": 1, "null": null, "empty": {}}, null]});
+        let with_defaults = json!({"nested": [{"value": 1, "null": false}, null, 2], "added": 3});
+        assert!(preserves_values(&original, &with_defaults));
+        assert!(preserves_values(&json!({"null": null}), &json!({})));
+
+        for changed in [
+            json!({"nested": [{}, null]}),
+            json!({"nested": [{"value": 2}, null]}),
+            json!({"nested": [{"value": 1}]}),
+            json!({"nested": [{"value": 1}, false]}),
+        ] {
+            assert!(!preserves_values(&original, &changed), "accepted {changed}");
+        }
+        assert!(!preserves_values(&json!({"empty": []}), &json!({})));
+    }
 
     #[test]
     fn current_message_roundtrips() {
