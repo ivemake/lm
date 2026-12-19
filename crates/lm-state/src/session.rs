@@ -767,9 +767,19 @@ pub async fn create(context: &Context, cancellation: &Cancellation) -> Result<Se
     create_locked(context, Uuid::new_v4())
 }
 
-fn validate_store(context: &Context) -> Result<()> {
+/// Check that the context has an initialized session store without creating it.
+pub fn validate_store(context: &Context) -> Result<()> {
     require_real_directory(&context.lm_dir)?;
-    require_real_directory(&context.sessions_dir())
+    match require_real_directory(&context.sessions_dir()) {
+        Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            Err(Error::Message(format!(
+                "session store {} is missing; run `lm init` from {}",
+                context.sessions_dir().display(),
+                context.root.display(),
+            )))
+        }
+        result => result,
+    }
 }
 
 fn require_real_directory(path: &Path) -> Result<()> {
@@ -839,6 +849,11 @@ async fn lock_session_dir(dir: &Path, mode: LockMode, cancellation: &Cancellatio
 }
 
 impl Session {
+    /// Check log access and validate the immutable header without locking or replaying the log.
+    pub fn check_log_header(&self, append: bool) -> Result<()> {
+        wal::check_log_header(self, append)
+    }
+
     pub async fn lock_exclusive(&self, cancellation: &Cancellation) -> Result<SessionWriteGuard> {
         Ok(SessionWriteGuard(SessionGuard {
             session: self.clone(),

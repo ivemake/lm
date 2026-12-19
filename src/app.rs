@@ -70,28 +70,31 @@ impl Invocation {
             .iter()
             .map(|path| PreparedAttachment::read(path))
             .collect::<Result<Vec<_>>>()?;
-        let initialize = context.is_none()
-            && !attachments.is_empty()
-            && !options.btw
-            && options.session.is_none();
+        // Keep execution's existing validation order for direct prompts.
+        let outside = context
+            .is_none()
+            .then(|| outside_context(&options))
+            .transpose();
+        let initialize = matches!(outside, Ok(Some(OutsideContext::Initialize)));
         let mounts = BindMounts::prepare(&options.mounts, cwd, workspace_root, initialize)?;
         if !options.remote_ports.is_empty() {
             agent::validate_forward_staging(&mounts)?;
         }
         lm_state::selection::validate_mounts(workspace_root, &mounts)?;
-        if (options.new || options.btw || options.detached || options.session.is_some())
-            && context.is_none()
-            && !initialize
-        {
-            return Err(Error::NoContext);
-        }
+        let outside = outside?;
         let selection = options.model.as_ref().ok_or(Error::ModelNotConfigured)?;
         let project_prompt = load_project_prompt(workspace_root)?;
         let skills =
             lm_state::skills::prepare_with_mounts(paths, workspace_root, &mounts, &cancellation)
                 .await?;
+        if let Some(outside) = outside {
+            outside.check_attachments()?;
+        }
         // Attachments need durable storage; do not initialize until preflight passes.
         let initialized = if initialize {
+            if options.new {
+                shell_id()?;
+            }
             Some(context::initialize(cwd)?)
         } else {
             None
@@ -596,15 +599,21 @@ fn history_excerpt(value: &str) -> String {
     excerpt
 }
 
-fn shell_selection(context: &Context) -> Result<Option<SessionSelection<'_>>> {
+fn shell_id() -> Result<Option<uuid::Uuid>> {
     let Some(value) = std::env::var_os("LM_SHELL_ID") else {
         return Ok(None);
     };
-    let id = value
+    value
         .to_str()
         .and_then(|s| session::parse_id(s).ok())
-        .ok_or_else(|| Error::Message("LM_SHELL_ID must be a full hyphenated UUID".into()))?;
-    SessionSelection::new(context, id).map(Some)
+        .map(Some)
+        .ok_or_else(|| Error::Message("LM_SHELL_ID must be a full hyphenated UUID".into()))
+}
+
+fn shell_selection(context: &Context) -> Result<Option<SessionSelection<'_>>> {
+    shell_id()?
+        .map(|id| SessionSelection::new(context, id))
+        .transpose()
 }
 
 fn selected(context: &Context, id: Option<uuid::Uuid>) -> Result<Option<session::Session>> {
@@ -615,6 +624,107 @@ fn selected(context: &Context, id: Option<uuid::Uuid>) -> Result<Option<session:
         Some(shell) => shell.current(),
         None => Ok(None),
     }
+}
+
+enum OutsideContext {
+    OneShot,
+    Initialize,
+    AttachmentsNeedSession,
+}
+
+impl OutsideContext {
+    fn check_attachments(self) -> Result<()> {
+        match self {
+            Self::OneShot | Self::Initialize => Ok(()),
+            Self::AttachmentsNeedSession => Err(Error::Message(
+                "no current session; pass `--new` or `--detached` \
+                 to use attachments outside an lm context"
+                    .into(),
+            )),
+        }
+    }
+}
+
+fn outside_context(options: &PromptOptions) -> Result<OutsideContext> {
+    if !options.attachments.is_empty() && (options.new || options.detached) {
+        Ok(OutsideContext::Initialize)
+    } else if options.new || options.detached || options.btw || options.session.is_some() {
+        Err(Error::NoContext)
+    } else if options.attachments.is_empty() {
+        Ok(OutsideContext::OneShot)
+    } else {
+        Ok(OutsideContext::AttachmentsNeedSession)
+    }
+}
+
+/// Check what the command line requires without creating or locking a conversation.
+pub(crate) async fn preflight_composition(
+    context: Option<&Context>,
+    options: &PromptOptions,
+    cancellation: &Cancellation,
+) -> Result<()> {
+    if cancellation.is_cancelled() {
+        return Err(Error::Interrupted);
+    }
+    match context {
+        Some(context) => match resolve_prompt_session(context, options, cancellation).await? {
+            PromptSession::New | PromptSession::Detached => session::validate_store(context)?,
+            PromptSession::ReadOnly(current) => current.check_log_header(false)?,
+            PromptSession::Resume(current) => current.check_log_header(true)?,
+        },
+        None => outside_context(options)?.check_attachments()?,
+    }
+    if options.new {
+        // Check the identity without opening selection storage: --new can replace a bad selection.
+        shell_id()?;
+    }
+    Ok(())
+}
+
+enum PromptSession {
+    ReadOnly(session::Session),
+    Resume(session::Session),
+    New,
+    Detached,
+}
+
+async fn resolve_prompt_session(
+    context: &Context,
+    options: &PromptOptions,
+    cancellation: &Cancellation,
+) -> Result<PromptSession> {
+    if options.btw {
+        return selected(context, options.session)?
+            .map(PromptSession::ReadOnly)
+            .ok_or(Error::NoCurrentSession);
+    }
+    if let Some(id) = options.session {
+        return session::open(context, id).map(PromptSession::Resume);
+    }
+    if options.detached {
+        return Ok(PromptSession::Detached);
+    }
+    if options.new {
+        return Ok(PromptSession::New);
+    }
+    if let Some(shell) = shell_selection(context)? {
+        return shell
+            .resume_for_prompt(cancellation)
+            .await?
+            .map(PromptSession::Resume)
+            .ok_or_else(|| {
+                Error::Message(
+                    "no current session; use `lm --new` to start one, \
+                     or run `lm sessions` and `lm switch UUID` to resume"
+                        .into(),
+                )
+            });
+    }
+    Err(Error::Message(
+        "no current session; use `lm --new` to start one, \
+         or run `lm sessions` and pass `--session UUID` to resume"
+            .into(),
+    ))
 }
 
 struct PreparedSession {
@@ -646,31 +756,30 @@ async fn prepare_session(
             history: Vec::new(),
         });
     };
-    if options.btw {
-        let current = selected(context, options.session)?.ok_or(Error::NoCurrentSession)?;
-        let guard = current.lock_shared(cancellation).await?;
-        let stored = guard.history()?;
-        drop(guard);
-        return Ok(PreparedSession {
-            session: Some(InvocationSession {
-                id: current.id,
-                created: false,
-            }),
-            pending: None,
-            guard: None,
-            history: stored,
-        });
-    }
-
-    let (current, created, pending) = if let Some(id) = options.session {
-        (session::open(context, id)?, false, None)
-    } else if !options.detached
-        && let Some(shell) = shell_selection(context)?
-    {
-        let (current, pending) = shell.for_prompt(options.new, cancellation).await?;
-        (current, pending.is_some(), pending)
-    } else {
-        (session::create(context, cancellation).await?, true, None)
+    let resolved = resolve_prompt_session(context, options, cancellation).await?;
+    let (current, created, pending) = match resolved {
+        PromptSession::ReadOnly(current) => {
+            let guard = current.lock_shared(cancellation).await?;
+            let history = guard.history()?;
+            return Ok(PreparedSession {
+                session: Some(InvocationSession {
+                    id: current.id,
+                    created: false,
+                }),
+                pending: None,
+                guard: None,
+                history,
+            });
+        }
+        PromptSession::Resume(current) => (current, false, None),
+        PromptSession::Detached => (session::create(context, cancellation).await?, true, None),
+        PromptSession::New => match shell_selection(context)? {
+            Some(shell) => {
+                let (current, pending) = shell.create_for_prompt(cancellation).await?;
+                (current, true, Some(pending))
+            }
+            None => (session::create(context, cancellation).await?, true, None),
+        },
     };
     let guard = current.lock_exclusive(cancellation).await?;
     Ok(PreparedSession {

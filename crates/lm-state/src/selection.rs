@@ -113,24 +113,25 @@ impl<'a> SessionSelection<'a> {
         .publish()
     }
 
-    /// Never wait on an existing conversation's write lock under the selection
-    /// lock. Only creation needs to keep the read-or-create decision exclusive.
-    pub async fn for_prompt(
+    /// Wait for any pending publication, then release the selection lock before
+    /// the caller waits on the selected conversation's write lock.
+    pub async fn resume_for_prompt(self, cancellation: &Cancellation) -> Result<Option<Session>> {
+        let _lock = self.lock(cancellation).await?;
+        self.current()
+    }
+
+    pub async fn create_for_prompt(
         self,
-        new: bool,
         cancellation: &Cancellation,
-    ) -> Result<(Session, Option<PendingSelection>)> {
+    ) -> Result<(Session, PendingSelection)> {
         let lock = self.lock(cancellation).await?;
-        if !new && let Some(current) = self.current()? {
-            return Ok((current, None));
-        }
         let session = session::create(self.context, cancellation).await?;
         let pending = PendingSelection {
             _lock: lock,
             path: self.path,
             id: session.id.clone(),
         };
-        Ok((session, Some(pending)))
+        Ok((session, pending))
     }
 }
 
@@ -266,19 +267,32 @@ mod tests {
             path: path.clone(),
         };
         let cancel = Cancellation::new();
-        let (created, pending) = selection().for_prompt(false, &cancel).await.unwrap();
-        assert!(selection().current().unwrap().is_none());
         assert!(
-            tokio::time::timeout(Duration::ZERO, selection().for_prompt(false, &cancel))
+            selection()
+                .resume_for_prompt(&cancel)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(context.sessions_dir().read_dir().unwrap().count(), 0);
+
+        let (created, pending) = selection().create_for_prompt(&cancel).await.unwrap();
+        assert!(selection().current().unwrap().is_none());
+        let resume = selection().resume_for_prompt(&cancel);
+        tokio::pin!(resume);
+        assert!(
+            tokio::time::timeout(Duration::ZERO, &mut resume)
                 .await
                 .is_err()
         );
-        pending.unwrap().publish().unwrap();
-        let _writing = created.lock_exclusive(&cancel).await.unwrap();
-        let (existing, pending) = selection().for_prompt(false, &cancel).await.unwrap();
+        let guard = created.lock_exclusive(&cancel).await.unwrap();
+        let (_writer, _) = guard
+            .start("first prompt".into(), "openai".into(), "test".into(), &[])
+            .unwrap();
+        pending.publish().unwrap();
+        let existing = resume.await.unwrap().unwrap();
         assert_eq!(existing.id, created.id);
-        assert!(pending.is_none());
-        let (_, replacement) = selection().for_prompt(true, &cancel).await.unwrap();
+        let (_, replacement) = selection().create_for_prompt(&cancel).await.unwrap();
         drop(replacement);
         assert_eq!(selection().current().unwrap().unwrap().id, created.id);
     }

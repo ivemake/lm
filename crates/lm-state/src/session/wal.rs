@@ -306,29 +306,27 @@ fn open(session: &Session, append: bool) -> Result<File> {
     Ok(file)
 }
 
-struct Scan {
-    header: Header,
-    created_at: DateTime<Utc>,
-    replay: Replay,
-    valid_len: u64,
-    torn_tail: bool,
+pub(super) fn check_log_header(session: &Session, append: bool) -> Result<()> {
+    let mut reader = BufReader::new(open(session, append)?);
+    read_header(&mut reader, session, &mut Vec::new())
+        .map(|_| ())
+        .map_err(persisted_format_error)
 }
 
-fn scan(
-    file: &File,
+fn read_frame(reader: &mut impl BufRead, path: &Path, line: &mut Vec<u8>) -> Result<usize> {
+    line.clear();
+    reader
+        .read_until(b'\n', line)
+        .map_err(|e| Error::io("read", path, e))
+}
+
+fn read_header(
+    reader: &mut impl BufRead,
     session: &Session,
-    mut visit: impl FnMut(Record) -> Result<()>,
-) -> Result<Scan> {
+    line: &mut Vec<u8>,
+) -> Result<(Header, DateTime<Utc>)> {
     let path = &session.log_path;
-    let mut reader = BufReader::new(file);
-    let mut line = Vec::new();
-    let mut read = |line: &mut Vec<u8>| {
-        line.clear();
-        reader
-            .read_until(b'\n', line)
-            .map_err(|e| Error::io("read", path, e))
-    };
-    let mut valid_len = read(&mut line)? as u64;
+    read_frame(reader, path, line)?;
     if !line.ends_with(b"\n") {
         return Err(invalid(path, "missing complete session header"));
     }
@@ -338,7 +336,7 @@ fn scan(
         return Err(invalid(path, "header: expected a JSON object"));
     }
     let header: Header =
-        serde_json::from_slice(&line).map_err(|e| invalid(path, format!("header: {e}")))?;
+        serde_json::from_slice(line).map_err(|e| invalid(path, format!("header: {e}")))?;
     if header.kind != "session" {
         return Err(invalid(path, "header: expected type \"session\""));
     }
@@ -355,6 +353,27 @@ fn scan(
     if header.version != VERSION {
         return Err(invalid(path, "unexpected header version"));
     }
+    Ok((header, created_at))
+}
+
+struct Scan {
+    header: Header,
+    created_at: DateTime<Utc>,
+    replay: Replay,
+    valid_len: u64,
+    torn_tail: bool,
+}
+
+fn scan(
+    file: &File,
+    session: &Session,
+    mut visit: impl FnMut(Record) -> Result<()>,
+) -> Result<Scan> {
+    let path = &session.log_path;
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let (header, created_at) = read_header(&mut reader, session, &mut line)?;
+    let mut valid_len = line.len() as u64;
     let mut replay = Replay {
         updated_at: created_at,
         next_seq: 1,
@@ -364,7 +383,7 @@ fn scan(
         tools: HashMap::new(),
     };
     let torn_tail = loop {
-        let bytes = read(&mut line)?;
+        let bytes = read_frame(&mut reader, path, &mut line)?;
         if bytes == 0 {
             break false;
         }

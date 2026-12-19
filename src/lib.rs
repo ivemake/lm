@@ -95,6 +95,7 @@ async fn execute(cli: cli::Cli, cancellation: Cancellation) -> Result<()> {
         input
     };
     if edit {
+        app::preflight_composition(context.as_ref(), &options, &cancellation).await?;
         // Finish the edit before drive() takes terminal input or enters raw mode.
         prompt = compose::prompt(
             &mut options,

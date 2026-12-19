@@ -67,7 +67,7 @@ Supports multiple model providers, including OpenAI, Anthropic, OpenRouter, and 
 ```sh
 cd my-project
 lm init
-lm -w "Implement the feature and verify it with tests"
+lm --new -w "Implement the feature and verify it with tests"
 ```
 
 ## Usage

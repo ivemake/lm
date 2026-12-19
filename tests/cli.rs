@@ -1993,13 +1993,107 @@ fn bind_mounts_resolve_relative_to_cwd_and_fail_before_session_setup() {
 fn attachment_does_not_create_context_when_bind_would_expose_it() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     std::fs::write(temp.path().join("note.pdf"), "%PDF-1.0\n").unwrap();
-    let output = lm(temp.path(), temp.path())
-        .args(["-a", "note.pdf", "-v", ".:/extra", "prompt"])
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("overlaps the workspace's .lm"), "{stderr}");
-    assert!(!temp.path().join(".lm").exists());
+    for flag in ["--new", "--detached"] {
+        let output = lm(temp.path(), temp.path())
+            .args([flag, "-a", "note.pdf", "-v", ".:/extra", "prompt"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("overlaps the workspace's .lm"), "{stderr}");
+        assert!(!temp.path().join(".lm").exists());
+    }
+}
+
+#[test]
+fn attachments_outside_a_context_require_explicit_creation() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    for flag in ["--new", "--detached"] {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let root = temp.path();
+        let pdf = b"%PDF-1.0\n";
+        std::fs::write(root.join("note.pdf"), pdf).unwrap();
+        let run = |args: &[&str]| {
+            lm(root, root)
+                .args(["-m", "openai/test", "-L", &port])
+                .args(args)
+                .output()
+                .unwrap()
+        };
+
+        let one_shot = run(&["one shot"]);
+        assert_eq!(one_shot.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&one_shot.stderr).contains("publish TCP port"));
+        assert!(!root.join(".lm").exists());
+
+        let blocked = run(&["-a", "note.pdf", "review it"]);
+        assert_eq!(blocked.status.code(), Some(1));
+        assert!(blocked.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&blocked.stderr);
+        assert!(
+            stderr.contains("no current session")
+                && stderr.contains("--new")
+                && stderr.contains("--detached"),
+            "{blocked:?}"
+        );
+        assert!(!root.join(".lm").exists());
+
+        let recorded = run(&[flag, "-a", "note.pdf", "review it"]);
+        assert_eq!(recorded.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&recorded.stderr).contains("publish TCP port"),
+            "{recorded:?}"
+        );
+        assert_eq!(root.join(".lm/sessions").read_dir().unwrap().count(), 1);
+        let attachments = root.join(".lm/attachments");
+        assert_eq!(attachments.read_dir().unwrap().count(), 1);
+        let blob = attachments.read_dir().unwrap().next().unwrap().unwrap();
+        assert_eq!(std::fs::read(blob.path()).unwrap(), pdf);
+    }
+}
+
+#[test]
+fn malformed_shell_id_does_not_initialize_context_for_new_prompt_with_attachment() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let root = temp.path();
+    std::fs::write(root.join("note.pdf"), "%PDF-1.0\n").unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let run = |flag| {
+        lm(root, root)
+            .env("LM_SHELL_ID", "not a UUID")
+            .args([
+                flag,
+                "-m",
+                "openai/test",
+                "-L",
+                &port,
+                "-a",
+                "note.pdf",
+                "review it",
+            ])
+            .output()
+            .unwrap()
+    };
+
+    let output = run("--new");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("LM_SHELL_ID must be a full hyphenated UUID"),
+        "{output:?}"
+    );
+    assert!(!root.join(".lm").exists());
+
+    let detached = run("--detached");
+    assert_eq!(detached.status.code(), Some(1), "{detached:?}");
+    assert!(
+        String::from_utf8_lossy(&detached.stderr).contains("publish TCP port"),
+        "{detached:?}"
+    );
+    assert_eq!(root.join(".lm/sessions").read_dir().unwrap().count(), 1);
+    assert_eq!(root.join(".lm/attachments").read_dir().unwrap().count(), 1);
 }
 
 #[test]
@@ -2221,10 +2315,74 @@ fn stale_or_malformed_selection_requires_explicit_recovery() {
 }
 
 #[test]
-fn concurrent_first_prompts_share_one_session_and_overrides_leave_it_selected() {
+fn plain_prompts_require_a_selection_even_when_sessions_exist() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let root = temp.path();
+    let init = lm(root, root).arg("init").output().unwrap();
+    assert!(init.status.success(), "{init:?}");
+    std::fs::write(root.join("note.pdf"), b"%PDF-1.0\n").unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let spawn = |mut command: Command| {
+        command
+            .args([
+                "-m",
+                "openai/test",
+                "-L",
+                &port,
+                "-a",
+                "note.pdf",
+                "review it",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let assert_blocked = |child: std::process::Child, integrated: bool| {
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("no current session") && stderr.contains("--new"),
+            "{output:?}"
+        );
+        assert_eq!(stderr.contains("lm switch UUID"), integrated, "{output:?}");
+        if !integrated {
+            assert!(stderr.contains("--session UUID"), "{output:?}");
+        }
+    };
+
+    // Neither of two concurrent plain prompts can bootstrap a selection.
+    let left = spawn(integrated_lm(root, root));
+    let right = spawn(integrated_lm(root, root));
+    assert_blocked(left, true);
+    assert_blocked(right, true);
+    assert_blocked(spawn(lm(root, root)), false);
+    assert_eq!(root.join(".lm/sessions").read_dir().unwrap().count(), 0);
+
+    let (log, original) = seed_status_session(root, &[]);
+    assert_blocked(spawn(integrated_lm(root, root)), true);
+    assert_blocked(spawn(lm(root, root)), false);
+    assert_eq!(root.join(".lm/sessions").read_dir().unwrap().count(), 1);
+    assert_eq!(std::fs::read_to_string(log).unwrap(), original);
+    assert!(!root.join(".lm/attachments").exists());
+    let history = integrated_lm(root, root).arg("history").output().unwrap();
+    assert!(history.status.success(), "{history:?}");
+    assert!(
+        history.stdout.starts_with(b"Session: none\n"),
+        "{history:?}"
+    );
+}
+
+#[test]
+fn plain_prompts_share_the_selected_session_and_overrides_leave_it_selected() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let root = temp.path();
     seed_status_session(root, &[]);
+    let selected = seed_named_session(root, 2, "2026-01-02T00:00:00Z", None);
+    select(root, &selected);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port().to_string();
     let command = || integrated_lm(root, root);
@@ -2250,6 +2408,7 @@ fn concurrent_first_prompts_share_one_session_and_overrides_leave_it_selected() 
     failed_after_start(prompt(&["--session", STATUS_SESSION, "explicit"]));
     failed_after_start(prompt(&["--detached", "independent"]));
     failed_after_start(prompt(&["--btw", "aside"]));
+    assert_selected(root, &selected);
     let history = command().args(["history", "--full"]).output().unwrap();
     let text = String::from_utf8_lossy(&history.stdout);
     assert!(text.contains("left") && text.contains("right"), "{text}");

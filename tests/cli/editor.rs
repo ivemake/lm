@@ -66,6 +66,23 @@ impl Pty {
     }
 
     #[track_caller]
+    fn assert_composition_blocked(&self, args: &str, shell_id: Option<&str>, diagnostic: &str) {
+        let mut run = self.command(&format!(r#"exec "$LM_BIN" {args} >answer 2>diagnostic"#));
+        if let Some(shell_id) = shell_id {
+            run.env("LM_SHELL_ID", shell_id);
+        }
+        let output = run
+            .env("EDITOR", "sh -c 'touch editor-started'")
+            .output()
+            .unwrap();
+        let stderr = self.read("diagnostic");
+        assert_eq!(output.status.code(), Some(1), "{args}: {stderr}");
+        assert!(stderr.contains(diagnostic), "{args}: {stderr}");
+        assert!(self.read("answer").is_empty());
+        assert!(!self.root().join("editor-started").exists());
+    }
+
+    #[track_caller]
     fn assert_draft_removed(&self) {
         let path = self.read("draft-path");
         assert!(!Path::new(&path).exists(), "draft still exists: {path}");
@@ -74,6 +91,225 @@ impl Pty {
     fn read(&self, name: &str) -> String {
         fs::read_to_string(self.root().join(name)).unwrap()
     }
+}
+
+#[test]
+fn session_preflight_rejects_ineligible_composition_before_the_editor() {
+    let Some(pty) = Pty::new() else { return };
+    let root = pty.root();
+    pty.assert_composition_blocked("--new", None, "no lm context found");
+    pty.assert_composition_blocked("-a missing.pdf", None, "pass `--new` or `--detached`");
+    assert!(!root.join(".lm").exists());
+
+    let (log, original) = super::seed_status_session(root, &[]);
+    let shell_id = super::SHELL.with(|shell| shell.id.clone());
+    let integrated = Some(shell_id.as_str());
+    pty.assert_composition_blocked("", None, "no current session");
+    assert!(pty.read("diagnostic").contains("--session UUID"));
+    pty.assert_composition_blocked("--edit seed", integrated, "no current session");
+    assert!(pty.read("diagnostic").contains("lm switch UUID"));
+    pty.assert_composition_blocked("--btw", integrated, "no current session");
+    let missing = "00000000-0000-4000-8000-000000000002";
+    pty.assert_composition_blocked(&format!("--session {missing}"), None, missing);
+
+    super::select(root, super::STATUS_SESSION);
+    fs::write(super::selection_file(), missing).unwrap();
+    pty.assert_composition_blocked("", integrated, "stale session selection");
+    fs::write(super::selection_file(), "not a UUID").unwrap();
+    pty.assert_composition_blocked("", integrated, "invalid session selection");
+    assert_eq!(fs::read_to_string(log).unwrap(), original);
+    assert_eq!(root.join(".lm/sessions").read_dir().unwrap().count(), 1);
+}
+
+#[test]
+fn composition_requires_initialized_storage_for_new_sessions() {
+    let Some(pty) = Pty::new() else { return };
+    let context = pty.root().join(".lm");
+    fs::create_dir(&context).unwrap();
+    fs::write(context.join("config.toml"), "# checked-in config\n").unwrap();
+
+    for args in ["--new", "--detached"] {
+        pty.assert_composition_blocked(args, None, "run `lm init`");
+        assert!(pty.read("diagnostic").contains(".lm/sessions"));
+    }
+    assert_eq!(fs::read_dir(&context).unwrap().count(), 1);
+    assert_eq!(pty.read(".lm/config.toml"), "# checked-in config\n");
+}
+
+#[test]
+fn composition_rejects_missing_session_logs_before_the_editor() {
+    let Some(pty) = Pty::new() else { return };
+    let root = pty.root();
+    let (log, _) = super::seed_selected_status_session(root, &[]);
+    let shell_id = super::SHELL.with(|shell| shell.id.clone());
+    fs::remove_file(&log).unwrap();
+
+    pty.assert_composition_blocked(
+        &format!("--session {}", super::STATUS_SESSION),
+        None,
+        "log.jsonl",
+    );
+    for args in ["", "--btw"] {
+        pty.assert_composition_blocked(args, Some(&shell_id), "log.jsonl");
+    }
+    assert!(!log.exists());
+    assert_eq!(
+        fs::read_to_string(super::selection_file()).unwrap(),
+        super::STATUS_SESSION
+    );
+}
+
+#[test]
+fn composition_rejects_invalid_session_headers_before_the_editor() {
+    let Some(pty) = Pty::new() else { return };
+    let (log, original) = super::seed_selected_status_session(pty.root(), &[]);
+    let shell_id = super::SHELL.with(|shell| shell.id.clone());
+    let explicit = format!("--session {}", super::STATUS_SESSION);
+    let mut unsupported = super::session_header(super::STATUS_SESSION, "2026-01-01T00:00:00Z");
+    unsupported["version"] = serde_json::json!(6);
+    let wrong_id = super::session_header(
+        "00000000-0000-4000-8000-000000000002",
+        "2026-01-01T00:00:00Z",
+    );
+    for (header, expected) in [
+        (super::jsonl(&[unsupported]), "unexpected header version"),
+        (super::jsonl(&[wrong_id]), "does not match directory"),
+        ("{invalid json}\n".into(), "header:"),
+        (
+            original.trim_end_matches('\n').to_owned(),
+            "missing complete session header",
+        ),
+    ] {
+        fs::write(&log, &header).unwrap();
+        for (args, shell) in [
+            (explicit.as_str(), None),
+            ("", Some(shell_id.as_str())),
+            ("--btw", Some(shell_id.as_str())),
+        ] {
+            pty.assert_composition_blocked(args, shell, expected);
+            let stderr = pty.read("diagnostic");
+            assert!(
+                stderr.contains("unsupported format") && stderr.contains("log.jsonl"),
+                "{stderr}"
+            );
+        }
+        assert_eq!(fs::read_to_string(&log).unwrap(), header);
+    }
+}
+
+#[test]
+fn composition_checks_only_the_header_without_waiting_for_the_session_write_lock() {
+    let Some(pty) = Pty::new() else { return };
+    let (log, original) = super::seed_selected_status_session(pty.root(), &[]);
+    let shell_id = super::SHELL.with(|shell| shell.id.clone());
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(log.with_file_name(".lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    // Preflight must not replay history; a bad record after the header is left for execution.
+    let original = format!("{original}not a valid invocation record\n");
+    fs::write(&log, &original).unwrap();
+
+    for args in ["", "--btw"] {
+        let output = pty
+            .command(&format!(r#"exec "$LM_BIN" {args}"#))
+            .env("LM_SHELL_ID", &shell_id)
+            .env("EDITOR", "true")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("empty prompt"),
+            "{output:?}"
+        );
+    }
+    assert_eq!(fs::read_to_string(log).unwrap(), original);
+}
+
+#[test]
+fn new_composition_rejects_a_malformed_shell_id_before_the_editor() {
+    let Some(pty) = Pty::new() else { return };
+    let root = pty.root();
+    let shell_id = Some("not a UUID");
+    let diagnostic = "LM_SHELL_ID must be a full hyphenated UUID";
+    pty.assert_composition_blocked("--new", shell_id, "no lm context found");
+    fs::write(root.join("note.pdf"), b"%PDF-1.0\n").unwrap();
+    pty.assert_composition_blocked("--new --edit -a note.pdf seed", shell_id, diagnostic);
+    assert!(!root.join(".lm").exists());
+
+    let (log, original) = super::seed_status_session(root, &[]);
+    pty.assert_composition_blocked("--new", shell_id, diagnostic);
+    assert_eq!(root.join(".lm/sessions").read_dir().unwrap().count(), 1);
+    assert_eq!(fs::read_to_string(log).unwrap(), original);
+}
+
+#[test]
+fn new_and_explicit_session_modes_ignore_a_broken_selection_during_composition() {
+    let Some(pty) = Pty::new() else { return };
+    let (log, original) = super::seed_selected_status_session(pty.root(), &[]);
+    fs::write(super::selection_file(), "not a UUID").unwrap();
+    for args in [
+        "--new".to_owned(),
+        format!("--session {}", super::STATUS_SESSION),
+        format!("--btw --session {}", super::STATUS_SESSION),
+    ] {
+        let output = super::SHELL.with(|shell| {
+            pty.command(&format!(r#"exec "$LM_BIN" {args}"#))
+                .env("LM_SHELL_ID", &shell.id)
+                .env("EDITOR", "sh -c 'touch editor-started; : > \"$1\"' editor")
+                .output()
+                .unwrap()
+        });
+        let tty = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(1), "{args}: {tty}");
+        assert!(tty.contains("empty prompt"), "{args}: {tty}");
+        fs::remove_file(pty.root().join("editor-started")).unwrap();
+    }
+    assert_eq!(fs::read_to_string(log).unwrap(), original);
+    assert_eq!(
+        pty.root().join(".lm/sessions").read_dir().unwrap().count(),
+        1
+    );
+    assert_eq!(
+        fs::read_to_string(super::selection_file()).unwrap(),
+        "not a UUID"
+    );
+}
+
+#[test]
+fn edited_prompt_uses_the_session_selected_after_composition() {
+    let Some(pty) = Pty::new() else { return };
+    let root = pty.root();
+    let (log, original) = super::seed_selected_status_session(root, &[]);
+    let next = super::seed_named_session(root, 2, "2026-01-02T00:00:00Z", None);
+    fs::write(
+        root.join("switch editor"),
+        "set -eu\n\"$LM_BIN\" switch \"$NEXT\"\nprintf '\\nreselected prompt\\n' >> \"$1\"\n",
+    )
+    .unwrap();
+    // Force a failure after recording the draft, without contacting a provider or starting a VM.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let output = super::SHELL.with(|shell| {
+        pty.command(r#"exec "$LM_BIN" -m openai/test -L "$PORT" >answer"#)
+            .env("LM_SHELL_ID", &shell.id)
+            .env("NEXT", &next)
+            .env("PORT", listener.local_addr().unwrap().port().to_string())
+            .env("EDITOR", "sh './switch editor'")
+            .output()
+            .unwrap()
+    });
+    let tty = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{tty}");
+    assert!(tty.contains("publish TCP port"), "{tty}");
+    assert!(pty.read("answer").is_empty());
+    assert_eq!(fs::read_to_string(log).unwrap(), original);
+    assert!(
+        pty.read(&format!(".lm/sessions/{next}/log.jsonl"))
+            .contains("reselected prompt")
+    );
+    super::assert_selected(root, &next);
 }
 
 #[test]
@@ -113,10 +349,16 @@ fn editor_owns_tty_and_validates_replacement_before_starting_a_turn() {
     for (args, action, diagnostic, expected_seed) in [
         ("", "blank", "empty prompt", "---\n"),
         (
-            "-a ignored.pdf -w -e high",
+            "--new -a ignored.pdf -w -e high",
             "blank",
             "empty prompt",
             "effort: high\nwrite: true\n---\n",
+        ),
+        (
+            "--detached -a ignored.pdf",
+            "blank",
+            "empty prompt",
+            "---\n",
         ),
         (
             "-i 'literal seed'",
@@ -131,7 +373,7 @@ fn editor_owns_tty_and_validates_replacement_before_starting_a_turn() {
             "---\nImplement the plan\n",
         ),
         ("", "select", "template \"missing\" not found", "---\n"),
-        ("--new", "fail", "editor exited", "---\n"),
+        ("", "fail", "editor exited with status 7", "---\n"),
         ("", "fifo", "saved draft is not a regular file", "---\n"),
     ] {
         pty.assert_draft_exit(args, action, 1, diagnostic);
@@ -270,12 +512,12 @@ fn draft_tmpdir_must_be_outside_the_enclosing_workspace() {
     let Some(pty) = Pty::new() else { return };
     let nested = pty.root().join("src");
     fs::create_dir(&nested).unwrap();
-    fs::create_dir(pty.root().join(".lm")).unwrap();
+    fs::create_dir_all(pty.root().join(".lm/sessions")).unwrap();
     let outside = tempfile::tempdir_in("/tmp").unwrap();
     let link = outside.path().join("linked-tmp");
     std::os::unix::fs::symlink(pty.root(), &link).unwrap();
     let output = pty
-        .command(r#"exec "$LM_BIN" -i seed"#)
+        .command(r#"exec "$LM_BIN" --new -i seed"#)
         .current_dir(nested)
         .env("TMPDIR", link)
         .env("EDITOR", "false")
@@ -289,15 +531,14 @@ fn draft_tmpdir_must_be_outside_the_enclosing_workspace() {
 #[test]
 fn sigterm_returns_to_its_normal_disposition_after_draft_cleanup() {
     let Some(pty) = Pty::new() else { return };
-    // Hold the session lock so we can signal an edited invocation strictly
-    // after draft cleanup and before any sandbox or provider is needed.
+    // Hold the project lock to signal lm after draft cleanup but before session creation.
     fs::create_dir_all(pty.root().join(".lm/sessions")).unwrap();
     let lock = fs::File::create(pty.root().join(".lm/.lock")).unwrap();
     lock.lock().unwrap();
     let output = pty
         .command(
             r#"
-        env --default-signal=TERM "$LM_BIN" -i -m openai/test seed </dev/null & p=$!
+        env --default-signal=TERM "$LM_BIN" --new -i -m openai/test seed </dev/null & p=$!
         until ls -l /proc/$p/fd | grep -q '/.lm/.lock$'; do kill -0 "$p" || exit 1; sleep 0.01; done
         kill -TERM "$p"; wait "$p"
     "#,

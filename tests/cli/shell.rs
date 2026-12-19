@@ -228,7 +228,7 @@ fn bash_selects_only_after_preflight_and_before_sandbox_failure() {
 }
 
 #[test]
-fn concurrent_bash_shells_and_unwrapped_calls_get_independent_sessions() {
+fn explicit_new_sessions_are_independent_across_bash_shells_and_unwrapped_calls() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let workspace = temp.path();
     let init = lm(workspace, workspace).arg("init").output().unwrap();
@@ -243,7 +243,7 @@ fn concurrent_bash_shells_and_unwrapped_calls_get_independent_sessions() {
         set -eu
         source ./lm.bash
         status=0
-        lm -m openai/test -L "$PORT" "$PROMPT" || status=$?
+        lm --new -m openai/test -L "$PORT" "$PROMPT" || status=$?
         [[ $status == 1 ]]
         printf '%s\n' "$_lm_shell_id"
         "#,
@@ -275,7 +275,7 @@ fn concurrent_bash_shells_and_unwrapped_calls_get_independent_sessions() {
     assert_ne!(identities[0], identities[1]);
     for prompt in ["unwrapped A", "unwrapped B"] {
         let output = lm(workspace, workspace)
-            .args(["-m", "openai/test", "-L", &port, prompt])
+            .args(["--new", "-m", "openai/test", "-L", &port, prompt])
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(1));
