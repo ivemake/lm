@@ -14,8 +14,8 @@ lm-state = { path = "crates/lm-state" }
 lm-runtime = { path = "crates/lm-runtime" }
 lm-terminal = { path = "crates/lm-terminal" }
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
-blake3 = "1.8.8"
-chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+blake3 = "1.8.9"
+chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 clap = { version = "4.6.10", features = ["derive"] }
 crossterm = { version = "0.29.0", default-features = false }
 futures = { version = "0.3.34", default-features = false, features = ["std"] }
@@ -24,19 +24,19 @@ microsandbox = { version = "=0.8.3", default-features = false, features = ["loca
 pulldown-cmark = { version = "0.13.6", default-features = false }
 regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "form"] }
-rig = { package = "rig-core", version = "=0.47.1", default-features = false }
-rig-agent = { version = "=0.47.1", default-features = false }
-serde = { version = "1.0.229", features = ["derive"] }
+rig = { package = "rig-core", version = "=0.47.2", default-features = false }
+rig-agent = { version = "=0.47.2", default-features = false }
+serde = { version = "1.0.230", features = ["derive"] }
 serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize"] }
 rustix = { version = "1.1.6", features = ["fs"] }
-serde_json = "1.0.154"
-similar = "3.2.1"
+serde_json = "1.0.157"
+similar = "3.3.0"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["net", "fs", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1.54.2", features = ["net", "fs", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 toml = "1.2.3"
-unicode-segmentation = "1.13.3"
+unicode-segmentation = "1.14.0"
 unicode-width = "0.2.3"
 uuid = { version = "1.29.3", features = ["v4"] }
 assert_cmd = "2.2.2"
@@ -63,6 +63,7 @@ serde.workspace = true
 serde-saphyr.workspace = true
 serde_json.workspace = true
 shlex = "2.0.1"
+# Stay on the same release line as Microsandbox; 0.32 does not change the signal APIs we use.
 nix = { version = "0.31.4", features = ["signal"] }
 rustix = { workspace = true, features = ["termios"] }
 

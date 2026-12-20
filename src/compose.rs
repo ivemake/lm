@@ -381,6 +381,13 @@ mod tests {
     }
 
     #[test]
+    fn quoted_boolean_in_an_editor_draft_is_accepted() {
+        let (settings, body) = parse("---\nwrite: 'true'\n---\nbody").unwrap();
+        assert!(settings.write);
+        assert_eq!(body, "body");
+    }
+
+    #[test]
     fn invalid_headers_are_not_sent_as_prompt_text() {
         for header in [
             "---",

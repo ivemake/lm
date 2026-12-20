@@ -113,6 +113,12 @@ fn manifest_discovery_counts_non_dot_entries_including_the_manifest() {
 }
 
 #[test]
+fn explicit_string_tag_preserves_numeric_skill_description() {
+    let manifest = "---\nname: demo\ndescription: !str 123\n---\nInstructions\n";
+    assert_eq!(parse(manifest, "demo").unwrap(), "123");
+}
+
+#[test]
 fn malformed_metadata_is_an_error() {
     for name in ["", "-x", "x-", "x--x", "A", "a/b", &"z".repeat(65)] {
         assert!(!valid_name(name));

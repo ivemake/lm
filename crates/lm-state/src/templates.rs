@@ -341,6 +341,13 @@ mod tests {
         assert!(parse("---\ndescription: Unclosed").is_err());
     }
 
+    #[test]
+    fn explicit_string_tag_preserves_scalar_description() {
+        let (metadata, body) = parse("---\ndescription: !str true\n---\nbody").unwrap();
+        assert_eq!(metadata.description, "true");
+        assert_eq!(body, "body");
+    }
+
     #[tokio::test]
     async fn listing_and_resolution_reject_the_same_invalid_winner() {
         let temp = tempfile::tempdir().unwrap();
