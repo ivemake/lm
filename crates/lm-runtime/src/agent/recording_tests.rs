@@ -46,6 +46,7 @@ async fn wal_intent_failure_prevents_tool_side_effects() {
         None,
         InvocationPrompt {
             cache_key: session.id.clone(),
+            budget: ContextBudget::for_test(None),
             history,
             project: None,
             skill_catalog: None,
@@ -99,6 +100,7 @@ async fn wal_preserves_canonical_media_and_tool_batch_messages() {
         None,
         InvocationPrompt {
             cache_key: session.id.clone(),
+            budget: ContextBudget::for_test(None),
             history,
             project: None,
             skill_catalog: None,
@@ -170,6 +172,7 @@ async fn rejected_input_stays_in_the_log_but_not_in_the_next_model_request() {
         None,
         InvocationPrompt {
             cache_key: session.id.clone(),
+            budget: ContextBudget::for_test(None),
             history,
             project: None,
             skill_catalog: None,
@@ -222,6 +225,7 @@ async fn rejected_input_stays_in_the_log_but_not_in_the_next_model_request() {
         None,
         InvocationPrompt {
             cache_key: session.id.clone(),
+            budget: ContextBudget::for_test(None),
             history,
             project: None,
             skill_catalog: None,
@@ -276,6 +280,7 @@ async fn rejected_tool_result_stays_in_the_log_but_not_in_the_next_model_request
         None,
         InvocationPrompt {
             cache_key: session.id.clone(),
+            budget: ContextBudget::for_test(None),
             history,
             project: None,
             skill_catalog: None,
@@ -347,6 +352,7 @@ async fn rejected_tool_result_stays_in_the_log_but_not_in_the_next_model_request
         None,
         InvocationPrompt {
             cache_key: session.id.clone(),
+            budget: ContextBudget::for_test(None),
             history,
             project: None,
             skill_catalog: None,
@@ -361,6 +367,68 @@ async fn rejected_tool_result_stays_in_the_log_but_not_in_the_next_model_request
     let sent = serde_json::to_string(&model.requests()[0].chat_history).unwrap();
     assert!(sent.contains("previously accepted result") && sent.contains("2 tools succeeded"));
     assert!(!sent.contains("image-call") && !sent.contains(PIXEL));
+}
+
+#[tokio::test]
+async fn tool_result_over_budget_is_recorded_but_not_sent_or_replayed() {
+    use lm_state::session::{InvocationEnd, ToolOutcome};
+
+    let workspace = tempfile::tempdir_in("/tmp").unwrap();
+    let root = workspace.path();
+    let large_result = "private file contents\n".repeat(1_500);
+    std::fs::write(root.join("note.txt"), &large_result).unwrap();
+    let (session, writer, history) = start_recording(root, "Inspect note.txt").await;
+    let recording = Recording::new(writer, history.len());
+    let model = MockCompletionModel::from_stream_turns([vec![
+        MockStreamEvent::tool_call("read-call", "read", serde_json::json!({"path":"note.txt"})),
+        MockStreamEvent::final_response_with_total_tokens(0),
+    ]]);
+    let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let result = run_with_model(
+        model.clone(),
+        SandboxTurn::for_test(root),
+        None,
+        InvocationPrompt {
+            cache_key: session.id.clone(),
+            budget: ContextBudget::for_test(NonZeroU32::new(4_000)),
+            history,
+            project: None,
+            skill_catalog: None,
+            user: "Inspect note.txt",
+            attachments: &[],
+            recording: Some(recording.clone()),
+        },
+        EventSink::new(sender),
+    )
+    .await;
+    let error = result.as_ref().unwrap_err().to_string();
+    assert!(error.contains("configured input limit 4000"), "{error}");
+    assert!(!error.contains("private file contents"));
+    assert_eq!(model.request_count(), 1);
+    assert!(
+        !std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| matches!(event, ProgressEvent::LlmRequestRetry { .. }))
+    );
+    recording.finish(&result).unwrap();
+    drop(recording);
+
+    let guard = session.lock_shared(&Cancellation::new()).await.unwrap();
+    let log = guard.load().unwrap();
+    let failed = &log.invocations[0];
+    assert!(matches!(
+        failed.end,
+        Some(InvocationEnd::Failed {
+            accepted_checkpoints: 0,
+            ..
+        })
+    ));
+    assert_eq!(
+        failed.tools().collect::<Vec<_>>(),
+        [("read", Some(ToolOutcome::Success))]
+    );
+    let replay = serde_json::to_string(&guard.history().unwrap()).unwrap();
+    assert!(replay.contains("Previous invocation 1 was failed"));
+    assert!(!replay.contains("private file contents"));
 }
 
 async fn cancelled_edit_is_remembered(workspace: &Path, sandbox: SandboxTurn) {
@@ -405,6 +473,7 @@ async fn cancelled_edit_is_remembered(workspace: &Path, sandbox: SandboxTurn) {
                 None,
                 InvocationPrompt {
                     cache_key: session.id.clone(),
+                    budget: ContextBudget::for_test(None),
                     history,
                     project: None,
                     skill_catalog: None,
@@ -443,6 +512,7 @@ async fn cancelled_edit_is_remembered(workspace: &Path, sandbox: SandboxTurn) {
         None,
         InvocationPrompt {
             cache_key: session.id.clone(),
+            budget: ContextBudget::for_test(None),
             history,
             project: None,
             skill_catalog: None,

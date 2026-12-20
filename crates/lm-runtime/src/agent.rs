@@ -1,5 +1,6 @@
 use std::{
     future::Future,
+    num::NonZeroU32,
     path::{Path, PathBuf},
 };
 
@@ -28,6 +29,7 @@ use lm_state::{
 };
 
 use crate::{
+    budget::ContextBudget,
     model,
     progress::{ProgressCalls, ProgressHook},
     recording::Recording,
@@ -81,6 +83,7 @@ fn project_preamble(mut text: String, has_instructions: bool) -> String {
 
 pub struct AgentRequest<'a> {
     pub model: &'a ModelSelection,
+    pub max_input_tokens: Option<NonZeroU32>,
     pub workspace_root: &'a Path,
     pub cwd: &'a Path,
     pub sandbox: &'a EffectiveSandboxConfig,
@@ -116,6 +119,7 @@ fn invocation_cache_key(session: Option<&InvocationSession>) -> String {
 
 struct InvocationPrompt<'a> {
     cache_key: String,
+    budget: ContextBudget,
     history: Vec<Message>,
     project: Option<&'a str>,
     skill_catalog: Option<&'a str>,
@@ -174,12 +178,18 @@ pub async fn run(mut request: AgentRequest<'_>) -> Result<AgentOutcome> {
             let recording = recording.clone();
             async move {
                 let model = model::connect(request.model).await?;
+                let budget = ContextBudget::new(
+                    request.model.as_str(),
+                    model.spec(),
+                    request.max_input_tokens,
+                );
                 run_with_model(
                     model,
                     sandbox,
                     request.effort,
                     InvocationPrompt {
                         cache_key,
+                        budget,
                         history: request.history,
                         project: request.project_prompt,
                         skill_catalog: catalog.as_deref(),
@@ -254,6 +264,7 @@ async fn run_with_model(
 ) -> Result<AgentOutcome> {
     let InvocationPrompt {
         cache_key,
+        budget,
         history,
         project: project_prompt,
         skill_catalog,
@@ -267,7 +278,7 @@ async fn run_with_model(
     handlers
         .register(
             model_key.clone(),
-            crate::retry::RetryingModel::new(model, events.clone(), progress_calls.clone()),
+            crate::retry::RetryingModel::new(model, budget, events.clone(), progress_calls.clone()),
         )
         .map_err(|error| Error::Agent(format!("register completion model: {error}")))?;
     let tool_server = ToolServer::new().run();
@@ -468,6 +479,7 @@ mod tests {
                     expected.effort,
                     InvocationPrompt {
                         cache_key: session.id.clone(),
+                        budget: ContextBudget::for_test(None),
                         history,
                         project: Some("Follow the repository rules."),
                         skill_catalog: None,
@@ -616,6 +628,7 @@ mod tests {
             None,
             InvocationPrompt {
                 cache_key: invocation_cache_key(None),
+                budget: ContextBudget::for_test(None),
                 history: vec![],
                 project: Some("PROJECT_MARKER"),
                 skill_catalog: Some(&catalog),
@@ -642,6 +655,92 @@ mod tests {
         assert!(!saved.contains("/skills/demo/SKILL.md") && !saved.contains("PROJECT_MARKER"));
     }
 
+    #[tokio::test]
+    async fn oversized_initial_request_never_reaches_provider() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let model = MockCompletionModel::from_stream_turns([vec![
+            MockStreamEvent::text("unexpected response"),
+            MockStreamEvent::final_response_with_total_tokens(0),
+        ]]);
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let project = "project-instructions".repeat(2_000);
+        let error = run_with_model(
+            model.clone(),
+            SandboxTurn::for_test(temp.path()),
+            None,
+            InvocationPrompt {
+                cache_key: invocation_cache_key(None),
+                budget: ContextBudget::for_test(NonZeroU32::new(4_000)),
+                history: Vec::new(),
+                project: Some(&project),
+                skill_catalog: None,
+                user: "hello",
+                attachments: &[],
+                recording: None,
+            },
+            EventSink::new(sender),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("context budget exceeded for mock/test"),
+            "{error}"
+        );
+        assert!(error.contains("configured input limit 4000"), "{error}");
+        assert!(!error.contains("project-instructions"));
+        assert_eq!(model.request_count(), 0);
+        assert!(
+            !std::iter::from_fn(|| events.try_recv().ok())
+                .any(|event| matches!(event, ProgressEvent::LlmRequestRetry { .. }))
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_overflow_is_actionable_without_printing_its_body() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let response = rig::ProviderResponseError::new(
+            reqwest::StatusCode::BAD_REQUEST,
+            "maximum context length exceeded: private provider echo",
+        );
+        let model = MockCompletionModel::from_stream_turns([vec![MockStreamEvent::Error(
+            MockError::ProviderResponse(response),
+        )]]);
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let error = run_with_model(
+            model.clone(),
+            SandboxTurn::for_test(temp.path()),
+            None,
+            InvocationPrompt {
+                cache_key: invocation_cache_key(None),
+                budget: ContextBudget::for_test(None),
+                history: Vec::new(),
+                project: None,
+                skill_catalog: None,
+                user: "hello",
+                attachments: &[],
+                recording: None,
+            },
+            EventSink::new(sender),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains(
+                "provider for mock/test reported that the request exceeds its context limit"
+            ),
+            "{error}"
+        );
+        assert!(error.contains("set a lower max_input_tokens"), "{error}");
+        assert!(!error.contains("private provider echo"));
+        assert_eq!(model.request_count(), 1);
+        assert!(
+            !std::iter::from_fn(|| events.try_recv().ok())
+                .any(|event| matches!(event, ProgressEvent::LlmRequestRetry { .. }))
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn permanent_model_errors_are_not_retried() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
@@ -664,6 +763,7 @@ mod tests {
                 Some(ReasoningEffort::Xhigh),
                 InvocationPrompt {
                     cache_key: invocation_cache_key(None),
+                    budget: ContextBudget::for_test(None),
                     history: Vec::new(),
                     project: None,
                     skill_catalog: None,
@@ -730,6 +830,7 @@ mod tests {
             None,
             InvocationPrompt {
                 cache_key: invocation_cache_key(None),
+                budget: ContextBudget::for_test(None),
                 history: Vec::new(),
                 project: None,
                 skill_catalog: None,
@@ -787,6 +888,7 @@ mod tests {
             None,
             InvocationPrompt {
                 cache_key: invocation_cache_key(None),
+                budget: ContextBudget::for_test(None),
                 history: Vec::new(),
                 project: None,
                 skill_catalog: None,
@@ -844,6 +946,7 @@ mod tests {
             None,
             InvocationPrompt {
                 cache_key: invocation_cache_key(None),
+                budget: ContextBudget::for_test(None),
                 history: Vec::new(),
                 project: None,
                 skill_catalog: None,
@@ -884,6 +987,7 @@ mod tests {
             None,
             InvocationPrompt {
                 cache_key: invocation_cache_key(None),
+                budget: ContextBudget::for_test(None),
                 history: Vec::new(),
                 project: None,
                 skill_catalog: None,
