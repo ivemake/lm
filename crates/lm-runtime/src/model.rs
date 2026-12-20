@@ -133,6 +133,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn codex_metadata_uses_the_subscription_catalog() {
+        let client = codex_config(crate::oauth::CodexAccess {
+            access_token: "test-token".into(),
+            account_id: None,
+        })
+        .client();
+        let model = client.completion(chatgpt::DEFAULT_MODEL).erase();
+        let spec = model.spec().expect("listed ChatGPT model");
+        assert_eq!(spec.provider.vendor(), "chatgpt");
+        assert!(spec.context_window.is_some());
+        // The API catalog has an entry, but the subscription catalog doesn't.
+        assert!(client.completion("gpt-5.3-codex").erase().spec().is_none());
+    }
+
     #[tokio::test]
     async fn env_connection_fixture() {
         // Use a subprocess so provider environment settings never leak between tests.

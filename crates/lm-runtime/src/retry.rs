@@ -1,7 +1,7 @@
 //! Request-scoped retries. Failed streams are never exposed to the agent runner.
 use std::time::Duration;
 
-use crate::progress::ProgressCalls;
+use crate::{budget::ContextBudget, progress::ProgressCalls};
 use futures::StreamExt;
 use lm_core::{EventSink, ProgressEvent, ToolCallUpdate};
 use rig::{
@@ -19,6 +19,7 @@ use rig::{
 /// can never enter history or execute.
 pub(crate) struct RetryingModel {
     inner: ErasedHandler,
+    budget: ContextBudget,
     events: EventSink,
     calls: ProgressCalls,
 }
@@ -26,11 +27,13 @@ pub(crate) struct RetryingModel {
 impl RetryingModel {
     pub(crate) fn new(
         model: impl Into<DynModel<Completion>>,
+        budget: ContextBudget,
         events: EventSink,
         calls: ProgressCalls,
     ) -> Self {
         Self {
             inner: ErasedHandler::new(ModelAdapter::new("default", model)),
+            budget,
             events,
             calls,
         }
@@ -131,6 +134,12 @@ impl Serve for RetryingModel {
     }
 
     async fn serve(&self, kind: EffectKind, dispatch: Dispatch) -> Reply {
+        if let EffectKind::Completion { request, .. } = &kind
+            && let Some(error) = self.budget.rejection(request)
+        {
+            return Reply::Outcome(Err(error));
+        }
+
         let mut backoff = Backoff::default();
         if !dispatch.is_stream() {
             loop {
@@ -142,6 +151,9 @@ impl Serve for RetryingModel {
                     .await;
                 match reply {
                     Ok(answer) => return Reply::Outcome(Ok(answer)),
+                    Err(error) if error.is_context_overflow() => {
+                        return Reply::Outcome(Err(self.budget.provider_overflow(&error)));
+                    }
                     Err(error) if error.is_retryable() => backoff.wait(&self.events, &error).await,
                     Err(error) => return Reply::Outcome(Err(error)),
                 }
@@ -174,6 +186,9 @@ impl Serve for RetryingModel {
                 return Reply::Stream(Box::pin(futures::stream::iter(items)));
             }
             let error = failure.unwrap_or_else(stream_truncated);
+            if error.is_context_overflow() {
+                return Reply::Outcome(Err(self.budget.provider_overflow(&error)));
+            }
             if error.is_retryable() {
                 backoff.wait(&self.events, &error).await;
             } else {
@@ -192,6 +207,40 @@ mod tests {
 
     fn http_error(status: reqwest::StatusCode) -> ProviderError {
         ProviderError::from_http_response(status, "test provider response")
+    }
+
+    #[tokio::test]
+    async fn oversized_unary_request_never_reaches_provider() {
+        use rig::{
+            completion::CompletionRequest,
+            effect::EffectId,
+            test_utils::{MockCompletionModel, MockTurn},
+        };
+        use std::{num::NonZeroU32, sync::Arc};
+
+        let model = MockCompletionModel::from_turns([MockTurn::request_error("unexpected call")]);
+        let (sender, _) = tokio::sync::mpsc::unbounded_channel();
+        let handler = RetryingModel::new(
+            model.clone(),
+            ContextBudget::for_test(NonZeroU32::new(1)),
+            EventSink::new(sender),
+            ProgressCalls::default(),
+        );
+        let outcome = handler
+            .serve(
+                EffectKind::Completion {
+                    request: Arc::new(CompletionRequest::new("hello")),
+                    stream: false,
+                },
+                Dispatch::new(EffectId::from_raw(1), false),
+            )
+            .await
+            .into_outcome()
+            .await;
+        let error = outcome.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Request);
+        assert!(error.message.contains("context budget exceeded"));
+        assert_eq!(model.request_count(), 0);
     }
 
     #[test]

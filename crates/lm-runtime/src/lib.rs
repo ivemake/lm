@@ -1,4 +1,5 @@
 mod agent;
+mod budget;
 mod model;
 mod oauth;
 mod progress;
