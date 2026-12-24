@@ -1,3 +1,4 @@
+mod line_editor;
 mod output;
 mod ui;
 mod ui_driver;
@@ -16,6 +17,7 @@ mod event {
 }
 
 pub use output::{CommandOutput, SavedReply, SavedTurn};
+pub use ui_driver::selector::{SessionRow, require_session_terminal, select_session};
 pub use ui_driver::{ScreenMode, drive};
 pub use ui_layout::sanitize;
-pub use ui_text::display_width;
+pub use ui_text::{clip_to_width, display_width};

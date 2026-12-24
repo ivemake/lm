@@ -2748,7 +2748,6 @@ dependencies = [
  "shlex",
  "tempfile",
  "tokio",
- "unicode-width",
  "uuid",
 ]
 

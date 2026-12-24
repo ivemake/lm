@@ -41,17 +41,25 @@ async fn dispatch(cli: cli::Cli) -> Result<()> {
             }),
         };
     }
-    let mut interrupt = signal(SignalKind::interrupt())
-        .map_err(|e| Error::Message(format!("listen for interrupt: {e}")))?;
     let cancellation = Cancellation::new();
-    let token = cancellation.clone();
-    let listener = tokio::spawn(async move {
-        interrupt.recv().await;
-        token.cancel();
-    });
-    let result = execute(cli, cancellation).await;
-    listener.abort();
-    result
+    let mut listeners = tokio::task::JoinSet::new();
+    let mut listen = |kind, name| -> Result<()> {
+        let mut events =
+            signal(kind).map_err(|e| Error::Message(format!("listen for {name}: {e}")))?;
+        let token = cancellation.clone();
+        listeners.spawn(async move {
+            events.recv().await;
+            token.cancel();
+        });
+        Ok(())
+    };
+    listen(SignalKind::interrupt(), "interrupt")?;
+    // Let the selector restore the terminal before exiting. Other commands
+    // retain their own SIGTERM handling.
+    if matches!(cli.command, Some(Command::Switch { session_id: None })) {
+        listen(SignalKind::terminate(), "termination")?;
+    }
+    execute(cli, cancellation).await
 }
 
 fn write_data(text: &str) -> Result<()> {

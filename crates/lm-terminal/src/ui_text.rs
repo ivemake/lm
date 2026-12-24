@@ -1,19 +1,14 @@
-use unicode_width::UnicodeWidthChar;
-
-/// Width of one character in terminal cells. Non-printing characters occupy
-/// no cells; callers sanitize controls separately when needed.
-pub(crate) fn character_width(character: char) -> usize {
-    character.width().unwrap_or(0)
-}
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 pub fn display_width(value: &str) -> usize {
-    value.chars().map(character_width).sum()
+    value.width()
 }
 
 /// Take the prefix that fits, deducting its width from the row's cell budget.
-pub(crate) fn clip_to_width<'a>(text: &'a str, remaining: &mut usize) -> &'a str {
-    for (index, character) in text.char_indices() {
-        let cells = character_width(character);
+pub fn clip_to_width<'a>(text: &'a str, remaining: &mut usize) -> &'a str {
+    for (index, cluster) in text.grapheme_indices(true) {
+        let cells = display_width(cluster);
         if cells > *remaining {
             return &text[..index];
         }
@@ -25,6 +20,17 @@ pub(crate) fn clip_to_width<'a>(text: &'a str, remaining: &mut usize) -> &'a str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn emoji_are_measured_and_clipped_as_whole_graphemes() {
+        assert_eq!(display_width("👩‍💻"), 2);
+        let mut remaining = 3;
+        assert_eq!(clip_to_width("a👩‍💻b", &mut remaining), "a👩‍💻");
+        assert_eq!(remaining, 0);
+        let mut remaining = 1;
+        assert_eq!(clip_to_width("❤️", &mut remaining), "");
+        assert_eq!(remaining, 1);
+    }
 
     #[test]
     fn terminal_width_handles_wide_and_combining_characters() {

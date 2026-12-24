@@ -22,7 +22,7 @@ use lm_core::{
 use crate::{
     context::Context,
     history::EncodedMessage,
-    private_fs::{LockMode, lock_file},
+    private_fs::{LockMode, lock_file, try_lock_file},
 };
 
 pub const MAX_READ_IMAGE_BYTES: usize = 10 * 1024 * 1024;
@@ -708,10 +708,22 @@ fn timestamp(value: &str, path: &Path) -> Result<chrono::DateTime<Utc>> {
 pub struct SessionListing {
     pub summaries: Vec<SessionSummary>,
     pub skipped_invalid: usize,
+    pub skipped_busy: usize,
+}
+
+/// Whether to wait for a writer when reading a session summary.
+#[derive(Clone, Copy)]
+pub enum LockPolicy {
+    Wait,
+    NoWait,
 }
 
 /// Read summaries without retaining entire histories or holding multiple session locks.
-pub async fn list(context: &Context, cancellation: &Cancellation) -> Result<SessionListing> {
+pub async fn list(
+    context: &Context,
+    policy: LockPolicy,
+    cancellation: &Cancellation,
+) -> Result<SessionListing> {
     validate_store(context)?;
     // Creation publishes a complete UUID directory by rename. Ignore staging names
     // rather than blocking new conversations while waiting on individual writers.
@@ -719,6 +731,7 @@ pub async fn list(context: &Context, cancellation: &Cancellation) -> Result<Sess
         .map_err(|error| Error::io("read", context.sessions_dir(), error))?;
     let mut summaries = Vec::new();
     let mut skipped_invalid = 0;
+    let mut skipped_busy = 0;
     for entry in entries {
         if cancellation.is_cancelled() {
             return Err(Error::Interrupted);
@@ -730,9 +743,9 @@ pub async fn list(context: &Context, cancellation: &Cancellation) -> Result<Sess
             continue;
         }
         let session = session_by_id(context, id)?;
-        let guard = session.lock_shared(cancellation).await?;
-        match wal::summary(&guard.0.session) {
-            Ok(summary) => summaries.push(summary),
+        match session.summary(policy, cancellation).await {
+            Ok(Some(summary)) => summaries.push(summary),
+            Ok(None) => skipped_busy += 1,
             Err(Error::UnsupportedSessionFormat { .. }) => skipped_invalid += 1,
             Err(error) => return Err(error),
         }
@@ -746,14 +759,23 @@ pub async fn list(context: &Context, cancellation: &Cancellation) -> Result<Sess
     Ok(SessionListing {
         summaries,
         skipped_invalid,
+        skipped_busy,
     })
 }
 
 /// Check that a session can be selected without rewriting its log or ordering.
-pub async fn inspect(context: &Context, id: Uuid, cancellation: &Cancellation) -> Result<Session> {
+pub async fn inspect(
+    context: &Context,
+    id: Uuid,
+    policy: LockPolicy,
+    cancellation: &Cancellation,
+) -> Result<Session> {
     let session = open(context, id)?;
-    let guard = session.lock_shared(cancellation).await?;
-    wal::summary(&guard.0.session)?;
+    if session.summary(policy, cancellation).await?.is_none() {
+        return Err(Error::Message(format!(
+            "session {id} is busy. Try again when it finishes."
+        )));
+    }
     if cancellation.is_cancelled() {
         return Err(Error::Interrupted);
     }
@@ -849,6 +871,21 @@ async fn lock_session_dir(dir: &Path, mode: LockMode, cancellation: &Cancellatio
 }
 
 impl Session {
+    /// NoWait returns None when a writer holds the session lock.
+    async fn summary(
+        &self,
+        policy: LockPolicy,
+        cancellation: &Cancellation,
+    ) -> Result<Option<SessionSummary>> {
+        let guard = match policy {
+            LockPolicy::Wait => Some(self.lock_shared(cancellation).await?),
+            LockPolicy::NoWait => self.try_lock_shared()?,
+        };
+        guard
+            .map(|guard| wal::summary(&guard.0.session))
+            .transpose()
+    }
+
     /// Check log access and validate the immutable header without locking or replaying the log.
     pub fn check_log_header(&self, append: bool) -> Result<()> {
         wal::check_log_header(self, append)
@@ -862,10 +899,20 @@ impl Session {
     }
 
     pub async fn lock_shared(&self, cancellation: &Cancellation) -> Result<SessionReadGuard> {
-        Ok(SessionReadGuard(SessionGuard {
+        let lock = lock_session_dir(&self.dir, LockMode::Shared, cancellation).await?;
+        Ok(self.read_guard(lock))
+    }
+
+    fn try_lock_shared(&self) -> Result<Option<SessionReadGuard>> {
+        let lock = try_lock_file(&self.dir.join(".lock"), LockMode::Shared)?;
+        Ok(lock.map(|lock| self.read_guard(lock)))
+    }
+
+    fn read_guard(&self, lock: File) -> SessionReadGuard {
+        SessionReadGuard(SessionGuard {
             session: self.clone(),
-            _lock: lock_session_dir(&self.dir, LockMode::Shared, cancellation).await?,
-        }))
+            _lock: lock,
+        })
     }
 }
 

@@ -1,3 +1,5 @@
+pub(crate) mod selector;
+
 use std::{
     future::Future,
     io::{self, IsTerminal, Write},
@@ -6,9 +8,12 @@ use std::{
 };
 
 use crossterm::{
-    event::{DisableMouseCapture, EnableMouseCapture, Event, poll, read},
+    event::{
+        DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, poll, read,
+    },
     execute,
-    terminal::{disable_raw_mode, enable_raw_mode},
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use futures::{Stream, StreamExt};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -29,39 +34,53 @@ pub enum ScreenMode {
     Alternate,
 }
 
+#[derive(Clone, Copy)]
+enum InputMode {
+    Mouse,
+    Selector,
+}
+
 /// Input ownership is separate from rendering so raw mode can be released
 /// before the completed response is written to stdout. Drop handles every error
 /// path, including partial setup and unwinding.
 struct TerminalInput {
     raw: bool,
-    mouse: bool,
+    mode: Option<InputMode>,
 }
 
 impl TerminalInput {
-    fn start() -> io::Result<Self> {
+    fn start(mode: InputMode) -> io::Result<Self> {
         let mut guard = Self {
             raw: false,
-            mouse: false,
+            mode: None,
         };
         enable_raw_mode()?;
         guard.raw = true;
-        guard.mouse = true;
-        execute!(io::stderr(), EnableMouseCapture)?;
+        guard.mode = Some(mode);
+        match mode {
+            InputMode::Mouse => execute!(io::stderr(), EnableMouseCapture)?,
+            InputMode::Selector => {
+                execute!(io::stderr(), EnterAlternateScreen, EnableBracketedPaste)?
+            }
+        }
         Ok(guard)
     }
 
     fn restore(&mut self) -> io::Result<()> {
-        let mouse = if self.mouse {
-            execute!(io::stderr(), DisableMouseCapture).map(|()| self.mouse = false)
-        } else {
-            Ok(())
-        };
+        let mode = match self.mode {
+            Some(InputMode::Mouse) => execute!(io::stderr(), DisableMouseCapture),
+            Some(InputMode::Selector) => {
+                execute!(io::stderr(), DisableBracketedPaste, LeaveAlternateScreen)
+            }
+            None => Ok(()),
+        }
+        .map(|()| self.mode = None);
         let raw = if self.raw {
             disable_raw_mode().map(|()| self.raw = false)
         } else {
             Ok(())
         };
-        mouse.and(raw)
+        mode.and(raw)
     }
 }
 
@@ -133,7 +152,7 @@ where
     let interactive =
         screen_mode == ScreenMode::Alternate && stderr_is_tty && io::stdin().is_terminal();
     let (input, guard): (InputStream, _) = if interactive {
-        let guard = TerminalInput::start().map_err(input_error)?;
+        let guard = TerminalInput::start(InputMode::Mouse).map_err(input_error)?;
         ui.enable_scrollback(width, height);
         (terminal_events(), Some(guard))
     } else {

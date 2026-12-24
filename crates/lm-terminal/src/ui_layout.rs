@@ -2,7 +2,7 @@ use std::io::{self, Write};
 
 use crate::{
     event::{BashReport, BashStatus, EditSnapshot, Outcome},
-    ui_text::character_width,
+    ui_text::display_width,
 };
 use crossterm::{
     queue,
@@ -10,6 +10,7 @@ use crossterm::{
 };
 use serde_json::Value;
 use similar::{ChangeTag, TextDiff};
+use unicode_segmentation::UnicodeSegmentation;
 
 const PATH_FOREGROUND: Color = Color::Rgb {
     r: 80,
@@ -514,8 +515,8 @@ pub(crate) fn wrap_line(line: Line, width: usize) -> Vec<Line> {
     let mut used = 0;
     for source in line {
         let mut current = String::new();
-        for character in source.text.chars() {
-            if character == '\n' {
+        for cluster in source.text.graphemes(true) {
+            if cluster == "\n" {
                 if !current.is_empty() {
                     output
                         .last_mut()
@@ -526,7 +527,7 @@ pub(crate) fn wrap_line(line: Line, width: usize) -> Vec<Line> {
                 used = 0;
                 continue;
             }
-            let cells = character_width(character);
+            let cells = display_width(cluster);
             if used > 0 && used + cells > width {
                 used = 0;
                 if !current.is_empty() {
@@ -538,7 +539,7 @@ pub(crate) fn wrap_line(line: Line, width: usize) -> Vec<Line> {
                 output.push(Vec::new());
             }
             used += cells;
-            current.push(character);
+            current.push_str(cluster);
         }
         if !current.is_empty() {
             output

@@ -58,10 +58,8 @@ fn switch(cwd: &Path, id: &str) -> std::process::Output {
 #[track_caller]
 fn select(cwd: &Path, id: &str) {
     let output = switch(cwd, id);
-    assert!(
-        output.status.success() && output.stderr.is_empty(),
-        "{output:?}"
-    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stderr, format!("Switched to {id}\n").as_bytes());
 }
 
 #[track_caller]
@@ -1493,7 +1491,7 @@ fn sessions_sort_by_activity_and_switch_preserves_logs_and_order() {
 fn sessions_empty_missing_context_and_invalid_arguments() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let id = "00000000-0000-4000-8000-000000000001";
-    for args in [vec!["sessions"], vec!["switch", id]] {
+    for args in [vec!["sessions"], vec!["switch"], vec!["switch", id]] {
         let output = lm(temp.path(), temp.path()).args(args).output().unwrap();
         assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.is_empty());
@@ -1531,7 +1529,6 @@ fn sessions_empty_missing_context_and_invalid_arguments() {
         vec!["sessions", "--all", "--limit", "1"],
         vec!["sessions", "--new"],
         vec!["sessions", "extra"],
-        vec!["switch"],
         vec!["switch", "abc"],
         vec!["switch", "../outside"],
         vec!["switch", id, "extra"],
@@ -1540,6 +1537,30 @@ fn sessions_empty_missing_context_and_invalid_arguments() {
         let output = lm(temp.path(), temp.path()).args(&args).output().unwrap();
         assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
         assert!(output.stdout.is_empty());
+    }
+}
+
+#[test]
+fn interactive_switch_requires_integration_and_terminal() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let root = temp.path();
+    let id = seed_named_session(root, 1, "2026-01-01T00:00:00Z", None);
+    select(root, &id);
+    // Listing this entry would fail before the terminal diagnostic.
+    std::fs::create_dir(
+        root.join(".lm/sessions")
+            .join(uuid::Uuid::new_v4().to_string()),
+    )
+    .unwrap();
+    for (mut command, diagnostic) in [
+        (lm(root, root), "requires shell integration"),
+        (integrated_lm(root, root), "lm switch UUID"),
+    ] {
+        let output = command.arg("switch").output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(diagnostic));
+        assert_selected(root, &id);
     }
 }
 
@@ -1911,6 +1932,10 @@ fn templates_outside_a_context_lists_global_or_empty_without_creating_state() {
     assert!(output.stdout.is_empty());
     assert!(!temp.path().join(".lm").exists());
 }
+
+#[cfg(target_os = "linux")]
+#[path = "cli/pty.rs"]
+mod pty;
 
 #[cfg(target_os = "linux")]
 #[path = "cli/editor.rs"]

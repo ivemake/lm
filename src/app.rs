@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{io::Write as _, path::Path};
 
 use crate::cli::{AuthOperation, Command, ConfigOperation, PromptOptions};
 use lm_core::{
@@ -11,7 +11,7 @@ use lm_state::{
     context::{self, Context},
     history::Message,
     selection::{PendingSelection, SessionSelection},
-    session::{self, Event, PreparedAttachment, SessionWriteGuard},
+    session::{self, Event, LockPolicy, PreparedAttachment, SessionWriteGuard},
 };
 use lm_terminal::{CommandOutput, SavedReply, SavedTurn};
 
@@ -187,7 +187,17 @@ pub async fn execute_command(
             let shell = shell_selection(&context)?.ok_or_else(|| Error::Message(
                 "switching sessions requires shell integration (`lm shell init`); scripts can use `--session UUID`".into(),
             ))?;
-            shell.switch(session_id, cancellation).await?;
+            let switched = match session_id {
+                Some(id) => {
+                    shell.switch(id, LockPolicy::Wait, cancellation).await?;
+                    Some(id)
+                }
+                None => switch_interactive(&context, shell, events, cancellation).await?,
+            };
+            if let Some(id) = switched {
+                // The switch has already succeeded even if stderr is closed.
+                let _ = writeln!(std::io::stderr(), "Switched to {id}");
+            }
             Ok(String::new())
         }
         Command::Shell { .. } => {
@@ -309,6 +319,70 @@ async fn list_templates(
     Ok(output)
 }
 
+async fn switch_interactive(
+    context: &Context,
+    shell: SessionSelection<'_>,
+    events: &EventSink,
+    cancellation: &Cancellation,
+) -> Result<Option<uuid::Uuid>> {
+    lm_terminal::require_session_terminal()?;
+    let session::SessionListing {
+        summaries,
+        skipped_invalid,
+        skipped_busy,
+    } = session::list(context, LockPolicy::NoWait, cancellation).await?;
+    if summaries.is_empty() && skipped_busy > 0 {
+        warn_skipped_logs(events, skipped_invalid);
+        return Err(Error::Message(
+            "No sessions available. Try again when busy sessions finish.".into(),
+        ));
+    }
+
+    // A stale selection must not prevent switching to a valid session.
+    let current = shell.current().ok().flatten().map(|session| session.id);
+    let now = chrono::Utc::now();
+    let rows: Vec<_> = summaries
+        .into_iter()
+        .map(|summary| {
+            let (count, _, unit) = elapsed_units(summary.updated_at, now);
+            lm_terminal::SessionRow {
+                age: format!("{count}{unit} ago"),
+                current: current.as_deref() == Some(summary.id.as_str()),
+                id: summary.id,
+                prompt: summary
+                    .first_prompt
+                    .as_deref()
+                    .map(single_line_prompt)
+                    .unwrap_or_else(|| "(no invocations)".into()),
+            }
+        })
+        .collect();
+    let selection = lm_terminal::select_session(&rows, cancellation).await;
+
+    // Report skipped logs after the selector restores the primary screen.
+    warn_skipped_logs(events, skipped_invalid);
+    if skipped_busy > 0 {
+        events.emit(lm_core::ProgressEvent::Warning(format!(
+            "skipped busy sessions: {skipped_busy}"
+        )));
+    }
+    let Some(index) = selection? else {
+        return Ok(None);
+    };
+    let id = session::parse_id(&rows[index].id).map_err(|e| Error::Message(e.into()))?;
+    shell.switch(id, LockPolicy::NoWait, cancellation).await?;
+    Ok(Some(id))
+}
+
+fn warn_skipped_logs(events: &EventSink, skipped_invalid: usize) {
+    if skipped_invalid > 0 {
+        let noun = if skipped_invalid == 1 { "log" } else { "logs" };
+        events.emit(lm_core::ProgressEvent::Warning(format!(
+            "skipped {skipped_invalid} session {noun}: unsupported format"
+        )));
+    }
+}
+
 async fn sessions(
     cwd: &Path,
     all: bool,
@@ -320,15 +394,11 @@ async fn sessions(
     let session::SessionListing {
         summaries,
         skipped_invalid,
-    } = session::list(&context, cancellation).await?;
+        ..
+    } = session::list(&context, LockPolicy::Wait, cancellation).await?;
     // A stale or malformed selection must not prevent listing IDs for recovery.
     let current = selected(&context, None).ok().flatten().map(|s| s.id);
-    if skipped_invalid > 0 {
-        let noun = if skipped_invalid == 1 { "log" } else { "logs" };
-        events.emit(lm_core::ProgressEvent::Warning(format!(
-            "skipped {skipped_invalid} session {noun}: unsupported format"
-        )));
-    }
+    warn_skipped_logs(events, skipped_invalid);
     let total = summaries.len();
     if total == 0 {
         return Ok("No sessions found.\n".into());
@@ -369,21 +439,28 @@ fn relative_time(
     updated: chrono::DateTime<chrono::Utc>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> String {
+    let (count, unit, _) = elapsed_units(updated, now);
+    format!("{count} {unit}{} ago", if count == 1 { "" } else { "s" })
+}
+
+fn elapsed_units(
+    updated: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> (i64, &'static str, &'static str) {
     let seconds = now.signed_duration_since(updated).num_seconds().max(0);
-    let (size, unit) = [
-        (365 * 86400, "year"),
-        (30 * 86400, "month"),
-        (7 * 86400, "week"),
-        (86400, "day"),
-        (3600, "hour"),
-        (60, "minute"),
-        (1, "second"),
+    let (size, unit, short) = [
+        (365 * 86400, "year", "y"),
+        (30 * 86400, "month", "mo"),
+        (7 * 86400, "week", "w"),
+        (86400, "day", "d"),
+        (3600, "hour", "h"),
+        (60, "minute", "m"),
+        (1, "second", "s"),
     ]
     .into_iter()
-    .find(|(size, _)| seconds >= *size)
-    .unwrap_or((1, "second"));
-    let count = seconds / size;
-    format!("{count} {unit}{} ago", if count == 1 { "" } else { "s" })
+    .find(|(size, _, _)| seconds >= *size)
+    .unwrap_or((1, "second", "s"));
+    (seconds / size, unit, short)
 }
 
 async fn show(
@@ -573,30 +650,23 @@ fn format_events(turn: &session::Invocation, log_path: &Path) -> Result<String> 
     Ok(output)
 }
 
-fn history_excerpt(value: &str) -> String {
-    use unicode_width::UnicodeWidthChar;
-
+fn single_line_prompt(value: &str) -> String {
     let clean = lm_terminal::sanitize(value);
     let text = clean.split_whitespace().collect::<Vec<_>>().join(" ");
     if text.is_empty() {
         return "(empty)".into();
     }
+    text
+}
+
+fn history_excerpt(value: &str) -> String {
+    let text = single_line_prompt(value);
     if lm_terminal::display_width(&text) <= HISTORY_EXCERPT_WIDTH {
         return text;
     }
-    let mut excerpt = String::new();
-    let mut width = 0;
-    for character in text.chars() {
-        let character_width = character.width().unwrap_or(0);
-        if width + character_width > HISTORY_EXCERPT_WIDTH - 3 {
-            break;
-        }
-        excerpt.push(character);
-        width += character_width;
-    }
-    excerpt.truncate(excerpt.trim_end().len());
-    excerpt.push_str("...");
-    excerpt
+    let mut remaining = HISTORY_EXCERPT_WIDTH - 3;
+    let prefix = lm_terminal::clip_to_width(&text, &mut remaining);
+    format!("{}...", prefix.trim_end())
 }
 
 fn shell_id() -> Result<Option<uuid::Uuid>> {
@@ -1066,6 +1136,10 @@ mod tests {
         assert_eq!(
             history_excerpt(&"a".repeat(101)),
             format!("{}...", "a".repeat(97))
+        );
+        assert_eq!(
+            history_excerpt(&"👩‍💻".repeat(51)),
+            format!("{}...", "👩‍💻".repeat(48))
         );
         assert_eq!(history_excerpt(&"界".repeat(50)), "界".repeat(50));
         assert_eq!(

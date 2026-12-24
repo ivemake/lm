@@ -134,9 +134,9 @@ pub enum Command {
     },
     /// Select an existing session in the calling shell (requires shell integration).
     Switch {
-        /// Full session UUID from `lm sessions`.
+        /// Full session UUID from `lm sessions`. Omit to search interactively.
         #[arg(value_name = "SESSION_ID", value_parser = parse_session_id)]
-        session_id: uuid::Uuid,
+        session_id: Option<uuid::Uuid>,
     },
     /// Generate shell integration code or an identity.
     Shell {
@@ -325,7 +325,11 @@ mod tests {
         ));
         let id = "550e8400-e29b-41d4-a716-446655440000";
         assert!(matches!(parse(&["lm", "switch", id]).unwrap().command,
-            Some(super::Command::Switch { session_id }) if session_id == uuid::Uuid::parse_str(id).unwrap()));
+            Some(super::Command::Switch { session_id: Some(session_id) }) if session_id == uuid::Uuid::parse_str(id).unwrap()));
+        assert!(matches!(
+            parse(&["lm", "switch"]).unwrap().command,
+            Some(super::Command::Switch { session_id: None })
+        ));
         for name in ["sessions", "switch"] {
             let cli = parse(&["lm", "--", name]).unwrap();
             assert_eq!(cli.prompt.as_deref(), Some(name));

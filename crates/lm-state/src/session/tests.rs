@@ -545,7 +545,10 @@ async fn session_creation_does_not_replace_an_existing_path() {
     let session = create_locked(&context, id).unwrap();
     assert_eq!(session.dir, dir);
     assert_eq!(
-        inspect(&context, id, &cancellation).await.unwrap().id,
+        inspect(&context, id, LockPolicy::Wait, &cancellation)
+            .await
+            .unwrap()
+            .id,
         id.to_string()
     );
 }
@@ -558,7 +561,7 @@ async fn listing_waiting_on_a_writer_does_not_block_creation() {
     let cancel = Cancellation::new();
     let busy = create(&context, &cancel).await.unwrap();
     let held = busy.lock_exclusive(&cancel).await.unwrap();
-    let listing = list(&context, &cancel);
+    let listing = list(&context, LockPolicy::Wait, &cancel);
     tokio::pin!(listing);
     assert!(
         tokio::time::timeout(Duration::ZERO, &mut listing)
@@ -589,11 +592,16 @@ async fn listing_and_switching_cancel_while_waiting_for_session_lock() {
         });
         let result = tokio::time::timeout(std::time::Duration::from_secs(2), async {
             if switching {
-                inspect(&context, parse_id(&target.id).unwrap(), &waiting)
-                    .await
-                    .map(|_| ())
+                inspect(
+                    &context,
+                    parse_id(&target.id).unwrap(),
+                    LockPolicy::Wait,
+                    &waiting,
+                )
+                .await
+                .map(|_| ())
             } else {
-                list(&context, &waiting).await.map(|_| ())
+                list(&context, LockPolicy::Wait, &waiting).await.map(|_| ())
             }
         })
         .await

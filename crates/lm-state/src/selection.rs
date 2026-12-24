@@ -102,8 +102,13 @@ impl<'a> SessionSelection<'a> {
         Ok(lock)
     }
 
-    pub async fn switch(self, id: Uuid, cancellation: &Cancellation) -> Result<()> {
-        let target = session::inspect(self.context, id, cancellation).await?;
+    pub async fn switch(
+        self,
+        id: Uuid,
+        policy: session::LockPolicy,
+        cancellation: &Cancellation,
+    ) -> Result<()> {
+        let target = session::inspect(self.context, id, policy, cancellation).await?;
         let lock = self.lock(cancellation).await?;
         PendingSelection {
             _lock: lock,

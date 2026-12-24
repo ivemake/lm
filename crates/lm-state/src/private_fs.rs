@@ -15,6 +15,37 @@ pub enum LockMode {
     Exclusive,
 }
 
+fn open_lock(path: &Path) -> Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|error| Error::io("open", path, error))
+}
+
+fn try_lock(file: &File, path: &Path, mode: LockMode) -> Result<bool> {
+    loop {
+        let result = match mode {
+            LockMode::Shared => file.try_lock_shared(),
+            LockMode::Exclusive => file.try_lock(),
+        };
+        match result {
+            Ok(()) => return Ok(true),
+            Err(TryLockError::Error(error)) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(TryLockError::Error(error)) => return Err(Error::io("lock", path, error)),
+            Err(TryLockError::WouldBlock) => return Ok(false),
+        }
+    }
+}
+
+pub(crate) fn try_lock_file(path: &Path, mode: LockMode) -> Result<Option<File>> {
+    let file = open_lock(path)?;
+    Ok(try_lock(&file, path, mode)?.then_some(file))
+}
+
 /// The returned file owns the lock. Keep it open (and don't duplicate it)
 /// for the full lifetime of the protected operation.
 pub async fn lock_file(
@@ -22,36 +53,19 @@ pub async fn lock_file(
     mode: LockMode,
     cancellation: Option<&Cancellation>,
 ) -> Result<File> {
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|error| Error::io("open", path, error))?;
-    loop {
-        let result = match mode {
-            LockMode::Shared => file.try_lock_shared(),
-            LockMode::Exclusive => file.try_lock(),
-        };
-        match result {
-            Ok(()) => return Ok(file),
-            Err(TryLockError::Error(error)) if error.kind() == ErrorKind::Interrupted => continue,
-            Err(TryLockError::Error(error)) => return Err(Error::io("lock", path, error)),
-            Err(TryLockError::WouldBlock) => {
-                let delay = tokio::time::sleep(Duration::from_millis(25));
-                if let Some(cancellation) = cancellation {
-                    tokio::select! {
-                        _ = delay => {},
-                        _ = cancellation.cancelled() => return Err(Error::Interrupted),
-                    }
-                } else {
-                    delay.await;
-                }
+    let file = open_lock(path)?;
+    while !try_lock(&file, path, mode)? {
+        let delay = tokio::time::sleep(Duration::from_millis(25));
+        if let Some(cancellation) = cancellation {
+            tokio::select! {
+                _ = delay => {},
+                _ = cancellation.cancelled() => return Err(Error::Interrupted),
             }
+        } else {
+            delay.await;
         }
     }
+    Ok(file)
 }
 
 /// Write and sync a private sibling file before replacing `path` by rename.

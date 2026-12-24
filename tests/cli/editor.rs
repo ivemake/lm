@@ -1,38 +1,9 @@
 //! Exercise prompt composition with a real controlling terminal.
 use std::{fs, path::Path, process::Command};
 
-struct Pty {
-    root: tempfile::TempDir,
-}
+use super::pty::Pty;
 
 impl Pty {
-    fn new() -> Option<Self> {
-        if Command::new("script").arg("--version").output().is_err() {
-            eprintln!("skipping PTY test: util-linux script is not installed");
-            return None;
-        }
-        Some(Self {
-            root: tempfile::tempdir_in("/tmp").unwrap(),
-        })
-    }
-
-    fn root(&self) -> &Path {
-        self.root.path()
-    }
-
-    fn command(&self, script: &str) -> Command {
-        let mut run = Command::new("timeout");
-        run.args(["-k", "2", "10", "script", "-qec", script, "/dev/null"])
-            .env("LM_BIN", assert_cmd::cargo::cargo_bin!("lm"))
-            .env("HOME", self.root())
-            .env("TMPDIR", "/tmp")
-            .env_remove("XDG_CONFIG_HOME")
-            .env_remove("XDG_RUNTIME_DIR")
-            .env_remove("LM_SHELL_ID")
-            .current_dir(self.root());
-        run
-    }
-
     fn mock_editor(&self, script: &str, action: &str) -> Command {
         fs::write(self.root().join("mock editor"), MOCK_EDITOR).unwrap();
         let mut run = self.command(script);
