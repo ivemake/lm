@@ -569,3 +569,153 @@ pub(super) fn heading(workspace: &Path) -> InvocationHeading {
         mounts: Vec::new(),
     }
 }
+
+#[tokio::test]
+async fn overflow_compaction_preserves_replay_and_does_not_rerun_completed_tools() {
+    use lm_state::session::{Event, PreparedAttachment};
+
+    const SUMMARY: &str = "Current request progress: note.txt was updated successfully.";
+
+    let workspace = tempfile::tempdir_in("/tmp").unwrap();
+    std::fs::write(workspace.path().join("note.txt"), "unique tool result").unwrap();
+    let pdf = workspace.path().join("request.pdf");
+    std::fs::write(&pdf, "%PDF-1.0\n").unwrap();
+    let attachments = [PreparedAttachment::read(&pdf).unwrap()];
+    let old_prompt = format!("old raw history {}", "x".repeat(6_000));
+    let (session, mut writer, _) = start_recording(workspace.path(), &old_prompt).await;
+    writer
+        .complete([&Message::assistant("old response")], "old response".into())
+        .unwrap();
+    drop(writer);
+
+    let cancel = Cancellation::new();
+    let prompt = "  update the note\nthen read it back  ";
+    let (writer, history) = session
+        .lock_exclusive(&cancel)
+        .await
+        .unwrap()
+        .start(prompt.into(), "mock".into(), "test".into(), &attachments)
+        .unwrap();
+    let recording = Recording::new(writer, history.len());
+    let model = MockCompletionModel::from_stream_turns([
+        vec![
+            // Make the edit exchange large enough that the planner evicts it
+            // along with prior history, rather than retaining it verbatim.
+            MockStreamEvent::text("x".repeat(5_000)),
+            MockStreamEvent::tool_call(
+                "edit-1",
+                "edit",
+                serde_json::json!({
+                    "path":"note.txt", "old_text":"unique tool result", "new_text":"updated tool result"
+                }),
+            ),
+            MockStreamEvent::final_response_with_total_tokens(0),
+        ],
+        vec![
+            MockStreamEvent::tool_call("read-1", "read", serde_json::json!({"path":"note.txt"})),
+            MockStreamEvent::final_response_with_total_tokens(0),
+        ],
+        vec![
+            MockStreamEvent::text("discarded partial answer"),
+            MockStreamEvent::Error(MockError::ProviderResponse(
+                rig::ProviderResponseError::new(
+                    reqwest::StatusCode::BAD_REQUEST,
+                    "maximum context length exceeded",
+                ),
+            )),
+        ],
+        vec![
+            MockStreamEvent::text(SUMMARY),
+            MockStreamEvent::final_response_with_total_tokens(0),
+        ],
+        vec![
+            MockStreamEvent::text("Finished."),
+            MockStreamEvent::final_response_with_total_tokens(0),
+        ],
+    ]);
+    let (events, mut progress) = tokio::sync::mpsc::unbounded_channel();
+    let result = run_with_model(
+        model.clone(),
+        SandboxTurn::for_test_with_allow_writes(workspace.path(), true),
+        None,
+        InvocationPrompt {
+            budget: ContextBudget::for_test(None),
+            history,
+            project: None,
+            skill_catalog: None,
+            user: prompt,
+            attachments: &attachments,
+            recording: Some(recording.clone()),
+        },
+        EventSink::new(events),
+    )
+    .await;
+    recording.finish(&result).unwrap();
+    drop(recording);
+    assert_eq!(result.unwrap().output, "Finished.");
+
+    let sent = model.requests();
+    assert_eq!(sent.len(), 5);
+    let Message::User {
+        content: current_user,
+    } = sent[0].chat_history.last().unwrap().as_ref()
+    else {
+        panic!("expected user prompt")
+    };
+    let contains_current_user = |index: usize| {
+        sent[index]
+            .chat_history
+            .iter()
+            .any(|message| match message.as_ref() {
+                Message::User { content } => content
+                    .windows(current_user.len())
+                    .any(|part| part == current_user),
+                _ => false,
+            })
+    };
+    assert!(contains_current_user(4));
+    assert!(!contains_current_user(3));
+    assert_eq!(sent[4].chat_history.last(), sent[2].chat_history.last());
+    let summary_input = sent[3].chat_history.last().unwrap().rag_text().unwrap();
+    let (historical, current) = summary_input
+        .split_once("<current-request-progress>")
+        .unwrap();
+    assert!(historical.contains("old raw history") && !historical.contains("updated note.txt"));
+    assert!(
+        current.contains("updated note.txt") && !current.contains("old raw history"),
+        "{current}"
+    );
+    let serialized = serde_json::to_string(&sent[4].chat_history).unwrap();
+    assert!(serialized.contains("includes progress on the current request"));
+    assert!(!serialized.contains("edit-1"));
+    assert!(serialized.contains(SUMMARY) && !serialized.contains("old raw history"));
+    let events: Vec<_> = std::iter::from_fn(|| progress.try_recv().ok()).collect();
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, ProgressEvent::TextDelta(text) if text.contains(SUMMARY)))
+    );
+    assert!(events.iter().any(|event| matches!(event, ProgressEvent::LlmRequestRetry { reason, .. } if reason.contains("context overflow"))));
+
+    let guard = session.lock_shared(&cancel).await.unwrap();
+    let log = guard.load().unwrap();
+    assert_eq!(
+        log.invocations[1]
+            .events
+            .iter()
+            .filter(|event| matches!(event, Event::ToolIntent { .. }))
+            .count(),
+        2
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.path().join("note.txt")).unwrap(),
+        "updated tool result"
+    );
+    let replay = serde_json::to_string(&guard.history().unwrap()).unwrap();
+    assert!(
+        replay.contains("old raw history")
+            && replay.contains("updated note.txt")
+            && replay.contains("updated tool result")
+    );
+    assert!(!replay.contains(SUMMARY) && !replay.contains("discarded partial answer"));
+}

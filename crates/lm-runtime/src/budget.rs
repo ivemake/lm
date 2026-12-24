@@ -53,9 +53,32 @@ impl ContextBudget {
         (limit, reserve, limit < model_limit)
     }
 
+    /// The effective input limit and its lower, proactive compaction target.
+    pub(crate) fn compaction_limits(&self, max_tokens: Option<u64>) -> (u64, u64) {
+        let (hard, _, _) = self.limits(max_tokens);
+        let soft = hard - (hard / 20).min(2_048);
+        (hard, soft)
+    }
+
+    pub(crate) fn summary_output_cap(&self, desired: u64) -> Option<u64> {
+        // The Codex Responses dialect drops max_output_tokens. Budget for
+        // the default reserve on those requests rather than assuming a cap.
+        let provider = self.model.split_once('/').map(|(provider, _)| provider);
+        (!matches!(provider, Some("codex" | "chatgpt")))
+            .then_some(desired.min(self.model_max_output.unwrap_or(u64::MAX)))
+    }
+
+    #[cfg(test)]
     pub(crate) fn rejection(&self, request: &CompletionRequest) -> Option<ErrorReport> {
-        let estimated = estimate(request);
-        let (limit, reserve, configured) = self.limits(request.max_tokens);
+        self.rejection_for_size(request.max_tokens, estimate(request))
+    }
+
+    pub(crate) fn rejection_for_size(
+        &self,
+        max_tokens: Option<u64>,
+        estimated: u64,
+    ) -> Option<ErrorReport> {
+        let (limit, reserve, configured) = self.limits(max_tokens);
         if estimated <= limit && reserve < self.context_window {
             return None;
         }
@@ -83,7 +106,7 @@ impl ContextBudget {
     pub(crate) fn provider_overflow(&self, error: &ErrorReport) -> ErrorReport {
         // Rig classifies HTTP 413 as context overflow; it can also be an HTTP
         // body-size limit (for example, from an attachment or a gateway).
-        if error.http_status == Some(413) {
+        if is_ambiguous_413(error) {
             return ErrorReport::new(
                 ErrorKind::Request,
                 format!(
@@ -102,7 +125,11 @@ impl ContextBudget {
     }
 }
 
-fn estimate(request: &CompletionRequest) -> u64 {
+pub(crate) fn is_ambiguous_413(error: &ErrorReport) -> bool {
+    error.http_status == Some(413) && error.code.as_deref() != Some("context_length_exceeded")
+}
+
+pub(crate) fn estimate(request: &CompletionRequest) -> u64 {
     // The Rig baseline already includes the preamble, tools, and native
     // attachments, but excludes the plain-text documents added via .context().
     // Use their rendered form, not the flat estimate for native attachments.
