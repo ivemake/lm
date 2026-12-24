@@ -1,7 +1,9 @@
 use std::{
+    collections::BTreeMap,
     fmt,
     io::Write,
     net::{IpAddr, SocketAddr},
+    num::NonZeroU32,
     path::{Path, PathBuf},
 };
 
@@ -13,7 +15,7 @@ use crate::{context::Context, private_fs::atomic_replace};
 
 pub const CODEX_PROVIDER: &str = "codex";
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct ModelSelection(String);
 
 impl ModelSelection {
@@ -133,6 +135,12 @@ impl SandboxConfig {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelConfig {
+    pub max_input_tokens: NonZeroU32,
+}
+
 /// User-wide configuration; project files use the narrower schemas below.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -141,6 +149,8 @@ pub struct Config {
     pub model: Option<ModelSelection>,
     #[serde(default, skip_serializing_if = "SandboxConfig::is_empty")]
     pub sandbox: SandboxConfig,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<ModelSelection, ModelConfig>,
 }
 
 /// Shareable project settings; personal model selection belongs in LocalConfig.
@@ -177,6 +187,7 @@ pub struct EffectiveSandboxConfig {
 pub struct EffectiveConfig {
     pub model: Option<ModelSelection>,
     pub sandbox: EffectiveSandboxConfig,
+    pub models: BTreeMap<ModelSelection, ModelConfig>,
 }
 
 #[derive(Clone, Debug)]
@@ -263,8 +274,8 @@ fn load_scope(path: &Path, project: bool) -> Result<ConfigScope> {
             });
         }
         Config {
-            model: None,
             sandbox: project.sandbox,
+            ..Config::default()
         }
     } else {
         read_config(path)?
@@ -317,6 +328,7 @@ pub fn effective(paths: &ConfigPaths, context: Option<&Context>) -> Result<Effec
 
     Ok(EffectiveConfig {
         model: personal.model.or(global.config.model),
+        models: global.config.models,
         sandbox: EffectiveSandboxConfig {
             image,
             memory_mib: local
@@ -731,6 +743,66 @@ mod tests {
     }
 
     #[test]
+    fn model_ceilings_are_global_only_and_survive_global_updates() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let paths = ConfigPaths {
+            global: temp.path().join("global.toml"),
+        };
+        let context = Context::at(temp.path().join("project"));
+        std::fs::create_dir_all(&context.lm_dir).unwrap();
+        let settings = r#"
+[models."openrouter/org/model"]
+max_input_tokens = 100000
+[models."ollama/qwen3:4b"]
+max_input_tokens = 28000
+"#;
+        std::fs::write(&paths.global, settings).unwrap();
+        set_value(&paths, None, true, "model", "ollama/qwen3:4b").unwrap();
+        let merged = effective(&paths, Some(&context)).unwrap();
+        assert_eq!(merged.models.len(), 2);
+        assert_eq!(
+            merged.models[merged.model.as_ref().unwrap()]
+                .max_input_tokens
+                .get(),
+            28_000
+        );
+        assert_eq!(
+            merged.models[&ModelSelection::parse("openrouter/org/model").unwrap()]
+                .max_input_tokens
+                .get(),
+            100_000
+        );
+
+        for path in [context.config_path(), context.local_config_path()] {
+            std::fs::write(&path, settings).unwrap();
+            let error = effective(&paths, Some(&context)).unwrap_err();
+            assert!(
+                matches!(error, Error::InvalidConfig { path: rejected, .. } if rejected == path)
+            );
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_model_ceilings() {
+        for settings in [
+            "[models.invalid]\nmax_input_tokens = 1",
+            "[models.\"openai/\"]\nmax_input_tokens = 1",
+            "[models.\"openai/test\"]\nmax_input_tokens = 0",
+            "[models.\"openai/test\"]\nmax_input_tokens = -1",
+            "[models.\"openai/test\"]\nmax_input_tokens = 1.5",
+            "[models.\"openai/test\"]\nmax_input_tokens = 4294967296",
+            "[models.\"openai/test\"]\nmax_input_tokens = 1\nother = 2",
+            "[models.\"openai/test\"]",
+        ] {
+            assert!(
+                toml::from_str::<Config>(settings).is_err(),
+                "accepted {settings:?}"
+            );
+        }
+    }
+
+    #[test]
     fn local_model_selection_overrides_global_atomically() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         let paths = ConfigPaths {
@@ -740,7 +812,7 @@ mod tests {
             &paths.global,
             &Config {
                 model: Some(ModelSelection::parse("openai/global-model").unwrap()),
-                sandbox: SandboxConfig::default(),
+                ..Config::default()
             },
         )
         .unwrap();
@@ -921,11 +993,11 @@ mod tests {
         let error = save(
             &path,
             &Config {
-                model: None,
                 sandbox: SandboxConfig {
                     image: Some("busybox".into()),
                     ..SandboxConfig::default()
                 },
+                ..Config::default()
             },
         )
         .unwrap_err()

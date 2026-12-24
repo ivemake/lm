@@ -1,4 +1,4 @@
-use std::{io::Write as _, path::Path};
+use std::{io::Write as _, num::NonZeroU32, path::Path};
 
 use crate::cli::{AuthOperation, Command, ConfigOperation, PromptOptions};
 use lm_core::{
@@ -20,6 +20,7 @@ pub struct Invocation {
     options: PromptOptions,
     prompt: String,
     sandbox: EffectiveSandboxConfig,
+    max_input_tokens: Option<NonZeroU32>,
 }
 
 impl Invocation {
@@ -34,6 +35,11 @@ impl Invocation {
         if let Some(model) = &options.model {
             agent::validate_model_reference(model)?;
         }
+        let max_input_tokens = options
+            .model
+            .as_ref()
+            .and_then(|model| effective.models.get(model))
+            .map(|settings| settings.max_input_tokens);
         lm_core::validate_ports(&options.ports).map_err(Error::Message)?;
         lm_core::validate_remote_ports(&options.remote_ports).map_err(Error::Message)?;
         Ok(Self {
@@ -41,6 +47,7 @@ impl Invocation {
             options,
             prompt,
             sandbox: effective.sandbox,
+            max_input_tokens,
         })
     }
 
@@ -59,6 +66,7 @@ impl Invocation {
             options,
             prompt,
             sandbox,
+            max_input_tokens,
         } = self;
         let workspace_root = workspace_root(context.as_ref(), cwd);
         let attachment_paths: Vec<_> = options
@@ -128,6 +136,7 @@ impl Invocation {
 
         let outcome = agent::run(AgentRequest {
             model: selection,
+            max_input_tokens,
             workspace_root,
             cwd,
             sandbox: &sandbox,
@@ -878,6 +887,56 @@ mod tests {
             end: Some(session::InvocationEnd::Completed {
                 response: response.into(),
             }),
+        }
+    }
+
+    #[test]
+    fn uses_the_ceiling_for_the_final_model_selection() {
+        use lm_state::config::ModelSelection;
+
+        let temp = tempfile::tempdir().unwrap();
+        let paths = ConfigPaths {
+            global: temp.path().join("global.toml"),
+        };
+        std::fs::write(
+            &paths.global,
+            r#"
+model = "openai/global"
+[models."openai/global"]
+max_input_tokens = 40000
+[models."ollama/qwen3:4b"]
+max_input_tokens = 8000
+[models."openrouter/org/model"]
+max_input_tokens = 100000
+[models."openai/openai:private"]
+max_input_tokens = 5000
+"#,
+        )
+        .unwrap();
+        let context = context::initialize(temp.path()).unwrap();
+        std::fs::write(
+            context.local_config_path(),
+            "model = \"openrouter/org/model\"\n",
+        )
+        .unwrap();
+
+        for (context, selected, expected) in [
+            (None, None, Some(40_000)),
+            (Some(context.clone()), None, Some(100_000)),
+            (Some(context.clone()), Some("ollama/qwen3:4b"), Some(8_000)),
+            (
+                Some(context.clone()),
+                Some("openai/openai:private"),
+                Some(5_000),
+            ),
+            (Some(context), Some("openai/private"), None),
+        ] {
+            let options = PromptOptions {
+                model: selected.map(|model| ModelSelection::parse(model).unwrap()),
+                ..PromptOptions::default()
+            };
+            let invocation = Invocation::prepare(context, options, "hello".into(), &paths).unwrap();
+            assert_eq!(invocation.max_input_tokens.map(NonZeroU32::get), expected);
         }
     }
 

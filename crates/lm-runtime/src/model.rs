@@ -133,6 +133,61 @@ mod tests {
         );
     }
 
+    #[test]
+    fn codex_summary_encodes_as_a_tool_free_sse_request_without_output_cap() {
+        use crate::{
+            budget::ContextBudget,
+            compaction::{History, Targets},
+        };
+        use rig::{completion::Message, wire::Body};
+        use std::{num::NonZeroU32, sync::Arc};
+
+        let config = codex_config(crate::oauth::CodexAccess {
+            access_token: "test-token".into(),
+            account_id: None,
+        });
+        let raw = Arc::new(
+            CompletionRequest::new("keep this exact request")
+                .message(Message::user("older request ".repeat(200))),
+        );
+        let history = History::new(&raw, 1).unwrap();
+        let budget = ContextBudget::new("codex/gpt-5.3-codex", None, NonZeroU32::new(2_000));
+        let summary = history
+            .prepare(None, &budget, Targets::proactive(1_000, 1_000))
+            .unwrap();
+        assert_eq!(summary.request.max_tokens, None);
+        let encoded = OpenAiWire::new(config, "gpt-5.3-codex")
+            .encode(summary.request, Mode::Streaming)
+            .unwrap();
+        let Body::Bytes(bytes) = encoded.request.body() else {
+            panic!("expected JSON body")
+        };
+        let body: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        assert_eq!(body["stream"], true);
+        assert!(body.get("max_output_tokens").is_none());
+        assert!(
+            body.get("tools")
+                .is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty))
+        );
+        let json = body.to_string();
+        assert!(json.contains("older request") && !json.contains("keep this exact request"));
+    }
+
+    #[test]
+    fn codex_metadata_uses_the_subscription_catalog() {
+        let client = codex_config(crate::oauth::CodexAccess {
+            access_token: "test-token".into(),
+            account_id: None,
+        })
+        .client();
+        let model = client.completion(chatgpt::DEFAULT_MODEL).erase();
+        let spec = model.spec().expect("listed ChatGPT model");
+        assert_eq!(spec.provider.vendor(), "chatgpt");
+        assert!(spec.context_window.is_some());
+        // The API catalog has an entry, but the subscription catalog doesn't.
+        assert!(client.completion("gpt-5.3-codex").erase().spec().is_none());
+    }
+
     #[tokio::test]
     async fn env_connection_fixture() {
         // Use a subprocess so provider environment settings never leak between tests.
