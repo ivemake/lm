@@ -29,7 +29,10 @@ impl Invocation {
         prompt: String,
         paths: &ConfigPaths,
     ) -> Result<Self> {
-        let effective = config::effective(paths, context.as_ref())?;
+        let mut effective = config::effective(paths, context.as_ref())?;
+        if let Some(network) = options.network {
+            effective.sandbox.network = network;
+        }
         options.model = options.model.or(effective.model);
         if let Some(model) = &options.model {
             agent::validate_model_reference(model)?;
@@ -866,6 +869,27 @@ async fn prepare_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_override_is_per_invocation() {
+        use config::NetworkMode;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ConfigPaths {
+            global: dir.path().join("config.toml"),
+        };
+        config::set_value(&paths, None, true, "sandbox.network", "public").unwrap();
+        for (network, expected) in [
+            (Some(NetworkMode::None), NetworkMode::None),
+            (None, NetworkMode::Public),
+        ] {
+            let options = PromptOptions {
+                network,
+                ..Default::default()
+            };
+            let invocation = Invocation::prepare(None, options, "prompt".into(), &paths).unwrap();
+            assert_eq!(invocation.sandbox.network, expected);
+        }
+    }
 
     fn turn(id: usize, prompt: &str, response: &str) -> session::Invocation {
         session::Invocation {

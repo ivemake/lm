@@ -9,7 +9,9 @@ use std::{
 
 use lm_core::{Cancellation, Error, ReasoningEffort, Result};
 use lm_state::{
-    config::ModelSelection, frontmatter::split_at_closing_delimiter, templates::Expansion,
+    config::{ModelSelection, NetworkMode},
+    frontmatter::split_at_closing_delimiter,
+    templates::Expansion,
 };
 use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, raise, sigaction};
 use rustix::fs::{Mode, OFlags, open};
@@ -20,7 +22,7 @@ mod editor;
 use crate::cli::PromptOptions;
 
 const COMMENT: &str =
-    "# Optional settings: template, model, effort, write, to-host, to-guest, mounts.";
+    "# Optional settings: template, model, effort, network, write, to-host, to-guest, mounts.";
 
 fn render(options: &PromptOptions, body: &str) -> String {
     let mut out = format!("---\n{COMMENT}\n");
@@ -29,6 +31,9 @@ fn render(options: &PromptOptions, body: &str) -> String {
     }
     if let Some(effort) = options.effort {
         writeln!(out, "effort: {}", effort.as_str()).unwrap();
+    }
+    if let Some(network) = options.network {
+        writeln!(out, "network: {}", network.as_str()).unwrap();
     }
     if options.allow_writes {
         out.push_str("write: true\n");
@@ -75,6 +80,7 @@ struct Settings {
     template: Option<String>,
     model: Option<ModelSelection>,
     effort: Option<ReasoningEffort>,
+    network: Option<NetworkMode>,
     write: bool,
     to_host: Vec<String>,
     to_guest: Vec<String>,
@@ -120,6 +126,7 @@ fn finish(
     options.allow_writes = settings.write;
     options.model = settings.model;
     options.effort = settings.effort;
+    options.network = settings.network;
     options.remote_ports = settings
         .to_guest
         .iter()
@@ -362,6 +369,20 @@ mod tests {
         fs::write(&plan, "$1").unwrap();
         assert!(submit("").unwrap_err().to_string().contains("empty prompt"));
         assert!(finish("\n", &mut opts, no_lookup).is_err());
+    }
+
+    #[test]
+    fn network_overrides_round_trip_and_can_be_removed() {
+        for mode in NetworkMode::ALL {
+            let mut opts = options(&["lm", "--network", mode.as_str()]);
+            let draft = render(&opts, "body");
+            assert_eq!(parse(&draft).unwrap().0.network, Some(mode));
+            finish("body", &mut opts, no_lookup).unwrap();
+            assert_eq!(opts.network, None);
+            finish(&draft, &mut opts, no_lookup).unwrap();
+            assert_eq!(opts.network, Some(mode));
+        }
+        assert!(parse("---\nnetwork: all\n---\nbody").is_err());
     }
 
     #[test]

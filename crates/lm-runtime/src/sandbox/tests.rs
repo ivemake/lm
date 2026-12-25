@@ -1,5 +1,5 @@
 use super::*;
-use lm_state::config::SandboxImageSource;
+use lm_state::config::{NetworkMode, SandboxImageSource};
 
 #[test]
 fn relative_paths_resolve_from_invocation_directory() {
@@ -82,16 +82,19 @@ async fn real_microvm_uses_configured_dns_without_relaxing_policy() {
         image: SandboxImageSource::Oci("alpine".into()),
         memory_mib: 512,
         vcpus: 1,
+        network: Default::default(),
         network_allowlist: vec!["public.example:443".into(), "private.example:443".into()],
         dns_nameservers: vec![resolver.local_addr().unwrap()],
     };
-    let sandbox = SandboxTurn::start(&config, temp.path(), temp.path(), false, &[])
-        .await
-        .unwrap();
+    for mode in [NetworkMode::Allowlist, NetworkMode::Public] {
+        config.network = mode;
+        let sandbox = SandboxTurn::start(&config, temp.path(), temp.path(), false, &[])
+            .await
+            .unwrap();
 
-    let mut observed = Vec::new();
-    let lookup = sandbox.run_shell(
-        r#"set -eu
+        let mut observed = Vec::new();
+        let script = format!("public_mode={}\n", mode == NetworkMode::Public)
+            + r#"set -eu
 lookup() { busybox nslookup -type=A "$1.example." 2>&1 || :; }
 public=$(lookup public)
 private=$(lookup private)
@@ -99,39 +102,52 @@ denied=$(lookup denied)
 printf '%s\n%s\n%s\n' "$public" "$private" "$denied"
 case "$public" in *93.184.216.34*) ;; *) exit 1 ;; esac
 case "$private" in *10.23.45.67*) exit 1 ;; *NXDOMAIN*) ;; *) exit 1 ;; esac
-case "$denied" in *NXDOMAIN*) ;; *) exit 1 ;; esac
-"#,
-        Duration::from_secs(30),
-        4096,
-        None,
-    );
-    let result = tokio::select! {
-        result = lookup => result.map_err(|error| format!("DNS lookup: {error:?}")),
-        result = serve_dns_fixture(&resolver, &mut observed) => Err(format!("DNS fixture stopped: {result:?}")),
-    };
-    sandbox.shutdown().await.unwrap();
-    let output = result.unwrap();
-    assert_eq!(
-        output.code,
-        0,
-        "{}",
-        String::from_utf8_lossy(&output.stdout)
-    );
-    assert!(observed.iter().any(|query| matches!(query, Query::Public)));
-    assert!(observed.iter().any(|query| matches!(query, Query::Private)));
-    assert!(!observed.iter().any(|query| matches!(query, Query::Denied)));
+if $public_mode; then
+    case "$denied" in *93.184.216.34*) ;; *) exit 1 ;; esac
+else
+    case "$denied" in *NXDOMAIN*) ;; *) exit 1 ;; esac
+fi
+"#;
+        let lookup = sandbox.run_shell(&script, Duration::from_secs(30), 4096, None);
+        let result = tokio::select! {
+            result = lookup => result.map_err(|error| format!("DNS lookup: {error:?}")),
+            result = serve_dns_fixture(&resolver, &mut observed) => Err(format!("DNS fixture stopped: {result:?}")),
+        };
+        sandbox.shutdown().await.unwrap();
+        let output = result.unwrap();
+        assert_eq!(
+            output.code,
+            0,
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(observed.iter().any(|query| matches!(query, Query::Public)));
+        assert!(observed.iter().any(|query| matches!(query, Query::Private)));
+        assert_eq!(
+            observed.iter().any(|query| matches!(query, Query::Denied)),
+            mode == NetworkMode::Public
+        );
+    }
+    for mode in [NetworkMode::None, NetworkMode::Allowlist] {
+        config.network = mode;
+        if mode == NetworkMode::Allowlist {
+            config.network_allowlist.clear();
+        }
 
-    config.network_allowlist.clear();
-    let sandbox = SandboxTurn::start(&config, temp.path(), temp.path(), false, &[])
-        .await
-        .unwrap();
-    let result = sandbox
-        .run_shell("ls /sys/class/net", Duration::from_secs(10), 1024, None)
-        .await;
-    sandbox.shutdown().await.unwrap();
-    let output = result.unwrap();
-    assert_eq!(output.code, 0);
-    assert_eq!(output.stdout, b"lo\n", "DNS alone enabled networking");
+        let sandbox = SandboxTurn::start(&config, temp.path(), temp.path(), false, &[])
+            .await
+            .unwrap();
+        let result = sandbox
+            .run_shell("ls /sys/class/net", Duration::from_secs(10), 1024, None)
+            .await;
+        sandbox.shutdown().await.unwrap();
+        let output = result.unwrap();
+        assert_eq!(output.code, 0);
+        assert_eq!(
+            output.stdout, b"lo\n",
+            "unexpected network interface in {mode:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -146,6 +162,7 @@ async fn real_microvm_publishes_tcp_with_no_egress_and_releases_port() {
         image: SandboxImageSource::Oci("alpine".into()),
         memory_mib: 512,
         vcpus: 1,
+        network: Default::default(),
         network_allowlist: Vec::new(),
         dns_nameservers: Vec::new(),
     };
@@ -220,6 +237,7 @@ async fn real_microvm_forwards_both_directions() {
         ),
         memory_mib: 512,
         vcpus: 1,
+        network: NetworkMode::None,
         network_allowlist: Vec::new(),
         dns_nameservers: Vec::new(),
     };
@@ -345,6 +363,7 @@ async fn real_microvm_default_workspace_rejects_mutation() {
             image: SandboxImageSource::Oci("alpine".into()),
             memory_mib: 512,
             vcpus: 1,
+            network: Default::default(),
             network_allowlist: Vec::new(),
             dns_nameservers: Vec::new(),
         };
@@ -489,6 +508,7 @@ async fn real_microvm_persists_workspace_and_hides_lm_state() {
         image: SandboxImageSource::Oci("alpine".into()),
         memory_mib: 512,
         vcpus: 1,
+        network: Default::default(),
         network_allowlist: Vec::new(),
         dns_nameservers: Vec::new(),
     };
@@ -626,6 +646,7 @@ async fn real_microvm_skill_snapshot_is_executable_and_read_only_with_write_enab
         image: SandboxImageSource::Oci("alpine".into()),
         memory_mib: 512,
         vcpus: 1,
+        network: Default::default(),
         network_allowlist: vec![],
         dns_nameservers: Vec::new(),
     };
@@ -684,6 +705,7 @@ async fn real_microvm_enforces_bind_modes_and_keeps_workspace_readonly() {
         image: SandboxImageSource::Oci("alpine".into()),
         memory_mib: 512,
         vcpus: 1,
+        network: Default::default(),
         network_allowlist: vec![],
         dns_nameservers: Vec::new(),
     };
@@ -797,6 +819,7 @@ async fn real_microvm_rejects_symlinked_bind_parents_before_mounting() {
         image: SandboxImageSource::Containerfile(containerfile),
         memory_mib: 512,
         vcpus: 1,
+        network: Default::default(),
         network_allowlist: vec![],
         dns_nameservers: Vec::new(),
     };
@@ -853,6 +876,7 @@ async fn real_microvm_bash_log_is_guest_scratch_in_a_read_only_workspace() {
         image: SandboxImageSource::Oci("alpine".into()),
         memory_mib: 512,
         vcpus: 1,
+        network: Default::default(),
         network_allowlist: Vec::new(),
         dns_nameservers: Vec::new(),
     };
@@ -1039,6 +1063,7 @@ async fn real_microvm_bash_log_refuses_redirect_into_writable_bind() {
         image: SandboxImageSource::Oci("alpine".into()),
         memory_mib: 512,
         vcpus: 1,
+        network: Default::default(),
         network_allowlist: Vec::new(),
         dns_nameservers: Vec::new(),
     };

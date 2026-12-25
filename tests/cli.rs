@@ -423,6 +423,27 @@ fn sandbox_config_merges_project_fields_over_global_defaults() {
 }
 
 #[test]
+fn sandbox_network_defaults_and_scope_overrides() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let run = |args: &[&str]| lm(temp.path(), temp.path()).args(args).output().unwrap();
+    let key = "sandbox.network";
+    assert!(run(&["init"]).status.success());
+    assert_eq!(run(&["config", "get", key]).stdout, b"allowlist\n");
+    assert!(
+        run(&["config", "--global", "set", key, "public"])
+            .status
+            .success()
+    );
+    assert_eq!(run(&["config", "get", key]).stdout, b"public\n");
+    assert!(run(&["config", "set", key, "none"]).status.success());
+    assert!(!run(&["config", "set", key, "all"]).status.success());
+    assert_eq!(run(&["config", "get", key]).stdout, b"none\n");
+    assert_eq!(run(&["config", "--global", "get", key]).stdout, b"public\n");
+    assert!(run(&["config", "set", key, "allowlist"]).status.success());
+    assert_eq!(run(&["config", "get", key]).stdout, b"allowlist\n");
+}
+
+#[test]
 fn dns_nameservers_are_global_only_and_can_be_reset() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let run = |args: &[&str]| lm(temp.path(), temp.path()).args(args).output().unwrap();

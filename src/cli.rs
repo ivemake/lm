@@ -3,7 +3,7 @@ use clap::{
     builder::{PossibleValuesParser, TypedValueParser},
 };
 use lm_core::{BindMountSpec, ReasoningEffort};
-use lm_state::config::ModelSelection;
+use lm_state::config::{ModelSelection, NetworkMode};
 
 pub use lm_core::{PortMapping, RemotePortMapping};
 #[cfg(test)]
@@ -70,6 +70,10 @@ pub struct PromptOptions {
     /// Set the model's reasoning effort for this prompt.
     #[arg(short = 'e', long, value_parser = effort_parser())]
     pub effort: Option<ReasoningEffort>,
+
+    /// Override outbound sandbox networking for this prompt.
+    #[arg(long, value_parser = network_parser())]
+    pub network: Option<NetworkMode>,
 
     /// Allow writes to the guest workspace for this prompt (read-only by default).
     #[arg(short = 'w', long = "write")]
@@ -168,6 +172,11 @@ pub enum Shell {
     Zsh,
 }
 
+fn network_parser() -> impl TypedValueParser<Value = NetworkMode> {
+    PossibleValuesParser::new(NetworkMode::ALL.map(NetworkMode::as_str))
+        .map(|value| NetworkMode::parse(&value).expect("validated network mode"))
+}
+
 fn effort_parser() -> impl TypedValueParser<Value = ReasoningEffort> {
     PossibleValuesParser::new(ReasoningEffort::ALL.map(ReasoningEffort::as_str))
         .map(|value| value.parse().expect("validated effort name"))
@@ -219,7 +228,7 @@ pub enum AuthOperation {
 mod tests {
     use clap::{Parser, error::ErrorKind};
 
-    use super::{Cli, ReasoningEffort};
+    use super::{Cli, NetworkMode, ReasoningEffort};
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
         Cli::try_parse_from(args)
@@ -671,6 +680,21 @@ mod tests {
             help.to_string()
                 .contains("[possible values: none, minimal, low, medium, high, xhigh]")
         );
+    }
+
+    #[test]
+    fn network_accepts_only_supported_modes_for_prompts() {
+        for mode in NetworkMode::ALL {
+            let cli = Cli::try_parse_from(["lm", "--network", mode.as_str(), "prompt"]).unwrap();
+            assert_eq!(cli.options.network, Some(mode));
+        }
+        assert!(Cli::try_parse_from(["lm", "--network", "all"]).is_err());
+        assert!(Cli::try_parse_from(["lm", "init", "--network", "none"]).is_err());
+        let help = Cli::try_parse_from(["lm", "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(help.contains("--network"));
+        assert!(help.contains("allowlist, public, none"));
     }
 
     #[test]

@@ -477,6 +477,7 @@ async fn real_microvm_wal_remembers_a_cancelled_edit() {
         image: SandboxImageSource::Oci("alpine".into()),
         memory_mib: 512,
         vcpus: 1,
+        network: Default::default(),
         network_allowlist: Vec::new(),
         dns_nameservers: Vec::new(),
     };

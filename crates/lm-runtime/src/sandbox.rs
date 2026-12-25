@@ -259,12 +259,9 @@ impl SandboxTurn {
             builder = builder.volume(guest_lm_dir, |mount| mount.tmpfs());
         }
 
-        if config.network_allowlist.is_empty() && ports.is_empty() {
-            builder = builder.disable_network();
-        } else {
-            let policy = network_policy(&config.network_allowlist, ports).map_err(|message| {
-                Error::Sandbox(format!("configure network policy: {message}"))
-            })?;
+        let policy = network_policy(config.network, &config.network_allowlist, ports)
+            .map_err(|message| Error::Sandbox(format!("configure network policy: {message}")))?;
+        if let Some(policy) = policy {
             builder = builder.network(|network| {
                 let network = network.policy(policy).tls(|tls| tls.enabled(true));
                 if config.dns_nameservers.is_empty() {
@@ -273,6 +270,8 @@ impl SandboxTurn {
                     network.dns(|dns| dns.nameservers(config.dns_nameservers.iter().copied()))
                 }
             });
+        } else {
+            builder = builder.disable_network();
         }
 
         for port in ports {

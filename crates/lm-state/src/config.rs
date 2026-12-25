@@ -79,6 +79,38 @@ const MAX_SANDBOX_VCPUS: u8 = 32;
 const DNS_NAMESERVERS_KEY: &str = "sandbox.dns_nameservers";
 const DNS_NAMESERVERS_GLOBAL_ONLY: &str = "sandbox.dns_nameservers is global-only; use `lm config --global set` or edit the global config.toml";
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NetworkMode {
+    #[default]
+    Allowlist,
+    Public,
+    None,
+}
+
+impl NetworkMode {
+    pub const ALL: [Self; 3] = [Self::Allowlist, Self::Public, Self::None];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Allowlist => "allowlist",
+            Self::Public => "public",
+            Self::None => "none",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|mode| mode.as_str() == value)
+            .ok_or_else(|| {
+                Error::Message(format!(
+                    "invalid sandbox.network {value:?}, expected allowlist, public, or none"
+                ))
+            })
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SandboxConfig {
@@ -88,6 +120,8 @@ pub struct SandboxConfig {
     pub memory_mib: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vcpus: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<NetworkMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network_allowlist: Option<Vec<String>>,
     #[serde(
@@ -103,6 +137,7 @@ impl SandboxConfig {
         self.image.is_none()
             && self.memory_mib.is_none()
             && self.vcpus.is_none()
+            && self.network.is_none()
             && self.network_allowlist.is_none()
             && self.dns_nameservers.is_none()
     }
@@ -169,6 +204,7 @@ pub struct EffectiveSandboxConfig {
     pub image: SandboxImageSource,
     pub memory_mib: u32,
     pub vcpus: u8,
+    pub network: NetworkMode,
     pub network_allowlist: Vec<String>,
     pub dns_nameservers: Vec<SocketAddr>,
 }
@@ -331,6 +367,12 @@ pub fn effective(paths: &ConfigPaths, context: Option<&Context>) -> Result<Effec
                 .vcpus
                 .or(global.config.sandbox.vcpus)
                 .unwrap_or(DEFAULT_SANDBOX_VCPUS),
+            network: local
+                .config
+                .sandbox
+                .network
+                .or(global.config.sandbox.network)
+                .unwrap_or_default(),
             network_allowlist: local
                 .config
                 .sandbox
@@ -410,6 +452,7 @@ pub fn get(
         },
         "sandbox.memory_mib" => Ok(config.sandbox.memory_mib.to_string()),
         "sandbox.vcpus" => Ok(config.sandbox.vcpus.to_string()),
+        "sandbox.network" => Ok(config.sandbox.network.as_str().to_owned()),
         "sandbox.network_allowlist" => Ok(format_string_array(&config.sandbox.network_allowlist)),
         DNS_NAMESERVERS_KEY => Ok(format_string_array(&config.sandbox.dns_nameservers)),
         _ => Err(unknown_key(key)),
@@ -422,6 +465,7 @@ fn value(config: &Config, key: &str) -> Result<Option<String>> {
         "sandbox.image" => Ok(config.sandbox.image.clone()),
         "sandbox.memory_mib" => Ok(config.sandbox.memory_mib.map(|value| value.to_string())),
         "sandbox.vcpus" => Ok(config.sandbox.vcpus.map(|value| value.to_string())),
+        "sandbox.network" => Ok(config.sandbox.network.map(|mode| mode.as_str().to_owned())),
         "sandbox.network_allowlist" => Ok(config
             .sandbox
             .network_allowlist
@@ -464,6 +508,7 @@ pub fn set(config: &mut Config, key: &str, raw_value: &str) -> Result<()> {
             validate_vcpus(vcpus).map_err(Error::Message)?;
             config.sandbox.vcpus = Some(vcpus);
         }
+        "sandbox.network" => config.sandbox.network = Some(NetworkMode::parse(value)?),
         "sandbox.network_allowlist" => {
             let rules = parse_string_array(key, value, r#"["example.com:443"]"#)?;
             validate_network_allowlist(&rules).map_err(Error::Message)?;
@@ -481,7 +526,7 @@ pub fn set(config: &mut Config, key: &str, raw_value: &str) -> Result<()> {
 
 fn unknown_key(key: &str) -> Error {
     Error::Message(format!(
-        "unknown configuration key {key:?}; expected `model`, `sandbox.image`, `sandbox.memory_mib`, `sandbox.vcpus`, `sandbox.network_allowlist`, or `{DNS_NAMESERVERS_KEY}`"
+        "unknown configuration key {key:?}; expected `model`, `sandbox.image`, `sandbox.memory_mib`, `sandbox.vcpus`, `sandbox.network`, `sandbox.network_allowlist`, or `{DNS_NAMESERVERS_KEY}`"
     ))
 }
 
@@ -868,6 +913,7 @@ mod tests {
                 image: SandboxImageSource::Oci("global-image".into()),
                 memory_mib: 2048,
                 vcpus: 2,
+                network: NetworkMode::Allowlist,
                 network_allowlist: Vec::new(),
                 dns_nameservers: Vec::new(),
             }
