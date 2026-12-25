@@ -70,7 +70,7 @@ impl<'de> Deserialize<'de> for ModelSelection {
     }
 }
 
-const DEFAULT_SANDBOX_IMAGE: &str = "alpine";
+const DEFAULT_SANDBOX_IMAGE: &str = "debian:stable-slim";
 const DEFAULT_SANDBOX_MEMORY_MIB: u32 = 1024;
 const DEFAULT_SANDBOX_VCPUS: u8 = 1;
 const MIN_SANDBOX_MEMORY_MIB: u32 = 128;
@@ -947,7 +947,7 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_has_alpine_and_deny_all_defaults() {
+    fn sandbox_has_debian_stable_slim_and_deny_all_defaults() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         let merged = effective(
             &ConfigPaths {
@@ -958,7 +958,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             merged.sandbox.image,
-            SandboxImageSource::Oci("alpine".into())
+            SandboxImageSource::Oci("debian:stable-slim".into())
         );
         assert_eq!(merged.sandbox.memory_mib, 1024);
         assert_eq!(merged.sandbox.vcpus, 1);

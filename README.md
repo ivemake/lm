@@ -123,7 +123,7 @@ Define your sandbox in `.lm/config.toml`:
 
 ```toml
 [sandbox]
-image = "alpine"
+image = "debian:stable-slim"
 network_allowlist = []
 ```
 
