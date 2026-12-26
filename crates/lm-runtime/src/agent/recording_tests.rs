@@ -22,7 +22,7 @@ async fn wal_intent_failure_prevents_tool_side_effects() {
     let workspace = tempfile::tempdir_in("/tmp").unwrap();
     let path = workspace.path().join("note.txt");
     std::fs::write(&path, "original").unwrap();
-    let (_, mut writer, history) = start_recording(workspace.path(), "Edit the note").await;
+    let (session, mut writer, history) = start_recording(workspace.path(), "Edit the note").await;
     // Rig assigns ID 1 to the model request and ID 2 to its first tool call.
     // Reserve ID 2 so the writer is healthy until the dispatch hook appends its intent.
     writer
@@ -45,6 +45,7 @@ async fn wal_intent_failure_prevents_tool_side_effects() {
         SandboxTurn::for_test_with_allow_writes(workspace.path(), true),
         None,
         InvocationPrompt {
+            cache_key: session.id.clone(),
             history,
             project: None,
             skill_catalog: None,
@@ -97,6 +98,7 @@ async fn wal_preserves_canonical_media_and_tool_batch_messages() {
         SandboxTurn::for_test(workspace.path()),
         None,
         InvocationPrompt {
+            cache_key: session.id.clone(),
             history,
             project: None,
             skill_catalog: None,
@@ -167,6 +169,7 @@ async fn rejected_input_stays_in_the_log_but_not_in_the_next_model_request() {
         SandboxTurn::for_test(workspace.path()),
         None,
         InvocationPrompt {
+            cache_key: session.id.clone(),
             history,
             project: None,
             skill_catalog: None,
@@ -218,6 +221,7 @@ async fn rejected_input_stays_in_the_log_but_not_in_the_next_model_request() {
         SandboxTurn::for_test(workspace.path()),
         None,
         InvocationPrompt {
+            cache_key: session.id.clone(),
             history,
             project: None,
             skill_catalog: None,
@@ -271,6 +275,7 @@ async fn rejected_tool_result_stays_in_the_log_but_not_in_the_next_model_request
         SandboxTurn::for_test(root),
         None,
         InvocationPrompt {
+            cache_key: session.id.clone(),
             history,
             project: None,
             skill_catalog: None,
@@ -341,6 +346,7 @@ async fn rejected_tool_result_stays_in_the_log_but_not_in_the_next_model_request
         SandboxTurn::for_test(root),
         None,
         InvocationPrompt {
+            cache_key: session.id.clone(),
             history,
             project: None,
             skill_catalog: None,
@@ -398,6 +404,7 @@ async fn cancelled_edit_is_remembered(workspace: &Path, sandbox: SandboxTurn) {
                 sandbox,
                 None,
                 InvocationPrompt {
+                    cache_key: session.id.clone(),
                     history,
                     project: None,
                     skill_catalog: None,
@@ -435,6 +442,7 @@ async fn cancelled_edit_is_remembered(workspace: &Path, sandbox: SandboxTurn) {
         SandboxTurn::for_test(workspace),
         None,
         InvocationPrompt {
+            cache_key: session.id.clone(),
             history,
             project: None,
             skill_catalog: None,

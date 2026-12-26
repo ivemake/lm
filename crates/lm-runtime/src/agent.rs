@@ -5,7 +5,7 @@ use std::{
 
 use futures::StreamExt;
 use rig::{
-    completion::{Effort, Message, Reasoning},
+    completion::{Effort, GenerationOptions, Message, Reasoning},
     driver::DynModel,
     effect::HandlerKey,
     message::UserContent,
@@ -97,7 +97,15 @@ pub struct AgentOutcome {
     pub messages: Vec<Message>,
 }
 
+fn invocation_cache_key(session: Option<&InvocationSession>) -> String {
+    session.map_or_else(
+        || uuid::Uuid::new_v4().to_string(),
+        |session| session.id.clone(),
+    )
+}
+
 struct InvocationPrompt<'a> {
+    cache_key: String,
     history: Vec<Message>,
     project: Option<&'a str>,
     skill_catalog: Option<&'a str>,
@@ -123,6 +131,7 @@ pub async fn run(mut request: AgentRequest<'_>) -> Result<AgentOutcome> {
         Err(error) => return settle(recording.as_ref(), Err(error)),
     };
 
+    let cache_key = invocation_cache_key(request.session.as_ref());
     let heading = InvocationHeading {
         workspace_root: request.workspace_root.to_owned(),
         session: request.session,
@@ -150,6 +159,7 @@ pub async fn run(mut request: AgentRequest<'_>) -> Result<AgentOutcome> {
                     sandbox,
                     request.effort,
                     InvocationPrompt {
+                        cache_key,
                         history: request.history,
                         project: request.project_prompt,
                         skill_catalog: catalog.as_deref(),
@@ -223,6 +233,7 @@ async fn run_with_model(
     events: EventSink,
 ) -> Result<AgentOutcome> {
     let InvocationPrompt {
+        cache_key,
         history,
         project: project_prompt,
         skill_catalog,
@@ -243,6 +254,7 @@ async fn run_with_model(
     tool_server.add_tools(tools::default_tools(sandbox.clone(), events.clone()));
     let mut builder = AgentBuilder::over_handlers(handlers, "lm", model_key)
         .name("lm")
+        .options(GenerationOptions::new().cache_key(cache_key))
         .preamble(mount_preamble(sandbox.allow_writes(), sandbox.mounts()))
         .tool_server_handle(tool_server)
         .default_max_turns(MAX_TURNS);
@@ -321,6 +333,21 @@ mod tests {
         *,
     };
     use rig::test_utils::{MockCompletionModel, MockError, MockStreamEvent};
+
+    #[test]
+    fn cache_key_follows_the_session_across_invocations() {
+        let mut session = InvocationSession {
+            id: uuid::Uuid::new_v4().to_string(),
+            created: true,
+        };
+        let key = invocation_cache_key(Some(&session));
+        assert_eq!(key, session.id);
+        session.created = false;
+        assert_eq!(invocation_cache_key(Some(&session)), key);
+        session.id = uuid::Uuid::new_v4().to_string();
+        assert_ne!(invocation_cache_key(Some(&session)), key);
+        assert_ne!(invocation_cache_key(None), invocation_cache_key(None));
+    }
 
     #[test]
     fn workspace_notice_matches_write_permission() {
@@ -417,6 +444,7 @@ mod tests {
                     sandbox,
                     expected.effort,
                     InvocationPrompt {
+                        cache_key: session.id.clone(),
                         history,
                         project: Some("Follow the repository rules."),
                         skill_catalog: None,
@@ -435,7 +463,8 @@ mod tests {
         assert!(!log.contains("failed-call") && !log.contains("discard this incomplete response"));
         assert_eq!(outcome.output, "I read the note.");
         assert!(request_log.requests().iter().all(|request| {
-            request.options.reasoning == Some(Reasoning::Effort(Effort::High))
+            request.options.cache_key.as_deref() == Some(session.id.as_str())
+                && request.options.reasoning == Some(Reasoning::Effort(Effort::High))
                 && request.additional_params.is_none()
         }));
         let requests = request_log.requests();
@@ -564,6 +593,7 @@ mod tests {
             SandboxTurn::for_test(skills.directory()),
             None,
             InvocationPrompt {
+                cache_key: invocation_cache_key(None),
                 history: vec![],
                 project: Some("PROJECT_MARKER"),
                 skill_catalog: Some(&catalog),
@@ -610,6 +640,7 @@ mod tests {
                 SandboxTurn::for_test(temp.path()),
                 Some(ReasoningEffort::Xhigh),
                 InvocationPrompt {
+                    cache_key: invocation_cache_key(None),
                     history: Vec::new(),
                     project: None,
                     skill_catalog: None,
@@ -675,6 +706,7 @@ mod tests {
             SandboxTurn::for_test(temp.path()),
             None,
             InvocationPrompt {
+                cache_key: invocation_cache_key(None),
                 history: Vec::new(),
                 project: None,
                 skill_catalog: None,
@@ -731,6 +763,7 @@ mod tests {
             SandboxTurn::for_test(temp.path()),
             None,
             InvocationPrompt {
+                cache_key: invocation_cache_key(None),
                 history: Vec::new(),
                 project: None,
                 skill_catalog: None,
@@ -787,6 +820,7 @@ mod tests {
             sandbox.clone(),
             None,
             InvocationPrompt {
+                cache_key: invocation_cache_key(None),
                 history: Vec::new(),
                 project: None,
                 skill_catalog: None,
@@ -826,6 +860,7 @@ mod tests {
             SandboxTurn::for_test_with_allow_writes(temp.path(), true),
             None,
             InvocationPrompt {
+                cache_key: invocation_cache_key(None),
                 history: Vec::new(),
                 project: None,
                 skill_catalog: None,

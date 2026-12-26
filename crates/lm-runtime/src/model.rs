@@ -70,9 +70,10 @@ fn codex_config(access: crate::oauth::CodexAccess) -> OpenAIConfig {
 mod tests {
     use super::*;
     use rig::{
-        completion::CompletionRequest,
+        completion::{CompletionRequest, GenerationOptions},
+        operation::Completion,
         providers::openai::wire::OpenAiWire,
-        wire::{Mode, Wire},
+        wire::{Body, Mode, Operation, Wire},
     };
     use std::{net::Ipv4Addr, time::Duration};
     use tokio::{
@@ -116,9 +117,18 @@ mod tests {
             access_token: "test-token".into(),
             account_id: Some("test-account".into()),
         });
-        let encoded = OpenAiWire::new(config, "gpt-5.3-codex")
-            .encode(CompletionRequest::new("hello"), Mode::Streaming)
-            .unwrap();
+        let wire = OpenAiWire::new(config, "gpt-5.3-codex");
+        let key = uuid::Uuid::new_v4().to_string();
+        let request =
+            CompletionRequest::new("hello").options(GenerationOptions::new().cache_key(&key));
+        let request = Completion::prepare(request, &wire.describe()).unwrap();
+        let encoded = wire.encode(request, Mode::Streaming).unwrap();
+        let Body::Bytes(bytes) = encoded.request.body() else {
+            panic!("expected a JSON request body");
+        };
+        let body: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        assert_eq!(body["prompt_cache_key"], key);
+        assert_eq!(encoded.request.headers()["session-id"], key);
         assert_eq!(
             encoded.request.uri(),
             "https://chatgpt.com/backend-api/codex/responses"
