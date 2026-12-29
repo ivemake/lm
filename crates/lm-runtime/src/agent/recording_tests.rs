@@ -635,7 +635,7 @@ async fn overflow_compaction_preserves_replay_and_does_not_rerun_completed_tools
             )),
         ],
         vec![
-            MockStreamEvent::text(SUMMARY),
+            MockStreamEvent::text(format!("SUMMARY: {SUMMARY}")),
             MockStreamEvent::final_response_with_total_tokens(0),
         ],
         vec![
@@ -728,6 +728,7 @@ async fn overflow_compaction_preserves_replay_and_does_not_rerun_completed_tools
             && !replay.contains("updated note.txt")
             && replay.contains("updated tool result")
     );
+    assert!(!replay.contains("SUMMARY:"));
     assert!(replay.contains(SUMMARY) && !replay.contains("discarded partial answer"));
     assert_eq!(log.invocations[0].prompt, old_prompt);
     assert_eq!(log.invocations[1].attachments.len(), 1);
@@ -775,7 +776,7 @@ async fn read_only_compaction_rolls_up_saved_summary_without_writing() {
             ),
         ))],
         vec![
-            MockStreamEvent::text("ephemeral summary"),
+            MockStreamEvent::text("SUMMARY: ephemeral summary"),
             MockStreamEvent::final_response_with_total_tokens(0),
         ],
         vec![
@@ -812,6 +813,66 @@ async fn read_only_compaction_rolls_up_saved_summary_without_writing() {
             .contains("ephemeral summary")
     );
     assert_eq!(std::fs::read(&session.log_path).unwrap(), before);
+}
+
+#[tokio::test]
+async fn refused_overflow_summary_leaves_recorded_history_intact() {
+    let workspace = tempfile::tempdir_in("/tmp").unwrap();
+    let (session, mut writer, _) = start_recording(workspace.path(), &"old ".repeat(1500)).await;
+    writer
+        .complete([&Message::assistant("raw answer")], "raw answer".into())
+        .unwrap();
+    drop(writer);
+    let cancel = Cancellation::new();
+    let (writer, history) = session
+        .lock_exclusive(&cancel)
+        .await
+        .unwrap()
+        .start("next".into(), "mock".into(), "test".into(), &[])
+        .unwrap();
+    let recording = Recording::new(writer, history.len());
+    let model = MockCompletionModel::from_stream_turns([
+        vec![MockStreamEvent::Error(MockError::ProviderResponse(
+            rig::ProviderResponseError::new(
+                reqwest::StatusCode::BAD_REQUEST,
+                "maximum context length exceeded",
+            ),
+        ))],
+        vec![
+            MockStreamEvent::text("I cannot summarize this."),
+            MockStreamEvent::final_response_with_total_tokens(0),
+        ],
+    ]);
+    let (events, _) = tokio::sync::mpsc::unbounded_channel();
+    let result = run_with_model(
+        model.clone(),
+        SandboxTurn::for_test_with_allow_writes(workspace.path(), false),
+        None,
+        InvocationPrompt {
+            cache_key: session.id.clone(),
+            budget: ContextBudget::for_test(None),
+            history: history.clone(),
+            project: None,
+            skill_catalog: None,
+            user: "next",
+            attachments: &[],
+            recording: Some(recording.clone()),
+        },
+        EventSink::new(events),
+    )
+    .await;
+    recording.finish(&result).unwrap();
+    drop(recording);
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("tool-free summary")
+    );
+    assert_eq!(model.request_count(), 2);
+    let guard = session.lock_shared(&cancel).await.unwrap();
+    assert_eq!(&guard.history().unwrap()[..2], history);
+    assert!(guard.load().unwrap().invocations[1].events.is_empty());
 }
 
 #[tokio::test]

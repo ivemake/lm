@@ -471,7 +471,7 @@ mod tests {
     #[tokio::test]
     async fn oversized_summary_input_tries_an_earlier_cut_without_extra_calls() {
         let model = MockCompletionModel::from_turns([
-            MockTurn::text("summary of the oldest exchange"),
+            MockTurn::text("SUMMARY: summary of the oldest exchange"),
             MockTurn::text("answer"),
         ]);
         let limit = NonZeroU32::new(2_000);
@@ -502,7 +502,7 @@ mod tests {
     #[tokio::test]
     async fn mandatory_compaction_can_plan_against_the_hard_limit() {
         let model = MockCompletionModel::from_turns([
-            MockTurn::text("summary of the old exchange"),
+            MockTurn::text("SUMMARY: summary of the old exchange"),
             MockTurn::text("answer"),
         ]);
         let handler = handler(model.clone(), 10_000);
@@ -529,7 +529,7 @@ mod tests {
     #[tokio::test]
     async fn mandatory_compaction_tries_the_hard_limit_before_accepting_a_tiny_summary() {
         let model = MockCompletionModel::from_turns([
-            MockTurn::text("s".repeat(840)),
+            MockTurn::text(format!("SUMMARY: {}", "s".repeat(840))),
             MockTurn::text("answer"),
         ]);
         let handler = handler(model.clone(), 10_000);
@@ -554,12 +554,12 @@ mod tests {
     #[tokio::test]
     async fn compaction_rolls_forward_using_only_newly_evicted_history() {
         let model = MockCompletionModel::from_turns([
-            MockTurn::text("first summary"),
+            MockTurn::text("SUMMARY: first summary"),
             MockTurn::text("first turn"),
             MockTurn::text("second turn"),
-            MockTurn::text("updated summary"),
+            MockTurn::text("SUMMARY: updated summary"),
             MockTurn::text("third turn"),
-            MockTurn::text("rolled progress summary"),
+            MockTurn::text("SUMMARY: rolled progress summary"),
             MockTurn::text("fourth turn"),
         ]);
         let handler = handler(model.clone(), 2_000);
@@ -618,7 +618,7 @@ mod tests {
                 MockCompletionModel::from_stream_turns([
                     vec![MockStreamEvent::text("failed partial"), overflow.clone()],
                     vec![
-                        MockStreamEvent::text("summary"),
+                        MockStreamEvent::text("SUMMARY: summary"),
                         MockStreamEvent::final_response_with_total_tokens(0),
                     ],
                     vec![overflow],
@@ -628,7 +628,7 @@ mod tests {
                     MockTurn::provider_response_error(reqwest::StatusCode::BAD_REQUEST, body, "id");
                 MockCompletionModel::from_turns([
                     overflow.clone(),
-                    MockTurn::text("summary"),
+                    MockTurn::text("SUMMARY: summary"),
                     overflow,
                 ])
             };
@@ -673,13 +673,13 @@ mod tests {
     #[tokio::test]
     async fn can_recover_after_preflight_compaction_without_resending_the_old_prefix() {
         let model = MockCompletionModel::from_turns([
-            MockTurn::text("preflight summary"),
+            MockTurn::text("SUMMARY: preflight summary"),
             MockTurn::provider_response_error(
                 reqwest::StatusCode::BAD_REQUEST,
                 "context length exceeded",
                 "id",
             ),
-            MockTurn::text("recovery summary"),
+            MockTurn::text("SUMMARY: recovery summary"),
             MockTurn::text("answer"),
         ]);
         let handler = handler(model.clone(), 2_000);
@@ -713,7 +713,7 @@ mod tests {
                 rig::ProviderResponseError::new(reqwest::StatusCode::TOO_MANY_REQUESTS, "private"),
             ))],
             vec![
-                MockStreamEvent::text("summary"),
+                MockStreamEvent::text("SUMMARY: summary"),
                 MockStreamEvent::final_response_with_total_tokens(0),
             ],
             vec![
@@ -755,31 +755,34 @@ mod tests {
 
     #[tokio::test]
     async fn failed_proactive_summary_falls_back_only_under_the_hard_limit() {
-        let model = MockCompletionModel::from_turns([
+        for failure in [
             MockTurn::provider_response_error(
                 reqwest::StatusCode::SERVICE_UNAVAILABLE,
                 "private summary error",
                 "id",
             ),
-            MockTurn::text("answer"),
-        ]);
-        let input = request(&"x".repeat(3_800)).document(Document {
-            id: "instructions".into(),
-            text: "d".repeat(1_200),
-            additional_props: Default::default(),
-        });
-        let limit = u32::try_from(estimate(&input)).unwrap();
-        let handler = handler(model.clone(), limit);
-        send(&handler, input.clone(), false).await.unwrap();
-        let sent = model.requests();
-        assert_eq!(sent.len(), 2);
-        assert!(contains_user_content(
-            &sent[1],
-            input.chat_history.last().unwrap()
-        ));
-        let forwarded = serde_json::to_string(&sent[1].chat_history).unwrap();
-        assert!(forwarded.contains(&"x".repeat(3_800)));
-        assert!(!forwarded.contains("generated summary"));
+            MockTurn::text("I cannot summarize this."),
+        ] {
+            let model = MockCompletionModel::from_turns([failure, MockTurn::text("answer")]);
+            let input = request(&"x".repeat(3_800)).document(Document {
+                id: "instructions".into(),
+                text: "d".repeat(1_200),
+                additional_props: Default::default(),
+            });
+            let limit = u32::try_from(estimate(&input)).unwrap();
+            let handler = handler(model.clone(), limit);
+            send(&handler, input.clone(), false).await.unwrap();
+            let sent = model.requests();
+            assert_eq!(sent.len(), 2);
+            assert!(contains_user_content(
+                &sent[1],
+                input.chat_history.last().unwrap()
+            ));
+            let forwarded = serde_json::to_string(&sent[1].chat_history).unwrap();
+            assert!(forwarded.contains(&"x".repeat(3_800)));
+            assert!(!forwarded.contains("generated summary"));
+            assert!(handler.rolling.lock().unwrap().summary.is_none());
+        }
     }
 
     #[tokio::test]
@@ -799,7 +802,10 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_summary_input_or_output_never_reaches_the_agent_provider_call() {
-        let model = MockCompletionModel::from_turns([MockTurn::text("z".repeat(9_000))]);
+        let model = MockCompletionModel::from_turns([MockTurn::text(format!(
+            "SUMMARY: {}",
+            "z".repeat(9_000)
+        ))]);
         let blocked = handler(model.clone(), 2_000);
         let error = send(&blocked, request(&"x".repeat(10_000)), false)
             .await
