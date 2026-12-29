@@ -36,10 +36,14 @@ impl Targets {
         }
     }
 
-    pub(crate) fn recovery(target: u64) -> Self {
+    pub(crate) fn recovery(soft: u64, rejected: u64) -> Self {
+        let preferred = soft.min(rejected.saturating_sub((rejected / 10).clamp(1, 4_096)));
+        // Keep the summary input conservative even when the pinned prompt
+        // leaves too little history to shrink the retry by the full margin.
         Self {
-            summary_input_max: Some(target),
-            ..Self::proactive(target, target)
+            preferred,
+            maximum: rejected.saturating_sub(1),
+            summary_input_max: Some(preferred),
         }
     }
 }

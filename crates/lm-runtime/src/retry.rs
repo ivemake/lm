@@ -312,14 +312,11 @@ impl Serve for RetryingModel {
                 if is_ambiguous_413(&error) {
                     return Reply::Outcome(Err(report));
                 }
-                // Lower the target relative to the rejected projection, not
-                // the raw transcript or the possibly inaccurate catalog cap.
-                let tighter = soft.min(size.saturating_sub((size / 10).clamp(1, 4_096)));
                 match self
                     .compact(
                         &history,
                         summary.as_ref(),
-                        Targets::recovery(tighter),
+                        Targets::recovery(soft, size),
                         size,
                         true,
                         &dispatch,
@@ -653,6 +650,35 @@ mod tests {
                 input.chat_history.last().unwrap()
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn overflow_recovery_can_shrink_by_less_than_the_preferred_margin() {
+        let model = MockCompletionModel::from_turns([
+            MockTurn::provider_response_error(
+                reqwest::StatusCode::BAD_REQUEST,
+                "maximum context length exceeded",
+                "id",
+            ),
+            MockTurn::text("SUMMARY: earlier work completed"),
+            MockTurn::text("answer"),
+        ]);
+        let handler = handler(model.clone(), 10_000);
+        let input = CompletionRequest::new("task ".repeat(6_000))
+            .message(Message::user("old ".repeat(500)))
+            .message(Message::assistant("done ".repeat(130)))
+            .preamble("instructions ".repeat(25));
+        let prompt = input.chat_history.last().unwrap().clone();
+        send(&handler, input, false).await.unwrap();
+
+        let sent = model.requests();
+        assert_eq!(sent.len(), 3);
+        let rejected = estimate(&sent[0]);
+        let preferred = rejected - rejected / 10;
+        let rebuilt = estimate(&sent[2]);
+        assert!(estimate(&sent[1]) <= preferred);
+        assert!(preferred < rebuilt && rebuilt < rejected);
+        assert_eq!(sent[2].chat_history.last(), Some(&prompt));
     }
 
     #[tokio::test]
