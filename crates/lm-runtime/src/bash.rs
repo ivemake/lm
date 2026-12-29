@@ -103,7 +103,7 @@ impl Tool for BashTool {
     type Output = ToolOutput;
 
     fn description(&self) -> String {
-        "Inspect and modify files or run other commands with /bin/sh -lc in the sandbox invocation directory. The model receives a combined stdout/stderr tail in receive order, capped at 2,000 lines and 50 KiB. A truncation notice points to the full log when saved; the log is accessible only during this prompt. The guest process is killed on timeout.".into()
+        "Inspect and modify files or run commands with /bin/sh -c in the sandbox invocation directory. Each call starts a fresh shell. The model receives a combined stdout/stderr tail in receive order, capped at 2,000 lines and 50 KiB. A truncation notice points to the full log when saved; the log is accessible only during this prompt. The foreground command is killed on timeout. For background jobs, use `nohup CMD </dev/null >LOG 2>&1 & echo $!`. Read LOG later, use the PID to monitor or stop the process, and save the exit code to a file if needed. Background jobs last at most until the sandbox shuts down.".into()
     }
 
     fn parameters(&self) -> serde_json::Value {
@@ -126,6 +126,24 @@ pub fn default_tools(sandbox: SandboxTurn, events: EventSink) -> ToolSet {
     let mut tools = ToolSet::default();
     tools.add_tool(BashTool { sandbox, events });
     tools
+}
+
+#[cfg(test)]
+pub(crate) async fn test_bash(sandbox: &SandboxTurn, command: &str) -> String {
+    let result = run(
+        sandbox,
+        BashArgs {
+            command: command.into(),
+            timeout_seconds: 10,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    result
+        .strip_prefix("status: 0\noutput:\n")
+        .unwrap()
+        .to_owned()
 }
 
 #[cfg(test)]
@@ -204,6 +222,72 @@ mod tests {
             finished |= matches!(event, ProgressEvent::BashFinished(_));
         }
         assert!(finished);
+    }
+
+    struct HostJob {
+        temp: tempfile::TempDir,
+        sandbox: SandboxTurn,
+    }
+
+    impl HostJob {
+        async fn launch(script: &str) -> (Self, u32) {
+            let temp = tempfile::tempdir_in("/tmp").unwrap();
+            let sandbox = SandboxTurn::for_test_with_allow_writes(temp.path(), true);
+            let job = Self { temp, sandbox };
+            // The host backend gives each launcher its own process group.
+            // Record it before spawning so cleanup also covers a malformed response.
+            let command = format!(
+                r#"echo $$ > group || exit 1
+                   nohup sh -c '{script}' </dev/null >output.log 2>&1 & echo $!"#
+            );
+            let output = test_bash(&job.sandbox, &command).await;
+            let pid = output.trim().parse::<u32>().unwrap();
+            assert!(pid > 1);
+            (job, pid)
+        }
+    }
+
+    impl Drop for HostJob {
+        fn drop(&mut self) {
+            use rustix::process::{Pid, Signal, kill_process_group};
+
+            if let Ok(group) = std::fs::read_to_string(self.temp.path().join("group"))
+                && let Ok(id) = group.trim().parse::<i32>()
+                && id > 1
+                && let Some(pid) = Pid::from_raw(id)
+            {
+                let _ = kill_process_group(pid, Signal::KILL);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn redirected_background_command_returns_before_completion() {
+        let (job, pid) = HostJob::launch("exec sleep 60").await;
+        test_bash(&job.sandbox, &format!("kill -0 {pid}")).await;
+    }
+
+    #[tokio::test]
+    async fn background_output_is_not_captured_by_launcher() {
+        let (job, _) = HostJob::launch("echo stdout; echo stderr >&2; touch done").await;
+        let output = test_bash(
+            &job.sandbox,
+            "until [ -f done ]; do sleep 0.1; done; cat output.log",
+        )
+        .await;
+        assert_eq!(output, "stdout\nstderr\n");
+    }
+
+    #[tokio::test]
+    async fn background_exit_status_is_readable_from_later_call() {
+        let (job, _) =
+            HostJob::launch(r#"(exit 17); echo "$?" > status.tmp && mv status.tmp status"#).await;
+        let status = test_bash(
+            &job.sandbox,
+            "until [ -f status ]; do sleep 0.1; done; cat status",
+        )
+        .await;
+        assert_eq!(status, "17\n");
     }
 
     #[tokio::test]

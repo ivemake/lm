@@ -701,6 +701,76 @@ async fn real_microvm_rejects_symlinked_bind_parents_before_mounting() {
 
 #[tokio::test]
 #[ignore = "requires the microsandbox runtime and hardware virtualization"]
+async fn real_microvm_bash_background_jobs() {
+    use crate::bash::test_bash;
+
+    async fn launch(sandbox: &SandboxTurn) -> u32 {
+        let output = test_bash(
+            sandbox,
+            r#"nohup sh -c 'echo ready; exec sleep 120' </dev/null >/tmp/server.log 2>&1 & echo $!"#,
+        ).await;
+        let pid = output.trim().parse::<u32>().unwrap();
+        assert!(pid > 1);
+        pid
+    }
+
+    for image in ["debian:stable-slim", "alpine"] {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let config = EffectiveSandboxConfig {
+            image: SandboxImageSource::Oci(image.into()),
+            memory_mib: 512,
+            vcpus: 1,
+            network: NetworkMode::None,
+            network_allowlist: Vec::new(),
+            dns_nameservers: Vec::new(),
+        };
+        let sandbox = SandboxTurn::start(&config, temp.path(), temp.path(), false, &[])
+            .await
+            .unwrap();
+        let exercise = async {
+            let pid = launch(&sandbox).await;
+            assert_eq!(test_bash(&sandbox, "printf foreground").await, "foreground");
+            let check = format!(
+                "until grep -q ready /tmp/server.log; do sleep 0.1; done; kill -0 {pid} && cat /tmp/server.log"
+            );
+            assert_eq!(test_bash(&sandbox, &check).await, "ready\n");
+            let stop = format!(
+                "kill {pid} || exit 1; while kill -0 {pid} 2>/dev/null; do sleep 0.1; done"
+            );
+            test_bash(&sandbox, &stop).await;
+
+            let output = test_bash(
+                &sandbox,
+                r#"
+                cd /tmp || exit 1
+                nohup sh -c '
+                    (echo stdout; echo stderr >&2; exit 17)
+                    echo "$?" > status.tmp && mv status.tmp status
+                ' </dev/null >output.log 2>&1 & echo $!
+            "#,
+            )
+            .await;
+            assert!(output.trim().parse::<u32>().unwrap() > 1);
+            let result = test_bash(
+                &sandbox,
+                "until [ -f /tmp/status ]; do sleep 0.1; done; cat /tmp/status /tmp/output.log",
+            )
+            .await;
+            assert_eq!(result, "17\nstdout\nstderr\n");
+
+            let pid = launch(&sandbox).await;
+            test_bash(&sandbox, &format!("kill -0 {pid}")).await;
+        };
+        let result = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(exercise)).await;
+        sandbox.shutdown().await.unwrap();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the microsandbox runtime and hardware virtualization"]
 async fn real_microvm_bash_log_is_guest_scratch_in_a_read_only_workspace() {
     use lm_core::BASH_LOG_DIR;
 

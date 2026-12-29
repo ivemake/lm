@@ -22,7 +22,7 @@ lm "Summarize the changes" > changes.md
 
 ### Minimal by design
 
-Inspired by the renowned [Pi coding agent](https://pi.dev/), `lm` provides the model with a minimal system prompt and one tool, `bash`. The model uses it to inspect and modify files and run commands through `/bin/sh -lc` in the sandbox.
+Inspired by the renowned [Pi coding agent](https://pi.dev/), `lm` provides the model with a minimal system prompt and one tool, `bash`. The model uses it to inspect and modify files and run commands through `/bin/sh -c` in the sandbox.
 
 Fewer tokens spent on the harness, more available for the task.
 
