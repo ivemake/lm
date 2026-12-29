@@ -26,15 +26,21 @@ async fn wal_intent_failure_prevents_tool_side_effects() {
     // Rig assigns ID 1 to the model request and ID 2 to its first tool call.
     // Reserve ID 2 so the writer is healthy until the dispatch hook appends its intent.
     writer
-        .record_tool_intent(2, 1, "seeded".into(), "edit".into(), serde_json::json!({}))
+        .record_tool_intent(
+            2,
+            1,
+            "seeded".into(),
+            "bash".into(),
+            serde_json::json!({"command":"true"}),
+        )
         .unwrap();
     let recording = Recording::new(writer, history.len());
     let model = MockCompletionModel::from_stream_turns([vec![
         MockStreamEvent::tool_call(
-            "edit-1",
-            "edit",
+            "update-note",
+            "bash",
             serde_json::json!({
-                "path": "note.txt", "old_text": "original", "new_text": "changed"
+                "command": "printf changed > note.txt"
             }),
         ),
         MockStreamEvent::final_response_with_total_tokens(0),
@@ -67,25 +73,27 @@ async fn wal_intent_failure_prevents_tool_side_effects() {
 }
 
 #[tokio::test]
-async fn wal_preserves_canonical_media_and_tool_batch_messages() {
+async fn wal_preserves_canonical_tool_batch_messages() {
     use lm_state::session::Event;
 
-    const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==";
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
     let workspace = tempfile::tempdir_in("/tmp").unwrap();
-    std::fs::write(
-        workspace.path().join("pixel.png"),
-        STANDARD.decode(PIXEL).unwrap(),
-    )
-    .unwrap();
+    std::fs::write(workspace.path().join("other.txt"), "second").unwrap();
     std::fs::write(workspace.path().join("note.txt"), "contents").unwrap();
     let (session, writer, history) = start_recording(workspace.path(), "Check both files").await;
     let recording = Recording::new(writer, history.len());
     let model = MockCompletionModel::from_stream_turns([
         vec![
             MockStreamEvent::text("I'll inspect the two files."),
-            MockStreamEvent::tool_call("read-1", "read", serde_json::json!({"path":"pixel.png"})),
-            MockStreamEvent::tool_call("read-2", "read", serde_json::json!({"path":"note.txt"})),
+            MockStreamEvent::tool_call(
+                "cat-first",
+                "bash",
+                serde_json::json!({"command":"cat other.txt"}),
+            ),
+            MockStreamEvent::tool_call(
+                "cat-second",
+                "bash",
+                serde_json::json!({"command":"cat note.txt"}),
+            ),
             MockStreamEvent::final_response_with_total_tokens(0),
         ],
         vec![
@@ -124,11 +132,6 @@ async fn wal_preserves_canonical_media_and_tool_batch_messages() {
             Checkpoint { messages: batch }, Checkpoint { messages: reply },
         ] if a == b && c == d && a != c && batch.len() == 2 && reply.len() == 1));
     assert_eq!(invocation.response(), Some("Done."));
-    assert!(
-        !std::fs::read_to_string(session.log_path)
-            .unwrap()
-            .contains(PIXEL)
-    );
 }
 
 #[tokio::test]
@@ -246,31 +249,34 @@ async fn rejected_input_stays_in_the_log_but_not_in_the_next_model_request() {
 
 #[tokio::test]
 async fn rejected_tool_result_stays_in_the_log_but_not_in_the_next_model_request() {
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
     use lm_state::session::{Event, InvocationEnd, ToolOutcome};
 
-    const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==";
+    const REJECTED: &str = "rejected tool output";
     let workspace = tempfile::tempdir_in("/tmp").unwrap();
     let root = workspace.path();
     std::fs::write(root.join("note.txt"), "previously accepted result").unwrap();
-    std::fs::write(root.join("pixel.png"), STANDARD.decode(PIXEL).unwrap()).unwrap();
+    std::fs::write(root.join("other.txt"), REJECTED).unwrap();
     let (session, writer, history) = start_recording(root, "Inspect both files").await;
     let recording = Recording::new(writer, history.len());
     let model = MockCompletionModel::from_stream_turns([
         vec![
-            MockStreamEvent::tool_call("text-call", "read", serde_json::json!({"path":"note.txt"})),
+            MockStreamEvent::tool_call(
+                "text-call",
+                "bash",
+                serde_json::json!({"command":"cat note.txt"}),
+            ),
             MockStreamEvent::final_response_with_total_tokens(0),
         ],
         vec![
             MockStreamEvent::tool_call(
-                "image-call",
-                "read",
-                serde_json::json!({"path":"pixel.png"}),
+                "second-call",
+                "bash",
+                serde_json::json!({"command":"cat other.txt"}),
             ),
             MockStreamEvent::final_response_with_total_tokens(0),
         ],
         vec![MockStreamEvent::Error(MockError::Request(
-            "unsupported image".into(),
+            "unsupported input".into(),
         ))],
     ]);
     let (events, _) = tokio::sync::mpsc::unbounded_channel();
@@ -296,10 +302,10 @@ async fn rejected_tool_result_stays_in_the_log_but_not_in_the_next_model_request
             .as_ref()
             .unwrap_err()
             .to_string()
-            .contains("unsupported image")
+            .contains("unsupported input")
     );
     let rejected = serde_json::to_string(&model.requests()[2].chat_history).unwrap();
-    assert!(rejected.contains(PIXEL));
+    assert!(rejected.contains(REJECTED));
     recording.finish(&result).unwrap();
     drop(recording);
 
@@ -316,7 +322,7 @@ async fn rejected_tool_result_stays_in_the_log_but_not_in_the_next_model_request
     ));
     assert_eq!(
         failed.tools().collect::<Vec<_>>(),
-        [("read", Some(ToolOutcome::Success)); 2]
+        [("bash", Some(ToolOutcome::Success)); 2]
     );
     assert_eq!(
         failed
@@ -366,7 +372,7 @@ async fn rejected_tool_result_stays_in_the_log_but_not_in_the_next_model_request
     .unwrap();
     let sent = serde_json::to_string(&model.requests()[0].chat_history).unwrap();
     assert!(sent.contains("previously accepted result") && sent.contains("2 tools succeeded"));
-    assert!(!sent.contains("image-call") && !sent.contains(PIXEL));
+    assert!(!sent.contains("second-call") && !sent.contains(REJECTED));
 }
 
 #[tokio::test]
@@ -380,7 +386,11 @@ async fn tool_result_over_budget_is_recorded_but_not_sent_or_replayed() {
     let (session, writer, history) = start_recording(root, "Inspect note.txt").await;
     let recording = Recording::new(writer, history.len());
     let model = MockCompletionModel::from_stream_turns([vec![
-        MockStreamEvent::tool_call("read-call", "read", serde_json::json!({"path":"note.txt"})),
+        MockStreamEvent::tool_call(
+            "cat-note",
+            "bash",
+            serde_json::json!({"command":"cat note.txt"}),
+        ),
         MockStreamEvent::final_response_with_total_tokens(0),
     ]]);
     let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
@@ -424,7 +434,7 @@ async fn tool_result_over_budget_is_recorded_but_not_sent_or_replayed() {
     ));
     assert_eq!(
         failed.tools().collect::<Vec<_>>(),
-        [("read", Some(ToolOutcome::Success))]
+        [("bash", Some(ToolOutcome::Success))]
     );
     let replay = serde_json::to_string(&guard.history().unwrap()).unwrap();
     assert!(replay.contains("Previous invocation 1 was failed"));
@@ -437,10 +447,10 @@ async fn cancelled_edit_is_remembered(workspace: &Path, sandbox: SandboxTurn) {
     let model = MockCompletionModel::from_stream_turns([
         vec![
             MockStreamEvent::tool_call(
-                "edit-1",
-                "edit",
+                "update-note",
+                "bash",
                 serde_json::json!({
-                    "path": "note.txt", "old_text": "original", "new_text": "changed"
+                    "command": "printf changed > note.txt"
                 }),
             ),
             MockStreamEvent::final_response_with_total_tokens(0),
@@ -613,16 +623,20 @@ async fn overflow_compaction_preserves_replay_and_does_not_rerun_completed_tools
             // along with prior history, rather than retaining it verbatim.
             MockStreamEvent::text("x".repeat(5_000)),
             MockStreamEvent::tool_call(
-                "edit-1",
-                "edit",
+                "update-note",
+                "bash",
                 serde_json::json!({
-                    "path":"note.txt", "old_text":"unique tool result", "new_text":"updated tool result"
+                    "command":"grep -qx 'unique tool result' note.txt && printf 'updated tool result' > note.txt && printf 'updated %s' note.txt"
                 }),
             ),
             MockStreamEvent::final_response_with_total_tokens(0),
         ],
         vec![
-            MockStreamEvent::tool_call("read-1", "read", serde_json::json!({"path":"note.txt"})),
+            MockStreamEvent::tool_call(
+                "cat-first",
+                "bash",
+                serde_json::json!({"command":"cat note.txt"}),
+            ),
             MockStreamEvent::final_response_with_total_tokens(0),
         ],
         vec![
@@ -698,7 +712,7 @@ async fn overflow_compaction_preserves_replay_and_does_not_rerun_completed_tools
     );
     let serialized = serde_json::to_string(&sent[4].chat_history).unwrap();
     assert!(serialized.contains("includes progress on the current request"));
-    assert!(!serialized.contains("edit-1"));
+    assert!(!serialized.contains("update-note"));
     assert!(serialized.contains(SUMMARY) && !serialized.contains("old raw history"));
     let events: Vec<_> = std::iter::from_fn(|| progress.try_recv().ok()).collect();
     assert!(

@@ -507,14 +507,9 @@ fn has_media(message: &Message) -> bool {
             .content
             .iter()
             .any(|part| matches!(part, AssistantContent::Image(_))),
-        Message::User { content } => content.iter().any(|item| match item {
-            UserContent::Text(_) => false,
-            UserContent::ToolResult(result) => result
-                .content
-                .iter()
-                .any(|part| matches!(part, ToolResultContent::Image(_))),
-            _ => true,
-        }),
+        Message::User { content } => content
+            .iter()
+            .any(|item| !matches!(item, UserContent::Text(_) | UserContent::ToolResult(_))),
     }
 }
 
@@ -638,18 +633,18 @@ mod tests {
         let tail = "error[E0308]: mismatched types\n[Full output: /tmp/build.log]";
         let long = format!("{header}early noise{}\n{tail}", "🦀".repeat(1500));
         let short = format!("{header}short");
-        let result = |name: &str, text: &str| {
+        let result = |id: &str, text: &str| {
             ToolCall::from_wire(
-                name,
-                ToolFunction::new(ToolName::new(name).unwrap(), serde_json::json!({})),
+                id,
+                ToolFunction::new(
+                    ToolName::new("bash").unwrap(),
+                    serde_json::json!({"command":"cargo test"}),
+                ),
             )
             .result(vec![ToolResultContent::text(text)])
         };
-        let original = Message::tool_results(vec![
-            result("bash", &long),
-            result("read", &long),
-            result("bash", &short),
-        ]);
+        let original =
+            Message::tool_results(vec![result("first", &long), result("second", &short)]);
         let raw = Arc::new(original.clone());
         let projected = summary_message(&raw);
         let rendered = rig_memory::serialize_conversation(&[projected]);
@@ -659,8 +654,7 @@ mod tests {
         assert!(!bash.contains("early noise"));
         assert!(bash.ends_with(tail));
         assert!((1999..=2000).contains(&bash.encode_utf16().count()));
-        assert!(results[1].contains("early noise") && !results[1].contains(tail));
-        assert_eq!(results[2], short);
+        assert_eq!(results[1], short);
         assert_eq!(raw.as_ref(), &original);
         assert!(bash_tail(&"🦀".repeat(1000)).is_none());
     }
@@ -737,8 +731,8 @@ mod tests {
             ToolCall::from_wire(
                 id,
                 ToolFunction::new(
-                    ToolName::new("read").unwrap(),
-                    serde_json::json!({"path": path}),
+                    ToolName::new("bash").unwrap(),
+                    serde_json::json!({"command": format!("cat {path}")}),
                 ),
             )
         };

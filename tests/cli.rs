@@ -695,7 +695,7 @@ fn jsonl(records: &[serde_json::Value]) -> String {
 }
 
 fn session_header(id: &str, created: &str) -> serde_json::Value {
-    serde_json::json!({"type": "session", "version": 7, "id": id, "created_at": created})
+    serde_json::json!({"type": "session", "version": 8, "id": id, "created_at": created})
 }
 
 fn completed_invocation(
@@ -859,17 +859,17 @@ fn full_history_prints_only_complete_user_and_final_assistant_messages() {
     records.insert(2, serde_json::json!({
         "type": "checkpoint", "invocation": 1, "at": "2026-01-01T00:00:01Z",
         "messages": [
-            {"data": {"role": "assistant", "content": [
+            {"role": "assistant", "content": [
                 {"type": "text", "text": "INTERMEDIATE_PROSE"},
                 {"type": "toolcall", "id": {"provider": "call-1"}, "function": {
                     "name": "bash", "arguments": {"command": "TOOL_CALL_COMMAND"}
                 }}
-            ]}},
-            {"data": {"role": "user", "content": [
+            ]},
+            {"role": "user", "content": [
                 {"type": "toolresult", "call": {"provider": "call-1"}, "name": "bash", "content": [
                     {"type": "text", "text": "TOOL_RESULT_TEXT"}
                 ]}
-            ]}}
+            ]}
         ]
     }));
     for (seq, event) in records.iter_mut().enumerate().skip(1) {
@@ -1119,7 +1119,7 @@ fn history_and_show_include_interrupted_invocations_without_repairing_the_log() 
         serde_json::json!({"type":"invocation_started", "seq":3, "invocation":2, "at":at,
             "prompt":"Edit the note", "provider":"mock", "model":"test"}),
         serde_json::json!({"type":"tool_intent", "seq":4, "invocation":2, "at":at,
-            "dispatch_id":1, "step":1, "call_id":"a", "name":"edit", "args":{"path":"note.txt"}}),
+            "dispatch_id":1, "step":1, "call_id":"a", "name":"bash", "args":{"command":"printf changed > note.txt"}}),
         serde_json::json!({"type":"tool_outcome", "seq":5, "invocation":2, "at":at,
             "dispatch_id":1, "outcome":"success"}),
         serde_json::json!({"type":"tool_intent", "seq":6, "invocation":2, "at":at,
@@ -1217,7 +1217,7 @@ fn sessions_omits_unsupported_logs_without_changing_them_or_the_current_session(
     let old = seed_named_session(root, 1, created, None);
     let old_path = sessions.join(&old).join("log.jsonl");
     let old_log = jsonl(&[
-        serde_json::json!({"type":"session", "version":6, "id":&old, "created_at":created}),
+        serde_json::json!({"type":"session", "version":7, "id":&old, "created_at":created}),
         serde_json::json!({"type":"turn", "started_at":created, "completed_at":created,
             "provider":"openai", "model":"test", "prompt":"hello", "response":"done", "messages":[]}),
     ]);
@@ -1291,22 +1291,22 @@ fn invalid_headers_are_omitted_from_listing_and_rejected_by_switch() {
             "expected a JSON object",
         ),
         (
-            serde_json::json!({"type":{"session":null},"version":7,"id":&bad,"created_at":created}),
+            serde_json::json!({"type":{"session":null},"version":8,"id":&bad,"created_at":created}),
             "expected a string",
         ),
     ];
     for (version, field, value, expected) in [
-        (7, "type", None, "missing field `type`"),
+        (8, "type", None, "missing field `type`"),
         (
-            7,
+            8,
             "type",
             Some("invocation_started"),
             "expected type \"session\"",
         ),
-        (7, "id", Some("wrong-id"), "does not match directory"),
-        (7, "created_at", Some("not-a-date"), "invalid timestamp"),
+        (8, "id", Some("wrong-id"), "does not match directory"),
+        (8, "created_at", Some("not-a-date"), "invalid timestamp"),
         (5, "type", Some("session"), "unexpected header version"),
-        (8, "type", Some("session"), "unexpected header version"),
+        (9, "type", Some("session"), "unexpected header version"),
     ] {
         let mut header = session_header(&bad, created);
         header["version"] = serde_json::json!(version);
@@ -1353,7 +1353,7 @@ fn invalid_checkpoint_content_is_omitted_from_listing_and_rejected_by_show_and_s
     log.push_str(&jsonl(&[
         start,
         serde_json::json!({
-            "seq":2, "invocation":1, "at":at, "type":"checkpoint", "messages":[{"data":null}],
+            "seq":2, "invocation":1, "at":at, "type":"checkpoint", "messages":[null],
         }),
     ]));
     std::fs::write(&path, &log).unwrap();

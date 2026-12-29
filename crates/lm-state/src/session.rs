@@ -6,10 +6,7 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{SecondsFormat, Utc};
-use rig::message::{
-    DocumentMediaType, DocumentSourceKind, Image, ImageMediaType, Message, MimeType,
-    ToolResultContent, UserContent,
-};
+use rig::message::{DocumentMediaType, ImageMediaType, Message, MimeType, UserContent};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -23,9 +20,6 @@ use crate::{
     private_fs::{LockMode, lock_file, try_lock_file},
 };
 
-pub const MAX_READ_IMAGE_BYTES: usize = 10 * 1024 * 1024;
-pub const MAX_READ_IMAGES_BYTES: usize = 32 * 1024 * 1024;
-
 mod wal;
 pub use wal::{
     Boundary, Event, FailureCategory, Invocation, InvocationEnd, SessionLog, SessionWriter,
@@ -35,7 +29,7 @@ pub use wal::{
 /// Supported on-disk formats. Keep both JPEG suffixes because they are part of
 /// the content-addressed filename in existing sessions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AttachmentFormat {
+enum AttachmentFormat {
     Pdf,
     Png,
     Jpg,
@@ -45,7 +39,7 @@ pub enum AttachmentFormat {
 }
 
 impl AttachmentFormat {
-    pub fn from_extension(extension: &str) -> Option<Self> {
+    fn from_extension(extension: &str) -> Option<Self> {
         match extension.to_ascii_lowercase().as_str() {
             "pdf" => Some(Self::Pdf),
             "png" => Some(Self::Png),
@@ -68,7 +62,7 @@ impl AttachmentFormat {
         }
     }
 
-    pub fn image_type(self) -> Option<ImageMediaType> {
+    fn image_type(self) -> Option<ImageMediaType> {
         match self {
             Self::Pdf => None,
             Self::Png => Some(ImageMediaType::PNG),
@@ -78,7 +72,7 @@ impl AttachmentFormat {
         }
     }
 
-    pub fn mime(self) -> &'static str {
+    fn mime(self) -> &'static str {
         self.image_type()
             .map_or("application/pdf", |image| image.to_mime_type())
     }
@@ -124,21 +118,6 @@ impl PreparedAttachment {
             bytes,
             format,
         }
-    }
-
-    fn from_tool_image(image: &Image) -> Result<Self> {
-        let (DocumentSourceKind::Base64(data), Some(media_type)) = (&image.data, &image.media_type)
-        else {
-            return Err(Error::Agent(
-                "expected a base64 tool image with a media type".into(),
-            ));
-        };
-        let format = AttachmentFormat::from_extension(media_type.extension())
-            .ok_or_else(|| Error::Agent("unsupported tool image format".into()))?;
-        let bytes = STANDARD
-            .decode(data)
-            .map_err(|e| Error::Agent(format!("decode tool image: {e}")))?;
-        Ok(Self::from_bytes(format, bytes))
     }
 
     fn base64(&self) -> String {
@@ -236,21 +215,13 @@ impl SessionWriter {
         messages: impl IntoIterator<Item = &'a Message>,
         end: Option<InvocationEnd>,
     ) -> Result<()> {
-        let mut stored = Vec::new();
-        let mut remaining = self.image_bytes_left;
-        for message in messages {
-            let (message, left) = StoredMessage::store(message.clone(), self.session(), remaining)?;
-            remaining = left;
-            stored.push(message);
-        }
-        let checkpoint = (!stored.is_empty()).then_some(Event::Checkpoint { messages: stored });
+        let messages: Vec<_> = messages.into_iter().cloned().collect();
+        let checkpoint = (!messages.is_empty()).then_some(Event::Checkpoint { messages });
         self.append(
             checkpoint
                 .into_iter()
                 .chain(end.map(|status| Event::InvocationEnded { status })),
-        )?;
-        self.image_bytes_left = remaining;
-        Ok(())
+        )
     }
 }
 
@@ -399,107 +370,6 @@ fn load_attachment(
     })
 }
 
-fn tool_result_blocks(messages: &mut [Message]) -> impl Iterator<Item = &mut ToolResultContent> {
-    messages
-        .iter_mut()
-        .filter_map(|message| match message {
-            Message::User { content } => Some(content),
-            _ => None,
-        })
-        .flatten()
-        .filter_map(|block| match block {
-            UserContent::ToolResult(result) => Some(&mut result.content),
-            _ => None,
-        })
-        .flatten()
-}
-
-/// Keep provider-specific fields in their original message, but put large tool
-/// images in the blob store. Slots live outside the message codec, so a tool
-/// returning arbitrary JSON cannot forge an attachment marker.
-#[derive(Debug, Deserialize, Serialize)]
-pub struct StoredMessage {
-    #[serde(deserialize_with = "crate::history::deserialize_message")]
-    data: Message,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    images: Vec<ImageSlot>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-struct ImageSlot {
-    block: usize,
-    attachment: AttachmentRef,
-}
-
-impl StoredMessage {
-    fn store(mut message: Message, session: &Session, mut remaining: u64) -> Result<(Self, u64)> {
-        let mut images = Vec::new();
-        for (block, content) in tool_result_blocks(std::slice::from_mut(&mut message)).enumerate() {
-            if let ToolResultContent::Image(image) = content {
-                let attachment = PreparedAttachment::from_tool_image(image)?;
-                take_image_budget(session, attachment.bytes.len() as u64, &mut remaining)?;
-                images.push(ImageSlot {
-                    block,
-                    attachment: store_attachment(&session.attachments_dir, &attachment)?,
-                });
-                image.data = DocumentSourceKind::Unknown;
-            }
-        }
-        Ok((
-            Self {
-                data: message,
-                images,
-            },
-            remaining,
-        ))
-    }
-
-    pub fn message(&self) -> &Message {
-        &self.data
-    }
-
-    // Validate slots even for discarded messages, without opening blobs.
-    fn validate_images(&self, session: &Session, remaining: &mut u64) -> Result<()> {
-        let mut slots = self.images.iter();
-        for (block, content) in self
-            .data
-            .results()
-            .flat_map(|result| &result.content)
-            .enumerate()
-        {
-            if let ToolResultContent::Image(image) = content {
-                let slot = slots
-                    .next()
-                    .filter(|slot| slot.block == block)
-                    .ok_or_else(|| {
-                        invalid_session(session, "image has no matching attachment slot")
-                    })?;
-                if image.data != DocumentSourceKind::Unknown {
-                    return Err(invalid_session(
-                        session,
-                        "inline tool image; expected an attachment slot",
-                    ));
-                }
-                let format = attachment_format(session, &slot.attachment)?;
-                if format.image_type().is_none() || image.media_type != format.image_type() {
-                    return Err(invalid_session(
-                        session,
-                        "tool image has a mismatched media type",
-                    ));
-                }
-                take_image_budget(session, slot.attachment.size, remaining)?;
-            }
-        }
-        if slots.next().is_some() {
-            return Err(invalid_session(
-                session,
-                "attachment slot does not identify a tool image",
-            ));
-        }
-        Ok(())
-    }
-}
-
 fn invalid_session(session: &Session, message: impl Into<String>) -> Error {
     Error::InvalidSession {
         path: session.log_path.clone(),
@@ -518,23 +388,9 @@ fn persisted_format_error(error: Error) -> Error {
     }
 }
 
-fn take_image_budget(session: &Session, size: u64, remaining: &mut u64) -> Result<()> {
-    *remaining = remaining
-        .checked_sub(size)
-        .filter(|_| size <= MAX_READ_IMAGE_BYTES as u64)
-        .ok_or_else(|| {
-            invalid_session(
-                session,
-                "tool images exceed the per-image or per-invocation size limit",
-            )
-        })?;
-    Ok(())
-}
-
 /// Delay blob reads until all accepted compactions and failures have been applied.
 enum HistoryEntry {
     Prompt(String, Vec<AttachmentRef>),
-    Checkpoint(StoredMessage),
     Context(Message),
 }
 
@@ -550,19 +406,6 @@ impl HistoryEntry {
                     content.push(load(&reference)?.user_content());
                 }
                 Ok(Message::User { content })
-            }
-            Self::Checkpoint(mut stored) => {
-                // Slot indices and media types were checked during the scan.
-                let images = tool_result_blocks(std::slice::from_mut(&mut stored.data)).filter_map(
-                    |block| match block {
-                        ToolResultContent::Image(image) => Some(image),
-                        _ => None,
-                    },
-                );
-                for (image, slot) in images.zip(stored.images) {
-                    image.data = DocumentSourceKind::Base64(load(&slot.attachment)?.base64());
-                }
-                Ok(stored.data)
             }
             Self::Context(message) => Ok(message),
         }
@@ -610,7 +453,7 @@ fn session_history(session: &Session, invocations: Vec<Invocation>) -> Result<Ve
         for event in invocation.events {
             match event {
                 Event::Checkpoint { messages } if accepted > 0 => {
-                    history.extend(messages.into_iter().map(HistoryEntry::Checkpoint));
+                    history.extend(messages.into_iter().map(HistoryEntry::Context));
                     accepted -= 1;
                 }
                 Event::Compaction {

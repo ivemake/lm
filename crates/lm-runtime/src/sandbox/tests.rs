@@ -2,19 +2,6 @@ use super::*;
 use lm_state::config::{NetworkMode, SandboxImageSource};
 
 #[test]
-fn relative_paths_resolve_from_invocation_directory() {
-    let sandbox = SandboxTurn::for_test(Path::new("/tmp/project/src"));
-    assert_eq!(
-        sandbox.resolve("../Cargo.toml").unwrap(),
-        Path::new("/tmp/project/src/../Cargo.toml")
-    );
-    assert_eq!(
-        sandbox.resolve("/etc/hosts").unwrap(),
-        Path::new("/etc/hosts")
-    );
-}
-
-#[test]
 fn occupied_host_port_fails_with_mapping_context() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let host = listener.local_addr().unwrap().port();
@@ -347,8 +334,6 @@ async fn real_microvm_forwards_both_directions() {
 #[tokio::test]
 #[ignore = "requires the microsandbox runtime and hardware virtualization"]
 async fn real_microvm_default_workspace_rejects_mutation() {
-    use crate::tools::files::{self, EditArgs, ReadArgs, WriteArgs};
-
     // Exercise both context-style mounts and standalone invocation roots.
     for context in [false, true] {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
@@ -403,75 +388,25 @@ async fn real_microvm_default_workspace_rejects_mutation() {
             assert_ne!(output.code, 0, "unexpected success: {command}");
         }
         let relative = if context { "../note.txt" } else { "note.txt" };
-        for path in [
-            relative,
-            "/workspace/new.txt",
-            "/workspace/link",
-            "/tmp/workspace-link",
-        ] {
-            assert!(
-                files::write(
-                    &sandbox,
-                    WriteArgs {
-                        path: path.into(),
-                        content: "changed".into()
-                    }
-                )
-                .await
-                .is_err()
-            );
-        }
-        for path in [relative, "/workspace/link", "/tmp/workspace-link"] {
-            assert!(
-                files::edit(
-                    &sandbox,
-                    EditArgs {
-                        path: path.into(),
-                        old_text: "original".into(),
-                        new_text: "changed".into()
-                    }
-                )
-                .await
-                .is_err()
-            );
-        }
-        assert_eq!(
-            files::read(
-                &sandbox,
-                ReadArgs {
-                    path: relative.into(),
-                    offset: 1,
-                    limit: 1
-                },
-                lm_state::session::MAX_READ_IMAGE_BYTES,
+        let denied = sandbox
+            .run_shell(
+                &format!("printf changed > {relative}"),
+                Duration::from_secs(30),
+                1024,
+                None,
             )
             .await
-            .unwrap(),
-            files::ReadOutput::Text("original".into())
-        );
-
-        files::write(
-            &sandbox,
-            WriteArgs {
-                path: "/tmp/scratch".into(),
-                content: "original".into(),
-            },
-        )
-        .await
-        .unwrap();
-        files::edit(
-            &sandbox,
-            EditArgs {
-                path: "/tmp/scratch".into(),
-                old_text: "original".into(),
-                new_text: "edited".into(),
-            },
-        )
-        .await
-        .unwrap();
+            .unwrap();
+        assert_ne!(denied.code, 0);
         let output = sandbox
             .run_shell(
-                "test \"$(cat /tmp/scratch)\" = edited && printf shell > /tmp/shell-scratch",
+                &format!(
+                    r#"set -eu
+test "$(cat {relative})" = original
+printf original > /tmp/scratch
+sed -i s/original/edited/ /tmp/scratch
+test "$(cat /tmp/scratch)" = edited"#
+                ),
                 Duration::from_secs(30),
                 1024,
                 None,
@@ -514,7 +449,7 @@ async fn real_microvm_persists_workspace_and_hides_lm_state() {
     };
     let invocation_dir = temp.path().join("nested");
     std::fs::create_dir(&invocation_dir).unwrap();
-    let sandbox = SandboxTurn::start(&config, temp.path(), &invocation_dir, false, &[])
+    let sandbox = SandboxTurn::start(&config, temp.path(), &invocation_dir, true, &[])
         .await
         .unwrap();
     let output = sandbox
@@ -528,32 +463,9 @@ async fn real_microvm_persists_workspace_and_hides_lm_state() {
             .unwrap();
     assert_eq!(output.code, 0);
 
-    // File tools share the guest filesystem with the shell, including
-    // symlinks from the workspace to ephemeral guest paths.
-    use crate::tools::files::{self, EditArgs, ReadArgs, WriteArgs};
-    files::write(
-        &sandbox,
-        WriteArgs {
-            path: "tool-file.txt".into(),
-            content: "original".into(),
-        },
-    )
-    .await
-    .unwrap();
-    files::edit(
-        &sandbox,
-        EditArgs {
-            path: "tool-file.txt".into(),
-            old_text: "original".into(),
-            new_text: "edited".into(),
-        },
-    )
-    .await
-    .unwrap();
-
     let output = sandbox
         .run_shell(
-            "ln -s /tmp/lm-guest-file /workspace/guest-link",
+            "printf original > note.txt && ln -s /tmp/lm-guest-file ../guest-link && printf original > ../guest-link",
             Duration::from_secs(30),
             1024,
             None,
@@ -561,42 +473,14 @@ async fn real_microvm_persists_workspace_and_hides_lm_state() {
         .await
         .unwrap();
     assert_eq!(output.code, 0);
-    files::write(
-        &sandbox,
-        WriteArgs {
-            path: "../guest-link".into(),
-            content: "original".into(),
-        },
-    )
-    .await
-    .unwrap();
-    files::edit(
-        &sandbox,
-        EditArgs {
-            path: "../guest-link".into(),
-            old_text: "original".into(),
-            new_text: "edited".into(),
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        files::read(
-            &sandbox,
-            ReadArgs {
-                path: "/tmp/lm-guest-file".into(),
-                offset: 1,
-                limit: 1,
-            },
-            lm_state::session::MAX_READ_IMAGE_BYTES,
-        )
-        .await
-        .unwrap(),
-        files::ReadOutput::Text("edited".into())
-    );
     let output = sandbox
         .run_shell(
-            "test -L /workspace/guest-link && test \"$(cat /workspace/guest-link)\" = edited",
+            r#"set -eu
+sed -i s/original/edited/ note.txt
+test -L ../guest-link
+test "$(cat ../guest-link)" = original
+printf edited > ../guest-link
+test "$(cat /tmp/lm-guest-file)" = edited"#,
             Duration::from_secs(30),
             1024,
             None,
@@ -606,7 +490,7 @@ async fn real_microvm_persists_workspace_and_hides_lm_state() {
     assert_eq!(output.code, 0);
     sandbox.shutdown().await.unwrap();
     assert_eq!(
-        std::fs::read_to_string(invocation_dir.join("tool-file.txt")).unwrap(),
+        std::fs::read_to_string(invocation_dir.join("note.txt")).unwrap(),
         "edited"
     );
     assert_eq!(
@@ -684,7 +568,6 @@ su -s /bin/sh -c 'test "$(id -u)" != 0 && cat /skills/demo/SKILL.md >/dev/null &
 #[tokio::test]
 #[ignore = "requires the microsandbox runtime and hardware virtualization"]
 async fn real_microvm_enforces_bind_modes_and_keeps_workspace_readonly() {
-    use crate::tools::files::{self, ReadArgs, WriteArgs};
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let workspace = root.path().join("project");
     let inputs = root.path().join("inputs");
@@ -747,41 +630,6 @@ if (printf bad > /workspace/out/report); then exit 1; fi
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        for path in ["/single/note", "/fixture/note", "/workspace/out/report"] {
-            assert!(
-                files::write(
-                    &sandbox,
-                    WriteArgs {
-                        path: path.into(),
-                        content: "bad".into()
-                    }
-                )
-                .await
-                .is_err(),
-                "{path}"
-            );
-        }
-        files::write(
-            &sandbox,
-            WriteArgs {
-                path: "/output/tool-report".into(),
-                content: "tool".into(),
-            },
-        )
-        .await
-        .unwrap();
-        let read = files::read(
-            &sandbox,
-            ReadArgs {
-                path: "/single/note".into(),
-                offset: 1,
-                limit: 1,
-            },
-            lm_state::session::MAX_READ_IMAGE_BYTES,
-        )
-        .await
-        .unwrap();
-        assert_eq!(read, files::ReadOutput::Text("original".into()));
     };
     let result = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(exercise)).await;
     sandbox.shutdown().await.unwrap();
@@ -789,10 +637,6 @@ if (printf bad > /workspace/out/report); then exit 1; fi
     assert_eq!(
         std::fs::read_to_string(workspace.join("out/report")).unwrap(),
         "report"
-    );
-    assert_eq!(
-        std::fs::read_to_string(workspace.join("out/tool-report")).unwrap(),
-        "tool"
     );
     assert_eq!(
         std::fs::read_to_string(inputs.join("note")).unwrap(),
@@ -860,7 +704,7 @@ async fn real_microvm_rejects_symlinked_bind_parents_before_mounting() {
 async fn real_microvm_bash_log_is_guest_scratch_in_a_read_only_workspace() {
     use lm_core::BASH_LOG_DIR;
 
-    use crate::tools::bash::{BashArgs, run};
+    use crate::bash::{BashArgs, run};
 
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     // Cross multiple exec flow-control windows, including with binary bytes
@@ -893,13 +737,13 @@ async fn real_microvm_bash_log_is_guest_scratch_in_a_read_only_workspace() {
             None,
         )
         .await?;
-        if !small.ends_with("small") || sandbox.stat(Path::new(BASH_LOG_DIR), false).await.is_ok() {
+        if !small.ends_with("small") {
             return Err("unexpected result for small output".into());
         }
         let output = run(
             &sandbox,
             BashArgs {
-                command: "cat input.txt".into(),
+                command: format!("test ! -e {BASH_LOG_DIR} && cat input.txt"),
                 timeout_seconds: 10,
             },
             None,
@@ -918,13 +762,10 @@ async fn real_microvm_bash_log_is_guest_scratch_in_a_read_only_workspace() {
         if !path.starts_with(BASH_LOG_DIR) {
             return Err(format!("unexpected guest log location: {}", path.display()));
         }
-        if sandbox.read_bytes_limited(path, input.len()).await? != input {
-            return Err("saved log differs from the original output".into());
-        }
         let output = sandbox
             .run_shell(
                 &format!(
-                    "! grep -q ' {BASH_LOG_DIR} ' /proc/self/mountinfo && printf changed > {}",
+                    "cmp input.txt {0} && ! grep -q ' {BASH_LOG_DIR} ' /proc/self/mountinfo && printf changed > {0} && cat {0}",
                     path.display()
                 ),
                 Duration::from_secs(10),
@@ -933,7 +774,7 @@ async fn real_microvm_bash_log_is_guest_scratch_in_a_read_only_workspace() {
             )
             .await
             .map_err(|error| format!("{error:?}"))?;
-        if output.code != 0 || sandbox.read_bytes_limited(path, 7).await? != b"changed" {
+        if output.code != 0 || output.stdout != b"changed" {
             return Err("guest cannot mutate a published scratch log".into());
         }
         let timed_out = run(
@@ -1049,7 +890,7 @@ async fn real_microvm_bash_log_saves_on_ram_backed_tmpfs() {
 async fn real_microvm_bash_log_refuses_redirect_into_writable_bind() {
     use lm_core::BASH_LOG_DIR;
 
-    use crate::tools::bash::{BashArgs, run};
+    use crate::bash::{BashArgs, run};
 
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let workspace = temp.path().join("project");

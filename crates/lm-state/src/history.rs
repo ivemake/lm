@@ -29,10 +29,13 @@ fn preserves_values(original: &Value, round_tripped: &Value) -> bool {
 }
 
 /// Decode once at the WAL boundary and reject lossy provider round trips.
-pub(crate) fn deserialize_message<'de, D: serde::Deserializer<'de>>(
+pub(crate) fn deserialize_messages<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> std::result::Result<Message, D::Error> {
-    decode(Value::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+) -> std::result::Result<Vec<Message>, D::Error> {
+    Vec::<Value>::deserialize(deserializer)?
+        .into_iter()
+        .map(|value| decode(value).map_err(serde::de::Error::custom))
+        .collect()
 }
 
 fn decode(data: Value) -> Result<Message> {

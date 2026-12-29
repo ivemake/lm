@@ -245,9 +245,9 @@ mod tests {
         assert!(estimate(&request) > base);
         let base = estimate(&request);
         let tool = ToolDefinition::new(
-            ToolName::new("read").unwrap(),
-            "Read a file",
-            json!({"properties": {"path": {"type": "string"}}}),
+            ToolName::new("bash").unwrap(),
+            "Run a command",
+            json!({"properties": {"command": {"type": "string"}}}),
         );
         let request = request.tools([Arc::new(tool)]);
         assert!(estimate(&request) > base);

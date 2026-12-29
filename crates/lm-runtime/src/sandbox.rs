@@ -3,7 +3,6 @@ mod bash_logs;
 mod bash_tail;
 mod command;
 mod exec;
-mod fs;
 
 pub use command::exec_command;
 
@@ -108,15 +107,6 @@ pub(crate) struct CommandOutput {
 pub(crate) enum CommandError {
     Timeout(String),
     Message(String),
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct FileMetadata {
-    pub is_file: bool,
-    pub is_symlink: bool,
-    pub is_dir: bool,
-    pub mode: u32,
-    pub size: u64,
 }
 
 pub struct SandboxStart<'a> {

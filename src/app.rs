@@ -647,8 +647,7 @@ fn format_events(turn: &session::Invocation) -> String {
     for event in &turn.events {
         match event {
             Event::Checkpoint { messages } => {
-                for stored in messages {
-                    let message = stored.message();
+                for message in messages {
                     if let Message::Assistant(assistant) = message {
                         let text = assistant.text();
                         if !text.trim().is_empty() {

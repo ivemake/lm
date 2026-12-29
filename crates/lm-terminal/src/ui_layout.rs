@@ -1,7 +1,7 @@
 use std::io::{self, Write};
 
 use crate::{
-    event::{BashReport, BashStatus, EditSnapshot, Outcome},
+    event::{BashReport, BashStatus, Outcome},
     ui_text::display_width,
 };
 use crossterm::{
@@ -9,34 +9,15 @@ use crossterm::{
     style::{Attribute, Color, SetAttribute, SetForegroundColor},
 };
 use serde_json::Value;
-use similar::{ChangeTag, TextDiff};
 use unicode_segmentation::UnicodeSegmentation;
 
-const PATH_FOREGROUND: Color = Color::Rgb {
-    r: 80,
-    g: 200,
-    b: 220,
-};
-const REMOVED_FOREGROUND: Color = Color::Rgb {
-    r: 245,
-    g: 130,
-    b: 130,
-};
-const ADDED_FOREGROUND: Color = Color::Rgb {
-    r: 190,
-    g: 190,
-    b: 90,
-};
 const MAX_BODY_ROWS: usize = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SpanStyle {
     Normal,
     Bold,
-    Path,
     Dim,
-    Removed,
-    Added,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,7 +54,6 @@ pub(crate) fn apply_style(
                 SetAttribute(Attribute::Bold)
             )?;
         }
-        SpanStyle::Path => queue!(writer, SetForegroundColor(PATH_FOREGROUND))?,
         SpanStyle::Dim => {
             queue!(
                 writer,
@@ -81,8 +61,6 @@ pub(crate) fn apply_style(
                 SetAttribute(Attribute::Dim)
             )?;
         }
-        SpanStyle::Removed => queue!(writer, SetForegroundColor(REMOVED_FOREGROUND))?,
-        SpanStyle::Added => queue!(writer, SetForegroundColor(ADDED_FOREGROUND))?,
     }
     Ok(())
 }
@@ -92,16 +70,7 @@ pub(crate) fn pending_tool_card(name: &str, args: &str, status: &str, width: usi
         return bash_progress_card(args, &[], &[], status, width);
     }
 
-    let value = serde_json::from_str::<Value>(args).ok();
-    let path = value
-        .as_ref()
-        .and_then(|value| value.get("path"))
-        .and_then(Value::as_str);
     let mut header = vec![span(sanitize(name).to_lowercase(), SpanStyle::Bold)];
-    if let Some(path) = path {
-        header.push(span(" ", SpanStyle::Normal));
-        header.push(span(path, SpanStyle::Path));
-    }
     header.push(span(format!(" ({status})"), SpanStyle::Dim));
     let inner_width = width.max(12).saturating_sub(4).max(1);
     let mut card = vec![Vec::new()];
@@ -192,42 +161,16 @@ pub(crate) fn tool_card(
     args: &str,
     result: &str,
     outcome: &Outcome,
-    edit: Option<&EditSnapshot>,
     bash_report: Option<&BashReport>,
     width: usize,
 ) -> Vec<Line> {
-    let value = serde_json::from_str::<Value>(args).ok();
-    let path = value
-        .as_ref()
-        .and_then(|value| value.get("path"))
-        .and_then(Value::as_str);
-    let clean_name = sanitize(name).to_lowercase();
-    let mut header = vec![span(clean_name, SpanStyle::Bold)];
-    if let Some(path) = path {
-        header.push(span(" ", SpanStyle::Normal));
-        header.push(span(path, SpanStyle::Path));
-    }
-
-    let mut body = match name {
-        "read" if outcome.succeeded() && path.is_some() => Vec::new(),
-        "write" if value.is_some() => value
-            .as_ref()
-            .and_then(|value| value.get("content"))
-            .and_then(Value::as_str)
-            .map(text_lines)
-            .unwrap_or_else(|| generic_body(args, result, outcome)),
-        "edit" if value.is_some() => edit_body(value.as_ref(), edit, result, outcome),
-        "bash" if value.is_some() => bash_body(value.as_ref(), result, outcome, bash_report),
-        _ => generic_body(args, result, outcome),
+    let value = serde_json::from_str::<Value>(args)
+        .ok()
+        .filter(|_| name == "bash");
+    let body = match &value {
+        Some(args) => bash_body(args, result, outcome, bash_report),
+        None => generic_body(args, result, outcome),
     };
-
-    if !outcome.succeeded() && name != "bash" {
-        let summary = failure_summary(outcome, result);
-        if summary.trim() != result.trim() || matches!(name, "write" | "edit") {
-            body.push(line(summary));
-        }
-    }
-
     let inner_width = width.max(12).saturating_sub(4).max(1);
     let mut wrapped_body: Vec<Line> = body
         .into_iter()
@@ -235,22 +178,12 @@ pub(crate) fn tool_card(
         .collect();
     wrapped_body = trim_body(wrapped_body);
 
-    let bash_command = (name == "bash")
-        .then(|| {
-            value
-                .as_ref()
-                .and_then(|value| value.get("command"))
-                .and_then(Value::as_str)
-        })
-        .flatten();
     let mut card = vec![Vec::new()];
-    if bash_command.is_none() {
-        card.extend(wrap_line(header, inner_width));
-    }
-    if let Some(command) = bash_command {
-        let timeout = value
-            .as_ref()
-            .and_then(|value| value.get("timeout_seconds"))
+    if let Some(args) = &value
+        && let Some(command) = args.get("command").and_then(Value::as_str)
+    {
+        let timeout = args
+            .get("timeout_seconds")
             .and_then(Value::as_u64)
             .unwrap_or(120);
         card.extend(wrap_line(
@@ -259,6 +192,11 @@ pub(crate) fn tool_card(
                 span(command, SpanStyle::Bold),
                 span(format!(" (timeout {timeout}s)"), SpanStyle::Dim),
             ],
+            inner_width,
+        ));
+    } else {
+        card.extend(wrap_line(
+            vec![span(sanitize(name).to_lowercase(), SpanStyle::Bold)],
             inner_width,
         ));
     }
@@ -284,7 +222,7 @@ pub(crate) fn generic_body(args: &str, result: &str, outcome: &Outcome) -> Vec<L
 }
 
 pub(crate) fn bash_body(
-    value: Option<&Value>,
+    value: &Value,
     result: &str,
     outcome: &Outcome,
     report: Option<&BashReport>,
@@ -304,7 +242,7 @@ pub(crate) fn bash_body(
             format!("Command timed out after {seconds}s")
         } else if result.contains("timed out") {
             let timeout = value
-                .and_then(|value| value.get("timeout_seconds"))
+                .get("timeout_seconds")
                 .and_then(Value::as_u64)
                 .unwrap_or(120);
             format!("Command timed out after {timeout}s")
@@ -391,97 +329,6 @@ pub(crate) fn parse_bash_result(result: &str) -> BashResult {
     }
 }
 
-pub(crate) fn edit_body(
-    value: Option<&Value>,
-    snapshot: Option<&EditSnapshot>,
-    result: &str,
-    outcome: &Outcome,
-) -> Vec<Line> {
-    let owned;
-    let snapshot = if let Some(snapshot) = snapshot {
-        snapshot
-    } else {
-        let old_text = value
-            .and_then(|value| value.get("old_text"))
-            .and_then(Value::as_str)
-            .map_or_default(ToOwned::to_owned);
-        let new_text = value
-            .and_then(|value| value.get("new_text"))
-            .and_then(Value::as_str)
-            .map_or_default(ToOwned::to_owned);
-        owned = EditSnapshot {
-            start_line: 1,
-            before: Vec::new(),
-            after: Vec::new(),
-            old_text,
-            new_text,
-            omitted_before: false,
-            omitted_after: false,
-        };
-        &owned
-    };
-
-    let mut lines = Vec::new();
-    if snapshot.omitted_before {
-        lines.push(vec![span("…", SpanStyle::Dim)]);
-    }
-    for (number, content) in &snapshot.before {
-        lines.push(diff_line(' ', Some(*number), content, SpanStyle::Normal));
-    }
-
-    let diff = TextDiff::from_lines(&snapshot.old_text, &snapshot.new_text);
-    let mut old_number = snapshot.start_line;
-    let mut new_number = snapshot.start_line;
-    for change in diff.iter_all_changes() {
-        let content = change.value().trim_end_matches('\n');
-        match change.tag() {
-            ChangeTag::Delete => {
-                lines.push(diff_line(
-                    '-',
-                    Some(old_number),
-                    content,
-                    SpanStyle::Removed,
-                ));
-                old_number += 1;
-            }
-            ChangeTag::Insert => {
-                lines.push(diff_line('+', Some(new_number), content, SpanStyle::Added));
-                new_number += 1;
-            }
-            ChangeTag::Equal => {
-                lines.push(diff_line(' ', Some(old_number), content, SpanStyle::Normal));
-                old_number += 1;
-                new_number += 1;
-            }
-        }
-    }
-    for (number, content) in &snapshot.after {
-        lines.push(diff_line(' ', Some(*number), content, SpanStyle::Normal));
-    }
-    if snapshot.omitted_after {
-        lines.push(vec![span("…", SpanStyle::Dim)]);
-    }
-    if lines.is_empty() && !outcome.succeeded() {
-        lines.extend(text_lines(result));
-    }
-    lines
-}
-
-pub(crate) fn diff_line(
-    marker: char,
-    number: Option<usize>,
-    content: &str,
-    style: SpanStyle,
-) -> Line {
-    vec![span(
-        format!(
-            "{marker}{:>5}  {content}",
-            number.map_or_default(|number| number.to_string())
-        ),
-        style,
-    )]
-}
-
 pub(crate) fn text_lines(text: &str) -> Vec<Line> {
     let clean = sanitize(text);
     if clean.is_empty() {
@@ -553,19 +400,13 @@ pub(crate) fn wrap_line(line: Line, width: usize) -> Vec<Line> {
 
 pub(crate) fn plain_tool_label(name: &str, args: &str) -> String {
     let value = serde_json::from_str::<Value>(args).ok();
-    let detail = match name {
-        "bash" => value
-            .as_ref()
-            .and_then(|value| value.get("command"))
-            .and_then(Value::as_str)
-            .map(|command| format!(" $ {command}")),
-        _ => value
-            .as_ref()
-            .and_then(|value| value.get("path"))
-            .and_then(Value::as_str)
-            .map(|path| format!(" {path}")),
-    }
-    .unwrap_or_default();
+    let detail = value
+        .as_ref()
+        .filter(|_| name == "bash")
+        .and_then(|value| value.get("command"))
+        .and_then(Value::as_str)
+        .map(|command| format!(" $ {command}"))
+        .unwrap_or_default();
     format!("{}{}", sanitize(name), sanitize(&detail))
 }
 
@@ -576,24 +417,9 @@ pub(crate) fn plain_summary(
     outcome: &Outcome,
     bash_report: Option<&BashReport>,
 ) -> String {
-    let value = serde_json::from_str::<Value>(args).ok();
-    let detail = match name {
-        "bash" => value
-            .as_ref()
-            .and_then(|value| value.get("command"))
-            .and_then(Value::as_str)
-            .map(|command| format!(" $ {command}")),
-        _ => value
-            .as_ref()
-            .and_then(|value| value.get("path"))
-            .and_then(Value::as_str)
-            .map(|path| format!(" {path}")),
-    }
-    .unwrap_or_default();
     let mut summary = format!(
-        "{}{}: {}",
-        sanitize(name),
-        sanitize(&detail),
+        "{}: {}",
+        plain_tool_label(name, args),
         outcome_label(outcome)
     );
     if !outcome.succeeded() {

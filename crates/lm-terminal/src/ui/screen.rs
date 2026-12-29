@@ -190,9 +190,9 @@ impl Screen {
         tool
     }
 
-    fn executing(&mut self, name: &str) -> Option<&mut ActiveTool> {
+    fn executing_bash(&mut self) -> Option<&mut ActiveTool> {
         let index = self.tools.iter().copied().find(|&index| {
-            matches!(&self.entries[index].item, ActiveItem::Tool(tool) if tool.is_executing(name))
+            matches!(&self.entries[index].item, ActiveItem::Tool(tool) if tool.is_executing_bash())
         })?;
         self.entries[index].dirty = true;
         let ActiveItem::Tool(tool) = &mut self.entries[index].item else {
@@ -268,18 +268,13 @@ impl Screen {
             } => self
                 .tool(internal_call_id)
                 .finish(name, args, result, outcome),
-            UiEvent::EditPreview(snapshot) => {
-                if let Some(tool) = self.executing("edit") {
-                    tool.edit = Some(snapshot);
-                }
-            }
             UiEvent::BashFinished(report) => {
-                if let Some(tool) = self.executing("bash") {
+                if let Some(tool) = self.executing_bash() {
                     tool.bash_report = Some(report);
                 }
             }
             UiEvent::BashOutput { stream, bytes } => {
-                if let Some(tool) = self.executing("bash") {
+                if let Some(tool) = self.executing_bash() {
                     tool.append_output(stream, &bytes);
                 }
             }

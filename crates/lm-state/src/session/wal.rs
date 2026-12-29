@@ -12,13 +12,13 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    AttachmentRef, MAX_READ_IMAGES_BYTES, Session, SessionWriteGuard, StoredMessage,
-    attachment_format, now, persisted_format_error, session_history, timestamp,
+    AttachmentRef, Session, SessionWriteGuard, attachment_format, now, persisted_format_error,
+    session_history, timestamp,
 };
 use crate::history::Message;
 use lm_core::{Error, Result};
 
-const VERSION: u32 = 7;
+const VERSION: u32 = 8;
 const COMPACTION_VERSION: u32 = 1;
 
 /// A message in an immutable WAL frame. Prompts, summaries and settlement
@@ -58,7 +58,10 @@ pub enum Event {
         attachments: Vec<AttachmentRef>,
     },
     /// A closed transcript suffix. The frame commits all its messages together.
-    Checkpoint { messages: Vec<StoredMessage> },
+    Checkpoint {
+        #[serde(deserialize_with = "crate::history::deserialize_messages")]
+        messages: Vec<Message>,
+    },
     /// Replaces a prefix of this invocation's input plus committed exchanges.
     /// The inclusive boundary is authoritative. Check the cached length on replay.
     Compaction {
@@ -274,16 +277,11 @@ impl Replay {
                     if messages.is_empty() {
                         return Err("empty transcript checkpoint".into());
                     }
-                    let paired: Vec<_> = self
-                        .last_assistant
-                        .iter()
-                        .chain(messages.iter().map(StoredMessage::message))
-                        .collect();
+                    let paired: Vec<_> = self.last_assistant.iter().chain(messages).collect();
                     rig::conversation::pairing::validate(&paired)
                         .map_err(|error| error.to_string())?;
                     self.last_assistant = messages
                         .last()
-                        .map(StoredMessage::message)
                         .filter(|m| matches!(m, Message::Assistant(_)))
                         .cloned();
                     let start = self.context.len();
@@ -293,9 +291,7 @@ impl Replay {
                             index,
                         })
                     }));
-                    for (index, safe) in
-                        crate::history::suffix_starts(messages.iter().map(StoredMessage::message))
-                    {
+                    for (index, safe) in crate::history::suffix_starts(messages.iter()) {
                         if !safe && index > 0 {
                             self.context[start + index - 1] = None;
                         }
@@ -491,7 +487,6 @@ fn scan(file: &File, session: &Session, mut visit: impl FnMut(Record)) -> Result
         compacted: None,
         tools: HashMap::new(),
     };
-    let mut remaining = MAX_READ_IMAGES_BYTES as u64;
     let torn_tail = loop {
         let bytes = read_frame(&mut reader, path, &mut line)?;
         if bytes == 0 {
@@ -512,19 +507,10 @@ fn scan(file: &File, session: &Session, mut visit: impl FnMut(Record)) -> Result
         replay
             .apply(&record, at)
             .map_err(|error| invalid(path, format!("line {line_number}: {error}")))?;
-        match &record.event {
-            Event::InvocationStarted { attachments, .. } => {
-                remaining = MAX_READ_IMAGES_BYTES as u64;
-                for reference in attachments {
-                    attachment_format(session, reference)?;
-                }
+        if let Event::InvocationStarted { attachments, .. } = &record.event {
+            for reference in attachments {
+                attachment_format(session, reference)?;
             }
-            Event::Checkpoint { messages } => {
-                for stored in messages {
-                    stored.validate_images(session, &mut remaining)?;
-                }
-            }
-            _ => {}
         }
         visit(record);
         valid_len += bytes as u64;
@@ -622,7 +608,6 @@ pub struct SessionWriter {
     // The last fully paired checkpoint confirmed by a usable model response.
     accepted_checkpoints: usize,
     poisoned: bool,
-    pub(super) image_bytes_left: u64,
 }
 
 impl SessionWriter {
@@ -651,7 +636,6 @@ impl SessionWriter {
             replay,
             accepted_checkpoints: 0,
             poisoned: false,
-            image_bytes_left: super::MAX_READ_IMAGES_BYTES as u64,
         };
         if writer.replay.active.is_some() {
             // Recovery is not new activity in the old invocation.
@@ -826,7 +810,7 @@ mod tests {
             dispatch_id,
             step: 1,
             call_id: dispatch_id.to_string(),
-            name: "read".into(),
+            name: "bash".into(),
             // Valid in isolation. The record envelope adds a level of nesting.
             args: serde_json::from_str(&format!(
                 "{}0{}",
@@ -849,7 +833,7 @@ mod tests {
         assert_eq!(log.invocations[0].events.len(), 1);
         assert_eq!(
             log.invocations[0].tools().collect::<Vec<_>>(),
-            [("read", None)]
+            [("bash", None)]
         );
     }
 

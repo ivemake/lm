@@ -38,13 +38,13 @@ fn completed() -> Event {
     }
 }
 
-fn intent(id: u64, name: &str) -> Event {
+fn intent(id: u64) -> Event {
     Event::ToolIntent {
         dispatch_id: id,
         step: 1,
         call_id: id.to_string(),
-        name: name.into(),
-        args: serde_json::json!({}),
+        name: "bash".into(),
+        args: serde_json::json!({"command":"true"}),
     }
 }
 
@@ -61,19 +61,14 @@ fn calls(ids: &[&str]) -> Message {
             .map(|id| {
                 AssistantContent::ToolCall(ToolCall::from_wire(
                     *id,
-                    ToolFunction::new(ToolName::new("read").unwrap(), serde_json::json!({})),
+                    ToolFunction::new(
+                        ToolName::new("bash").unwrap(),
+                        serde_json::json!({"command":"true"}),
+                    ),
                 ))
             })
             .collect(),
     ))
-}
-
-fn read_result(id: &str, content: Vec<ToolResultContent>) -> UserContent {
-    UserContent::tool_result(
-        CallId::from_wire(id),
-        ToolName::new("read").unwrap(),
-        content,
-    )
 }
 
 #[tokio::test]
@@ -123,19 +118,19 @@ async fn torn_checkpoint_drops_the_whole_batch_but_keeps_tool_outcomes() {
         calls(&["a"]),
         Message::tool_result(
             CallId::from_wire("a"),
-            ToolName::new("read").unwrap(),
+            ToolName::new("bash").unwrap(),
             "known result",
         ),
     ];
-    writer.append([intent(1, "read"), outcome(1)]).unwrap();
+    writer.append([intent(1), outcome(1)]).unwrap();
     writer.record_checkpoint(&closed).unwrap();
-    writer.append([intent(2, "read"), outcome(2)]).unwrap();
+    writer.append([intent(2), outcome(2)]).unwrap();
     let prefix = std::fs::read(&session.log_path).unwrap();
     let batch = [
         calls(&["b"]),
         Message::tool_result(
             CallId::from_wire("b"),
-            ToolName::new("read").unwrap(),
+            ToolName::new("bash").unwrap(),
             "result from second batch",
         ),
     ];
@@ -160,7 +155,7 @@ async fn torn_checkpoint_drops_the_whole_batch_but_keeps_tool_outcomes() {
     let [.., Message::System { content }] = history.as_slice() else {
         panic!("missing interruption context")
     };
-    assert!(content.contains("Tool \"read\": succeeded"));
+    assert!(content.contains("Tool \"bash\": succeeded"));
     assert!(content.contains("Inspect its current state"));
     assert_eq!(history.len(), 4);
     drop(guard);
@@ -190,7 +185,7 @@ async fn unsupported_logs_are_never_repaired() {
     });
     for (contents, expected) in [
         (
-            header.replacen("\"version\":7", "\"version\":6", 1),
+            header.replacen("\"version\":8", "\"version\":7", 1),
             "unexpected header version",
         ),
         (format!("{header}{{\n{attempt}\n"), "line 2"),
@@ -245,7 +240,7 @@ async fn a_semantically_invalid_record_prevents_tail_repair_and_settlement() {
     drop(writer);
     let appended = serde_json::json!({
         "seq": 2, "invocation": 1, "at": now(),
-        "type": "checkpoint", "messages": [{ "data": null }],
+        "type": "checkpoint", "messages": [null],
     });
     let mut damaged = std::fs::read(&session.log_path).unwrap();
     damaged.extend_from_slice(format!("{appended}\n{{\"torn").as_bytes());
@@ -268,7 +263,7 @@ fn impossible_tool_histories() -> [(Vec<Message>, &'static str); 5] {
     let orphan = || {
         Message::tool_result(
             CallId::from_wire("orphan"),
-            ToolName::new("read").unwrap(),
+            ToolName::new("bash").unwrap(),
             "no corresponding call",
         )
     };
@@ -310,10 +305,6 @@ async fn recovery_rejects_impossible_tool_history_without_touching_the_log() {
         drop(writer);
         // Bypass append validation to simulate an already-corrupt log.
         let mut original = std::fs::read(&session.log_path).unwrap();
-        let messages: Vec<_> = messages
-            .iter()
-            .map(|message| serde_json::json!({"data": message}))
-            .collect();
         let record = serde_json::json!({
             "type": "checkpoint", "seq": 2, "invocation": 1, "at": now(), "messages": messages,
         });
@@ -340,7 +331,7 @@ async fn replay_omits_failed_first_exchange_but_keeps_tool_warning_and_accepted_
     let temp = tempfile::tempdir().unwrap();
     let session = session(temp.path()).await;
     let (mut writer, _) = start(&session, &[]).await;
-    writer.append([intent(1, "edit")]).unwrap();
+    writer.append([intent(1)]).unwrap();
     writer.fail(FailureCategory::ModelOrAgent).unwrap();
     drop(writer);
 
@@ -349,16 +340,16 @@ async fn replay_omits_failed_first_exchange_but_keeps_tool_warning_and_accepted_
         panic!("the first invocation has no complete exchange: {history:?}");
     };
     assert!(content.contains("Previous invocation 1 was failed"));
-    assert!(content.contains("Tool \"edit\": outcome unknown"));
+    assert!(content.contains("Tool \"bash\": outcome unknown"));
     let closed = [
-        calls(&["read-1"]),
+        calls(&["cat-note"]),
         Message::tool_result(
-            CallId::from_wire("read-1"),
-            ToolName::new("read").unwrap(),
+            CallId::from_wire("cat-note"),
+            ToolName::new("bash").unwrap(),
             "saved result",
         ),
     ];
-    writer.append([intent(1, "read"), outcome(1)]).unwrap();
+    writer.append([intent(1), outcome(1)]).unwrap();
     writer.record_checkpoint(&closed).unwrap();
     writer.mark_checkpoint_accepted().unwrap();
     writer.fail(FailureCategory::ModelOrAgent).unwrap();
@@ -439,45 +430,7 @@ async fn deduplicates_and_rehydrates_prompt_attachments() {
 }
 
 #[tokio::test]
-async fn restores_tool_images_in_place_without_interpreting_tool_json() {
-    let temp = tempfile::tempdir().unwrap();
-    let session = session(temp.path()).await;
-    let (mut writer, _) = start(&session, &[]).await;
-    let expected = [
-        calls(&["first", "second"]),
-        Message::User {
-            content: [("first", "aGVsbG8="), ("second", "d29ybGQ=")]
-                .into_iter()
-                .map(|(id, data)| {
-                    read_result(
-                        id,
-                        vec![
-                            ToolResultContent::json(
-                                serde_json::json!({"$lm": "stored_tool_image", "source": id}),
-                            ),
-                            ToolResultContent::image_base64(data, Some(ImageMediaType::PNG), None),
-                        ],
-                    )
-                })
-                .collect(),
-        },
-    ];
-    writer.record_checkpoint(&expected).unwrap();
-    writer.append([completed()]).unwrap();
-    drop(writer);
-    let log = std::fs::read_to_string(&session.log_path).unwrap();
-    assert!(!log.contains("aGVsbG8=") && !log.contains("d29ybGQ="));
-    let guard = read(&session).await;
-    assert_eq!(guard.history().unwrap()[1..], expected);
-
-    // Listing validates the logged image slots but does not open the blobs.
-    std::fs::remove_dir_all(&session.attachments_dir).unwrap();
-    assert!(matches!(guard.history().unwrap_err(), Error::Io { .. }));
-    assert_eq!(wal::summary(&session).unwrap().id, session.id);
-}
-
-#[tokio::test]
-async fn compacted_prompt_and_tool_images_are_validated_without_opening_blobs() {
+async fn compacted_prompt_attachments_are_validated_without_opening_blobs() {
     let temp = tempfile::tempdir().unwrap();
     let session = session(temp.path()).await;
     let attachment = PreparedAttachment::from_bytes(AttachmentFormat::Png, b"prompt".to_vec());
@@ -485,16 +438,11 @@ async fn compacted_prompt_and_tool_images_are_validated_without_opening_blobs() 
     writer
         .record_checkpoint(&[
             calls(&["a"]),
-            Message::User {
-                content: vec![read_result(
-                    "a",
-                    vec![ToolResultContent::image_base64(
-                        "aGVsbG8=",
-                        Some(ImageMediaType::PNG),
-                        None,
-                    )],
-                )],
-            },
+            Message::tool_result(
+                CallId::from_wire("a"),
+                ToolName::new("bash").unwrap(),
+                "done",
+            ),
         ])
         .unwrap();
     writer.append([completed()]).unwrap();
@@ -513,27 +461,17 @@ async fn compacted_prompt_and_tool_images_are_validated_without_opening_blobs() 
     drop(writer);
 
     let log = std::fs::read_to_string(&session.log_path).unwrap();
-    let damaged = log.replace(r#""block":0"#, r#""block":1"#);
+    let damaged = log.replace("image/png", "image/jpeg");
     assert_ne!(damaged, log);
     std::fs::write(&session.log_path, damaged).unwrap();
-    let error = read(&session).await.history().unwrap_err();
     assert!(
-        error.to_string().contains("no matching attachment slot"),
-        "{error}"
+        read(&session)
+            .await
+            .history()
+            .unwrap_err()
+            .to_string()
+            .contains("invalid attachment format")
     );
-}
-
-#[tokio::test]
-async fn tool_image_budget_is_cumulative_per_invocation() {
-    let temp = tempfile::tempdir().unwrap();
-    let session = session(temp.path()).await;
-    let mut remaining = MAX_READ_IMAGES_BYTES as u64;
-    let limit = MAX_READ_IMAGE_BYTES as u64;
-    assert!(take_image_budget(&session, limit + 1, &mut remaining).is_err());
-    for _ in 0..3 {
-        assert!(take_image_budget(&session, limit, &mut remaining).is_ok());
-    }
-    assert!(take_image_budget(&session, limit, &mut remaining).is_err());
 }
 
 #[test]
@@ -559,7 +497,7 @@ async fn rejects_a_stored_file_that_outgrew_its_reference() {
         .write(true)
         .open(path)
         .unwrap()
-        .set_len(MAX_READ_IMAGE_BYTES as u64 + 1)
+        .set_len(reference.size + 1)
         .unwrap();
     let error = load_attachment(
         &session,
@@ -694,7 +632,7 @@ async fn recovers_after_killing_a_writer_at_durable_boundaries() {
         let session = open(&Context::at(root.clone()), id).unwrap();
         let (mut writer, _) = start(&session, &[]).await;
         if boundary != "prompt" {
-            writer.append([intent(1, "edit")]).unwrap();
+            writer.append([intent(1)]).unwrap();
         }
         if matches!(boundary.as_str(), "outcome" | "complete") {
             std::fs::write(root.join("edit.txt"), "changed").unwrap();
@@ -715,15 +653,15 @@ async fn recovers_after_killing_a_writer_at_durable_boundaries() {
 
     for (boundary, tools, complete) in [
         ("prompt", &[][..], false),
-        ("intent", &[("edit", None)][..], false),
+        ("intent", &[("bash", None)][..], false),
         (
             "outcome",
-            &[("edit", Some(ToolOutcome::Success))][..],
+            &[("bash", Some(ToolOutcome::Success))][..],
             false,
         ),
         (
             "complete",
-            &[("edit", Some(ToolOutcome::Success))][..],
+            &[("bash", Some(ToolOutcome::Success))][..],
             true,
         ),
     ] {
@@ -867,7 +805,7 @@ async fn compaction_cannot_split_a_tool_batch() {
         calls(&["a"]),
         Message::tool_result(
             CallId::from_wire("a"),
-            ToolName::new("read").unwrap(),
+            ToolName::new("bash").unwrap(),
             "result",
         ),
     ];
