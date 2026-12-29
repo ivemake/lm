@@ -220,20 +220,16 @@ impl<'a> History<'a> {
             retained: 0,
         }];
         let mut retained = 0_u64;
-        let mut safe = true;
         let counter = HeuristicTokenCounter::default();
-        for end in (first..latest).rev() {
+        let region = &self.raw.chat_history[first..latest];
+        for (index, safe) in lm_state::history::suffix_starts(region.iter().map(Arc::as_ref)) {
+            let end = first + index;
             let message = self.raw.chat_history[end].as_ref();
             if end != self.user {
                 retained = retained.saturating_add(counter.count(message) as u64);
             }
             if retained >= room {
                 break;
-            }
-            if matches!(message, Message::Assistant(_)) {
-                safe = true;
-            } else if message.results().next().is_some() {
-                safe = false;
             }
             if safe {
                 cuts.push(Cut { end, retained });
@@ -463,7 +459,7 @@ pub(crate) enum Blocked {
         minimum: u64,
     },
     NoSummaryOutput,
-    SummaryCall,
+    SummaryCall(Option<u16>),
     SummaryReply,
     SummarySize {
         estimated: u64,
@@ -486,7 +482,13 @@ impl fmt::Display for Blocked {
             }
             Self::SummaryAllowance { room, minimum } => write!(f, "the rebuilt request leaves only {room} tokens for a summary (need at least {minimum}). Reduce the input or choose a larger-context model"),
             Self::NoSummaryOutput => write!(f, "the model cannot allocate at least {MIN_SUMMARY_TOKENS} output tokens for a summary. Choose a different model"),
-            Self::SummaryCall => f.write_str("the summary request failed. Try again, choose a larger-context model, or start a new session with --new"),
+            Self::SummaryCall(status) => {
+                f.write_str("the summary request failed")?;
+                if let Some(status) = status {
+                    write!(f, " (HTTP {status})")?;
+                }
+                Ok(())
+            }
             Self::SummaryReply => f.write_str("the model did not return a complete, nonempty, tool-free summary. Try again or start a new session with --new"),
             Self::SummarySize { estimated, maximum } => write!(f, "the rebuilt request did not fit the compaction limit (estimated {estimated} input tokens; maximum {maximum}) or was not smaller. Shorten the input, choose a larger-context model, or start a new session with --new"),
         }

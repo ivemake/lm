@@ -396,6 +396,13 @@ pub fn effective(paths: &ConfigPaths, context: Option<&Context>) -> Result<Effec
     })
 }
 
+fn ceiling_model(key: &str) -> Result<Option<ModelSelection>> {
+    key.strip_prefix("models.")
+        .and_then(|key| key.strip_suffix(".max_input_tokens"))
+        .map(ModelSelection::parse)
+        .transpose()
+}
+
 /// Route writes by scope and key so personal settings never enter shared config.
 pub fn set_value(
     paths: &ConfigPaths,
@@ -410,6 +417,11 @@ pub fn set_value(
         return save(&paths.global, &config);
     }
 
+    if ceiling_model(key)?.is_some() {
+        return Err(Error::Message(format!(
+            "{key} is global-only; use `lm config --global set`"
+        )));
+    }
     if key == DNS_NAMESERVERS_KEY {
         return Err(Error::Message(DNS_NAMESERVERS_GLOBAL_ONLY.into()));
     }
@@ -442,6 +454,15 @@ pub fn get(
     global: bool,
     key: &str,
 ) -> Result<String> {
+    if let Some(model) = ceiling_model(key)? {
+        return load(&paths.global)?
+            .models
+            .get(&model)
+            .map(|settings| settings.max_input_tokens.to_string())
+            .ok_or_else(|| {
+                Error::Message(format!("configuration key {key:?} is not set globally"))
+            });
+    }
     if global {
         let config = load(&paths.global)?;
         return value(&config, key)?.ok_or_else(|| {
@@ -531,14 +552,25 @@ pub fn set(config: &mut Config, key: &str, raw_value: &str) -> Result<()> {
             config.sandbox.dns_nameservers =
                 Some(parse_dns_nameservers(&addresses).map_err(Error::Message)?);
         }
-        _ => return Err(unknown_key(key)),
+        _ => {
+            let model = ceiling_model(key)?.ok_or_else(|| unknown_key(key))?;
+            let max_input_tokens = value.parse().map_err(|_| {
+                Error::Message(format!(
+                    "{key} must be a positive integer up to {}",
+                    u32::MAX
+                ))
+            })?;
+            config
+                .models
+                .insert(model, ModelConfig { max_input_tokens });
+        }
     }
     Ok(())
 }
 
 fn unknown_key(key: &str) -> Error {
     Error::Message(format!(
-        "unknown configuration key {key:?}; expected `model`, `sandbox.image`, `sandbox.memory_mib`, `sandbox.vcpus`, `sandbox.network`, `sandbox.network_allowlist`, or `{DNS_NAMESERVERS_KEY}`"
+        "unknown configuration key {key:?}; expected `model`, `models.<provider>/<model>.max_input_tokens`, `sandbox.image`, `sandbox.memory_mib`, `sandbox.vcpus`, `sandbox.network`, `sandbox.network_allowlist`, or `{DNS_NAMESERVERS_KEY}`"
     ))
 }
 

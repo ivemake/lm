@@ -444,6 +444,38 @@ fn sandbox_network_defaults_and_scope_overrides() {
 }
 
 #[test]
+fn model_input_limits_are_global_and_match_the_exact_model() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let run = |args: &[&str]| lm(temp.path(), temp.path()).args(args).output().unwrap();
+    let key = "models.openrouter/org/model.1:free.max_input_tokens";
+    assert!(run(&["init"]).status.success());
+    assert!(!run(&["config", "set", key, "8000"]).status.success());
+    assert!(
+        run(&["config", "--global", "set", key, "8000"])
+            .status
+            .success()
+    );
+    for bad in ["0", "-1", "4294967296"] {
+        assert!(
+            !run(&["config", "--global", "set", key, bad])
+                .status
+                .success()
+        );
+    }
+    assert_eq!(run(&["config", "get", key]).stdout, b"8000\n");
+    assert_eq!(run(&["config", "--global", "get", key]).stdout, b"8000\n");
+    assert!(
+        !run(&[
+            "config",
+            "get",
+            "models.openrouter/org/model.1.max_input_tokens"
+        ])
+        .status
+        .success()
+    );
+}
+
+#[test]
 fn dns_nameservers_are_global_only_and_can_be_reset() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let run = |args: &[&str]| lm(temp.path(), temp.path()).args(args).output().unwrap();

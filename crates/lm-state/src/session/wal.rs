@@ -13,8 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     AttachmentRef, MAX_READ_IMAGES_BYTES, Session, SessionWriteGuard, StoredMessage,
-    attachment_format, decode_checkpoint, now, persisted_format_error, replay_checkpoint,
-    session_history, timestamp,
+    attachment_format, now, persisted_format_error, session_history, timestamp,
 };
 use crate::history::Message;
 use lm_core::{Error, Result};
@@ -222,13 +221,14 @@ pub struct SessionLog {
 }
 
 // The same transition checker gates appends and replay. It keeps only the
-// effective message addresses, never the transcript bodies.
+// effective message addresses and the last assistant for adjacency checks.
 struct Replay {
     updated_at: DateTime<Utc>,
     next_seq: u64,
     next_invocation: usize,
     active: Option<usize>,
     checkpoint_ends: Vec<usize>,
+    last_assistant: Option<Message>,
     // Keep the original input coordinates until settlement, just like Rig.
     context: Vec<Option<Boundary>>,
     prompt: usize,
@@ -250,34 +250,13 @@ impl Replay {
         self.context.get(len.checked_sub(1)?).copied().flatten()
     }
 
-    // A checkpoint is closed, but a cut inside it must never leave a
-    // tool result without its call. Walk pairing::safe_start in reverse.
-    fn protect_pairs(&mut self, messages: &[Message]) {
-        let start = self.context.len() - messages.len();
-        let mut safe = true;
-        for i in (1..messages.len()).rev() {
-            if matches!(messages[i], Message::Assistant(_)) {
-                safe = true;
-            } else if messages[i].results().next().is_some() {
-                safe = false;
-            }
-            if !safe {
-                self.context[start + i - 1] = None;
-            }
-        }
-    }
-
-    fn apply(
-        &mut self,
-        record: &Record,
-        at: DateTime<Utc>,
-    ) -> std::result::Result<(), &'static str> {
+    fn apply(&mut self, record: &Record, at: DateTime<Utc>) -> std::result::Result<(), String> {
         if record.seq != self.next_seq {
-            return Err("nonconsecutive sequence number");
+            return Err("nonconsecutive sequence number".into());
         }
         if let Event::InvocationStarted { .. } = record.event {
             if self.active.is_some() || record.invocation != self.next_invocation {
-                return Err("unexpected invocation start");
+                return Err("unexpected invocation start".into());
             }
             self.prompt = self.context.len();
             self.context.push(Some(Boundary {
@@ -288,19 +267,39 @@ impl Replay {
             self.next_invocation += 1;
         } else {
             if self.active != Some(record.invocation) {
-                return Err("event has no matching open invocation");
+                return Err("event has no matching open invocation".into());
             }
             match &record.event {
                 Event::Checkpoint { messages } => {
                     if messages.is_empty() {
-                        return Err("empty transcript checkpoint");
+                        return Err("empty transcript checkpoint".into());
                     }
+                    let paired: Vec<_> = self
+                        .last_assistant
+                        .iter()
+                        .chain(messages.iter().map(StoredMessage::message))
+                        .collect();
+                    rig::conversation::pairing::validate(&paired)
+                        .map_err(|error| error.to_string())?;
+                    self.last_assistant = messages
+                        .last()
+                        .map(StoredMessage::message)
+                        .filter(|m| matches!(m, Message::Assistant(_)))
+                        .cloned();
+                    let start = self.context.len();
                     self.context.extend((0..messages.len()).map(|index| {
                         Some(Boundary {
                             seq: record.seq,
                             index,
                         })
                     }));
+                    for (index, safe) in
+                        crate::history::suffix_starts(messages.iter().map(StoredMessage::message))
+                    {
+                        if !safe && index > 0 {
+                            self.context[start + index - 1] = None;
+                        }
+                    }
                     self.checkpoint_ends.push(self.context.len());
                 }
                 Event::Compaction {
@@ -310,7 +309,7 @@ impl Replay {
                     summary,
                 } => {
                     if *version != COMPACTION_VERSION || summary.trim().is_empty() {
-                        return Err("invalid compaction version or summary");
+                        return Err("invalid compaction version or summary".into());
                     }
                     if self.boundary(*prefix_len) != Some(*through)
                         || *prefix_len == self.prompt + 1
@@ -318,7 +317,7 @@ impl Replay {
                             .compacted
                             .is_some_and(|(previous, _)| *prefix_len <= previous)
                     {
-                        return Err("invalid compaction boundary");
+                        return Err("invalid compaction boundary".into());
                     }
                     self.compacted = Some((
                         *prefix_len,
@@ -330,7 +329,7 @@ impl Replay {
                 }
                 Event::ToolIntent { dispatch_id, .. } => {
                     if self.tools.insert(*dispatch_id, false).is_some() {
-                        return Err("duplicate tool intent");
+                        return Err("duplicate tool intent".into());
                     }
                 }
                 Event::ToolOutcome { dispatch_id, .. } => {
@@ -345,7 +344,7 @@ impl Replay {
                     if matches!(status, InvocationEnd::Completed { .. })
                         && self.tools.values().any(|done| !done)
                     {
-                        return Err("successful invocation has a tool with unknown outcome");
+                        return Err("successful invocation has a tool with unknown outcome".into());
                     }
                     if let InvocationEnd::Failed {
                         accepted_checkpoints,
@@ -353,9 +352,10 @@ impl Replay {
                     } = status
                         && *accepted_checkpoints > self.checkpoint_ends.len()
                     {
-                        return Err("accepted checkpoint count exceeds committed history");
+                        return Err("accepted checkpoint count exceeds committed history".into());
                     }
                     self.active = None;
+                    self.last_assistant = None;
                     if let InvocationEnd::Failed {
                         accepted_checkpoints,
                         ..
@@ -368,7 +368,7 @@ impl Replay {
                     }
                     if let Some((end, summary)) = self.compacted.take() {
                         if end > self.context.len() {
-                            return Err("compaction covers rejected history");
+                            return Err("compaction covers rejected history".into());
                         }
                         project(&mut self.context, self.prompt, end, Some(summary));
                     }
@@ -473,11 +473,7 @@ struct Scan {
     torn_tail: bool,
 }
 
-fn scan(
-    file: &File,
-    session: &Session,
-    mut visit: impl FnMut(Record) -> Result<()>,
-) -> Result<Scan> {
+fn scan(file: &File, session: &Session, mut visit: impl FnMut(Record)) -> Result<Scan> {
     let path = &session.log_path;
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
@@ -489,11 +485,13 @@ fn scan(
         next_invocation: 1,
         active: None,
         checkpoint_ends: Vec::new(),
+        last_assistant: None,
         context: Vec::new(),
         prompt: 0,
         compacted: None,
         tools: HashMap::new(),
     };
+    let mut remaining = MAX_READ_IMAGES_BYTES as u64;
     let torn_tail = loop {
         let bytes = read_frame(&mut reader, path, &mut line)?;
         if bytes == 0 {
@@ -503,20 +501,32 @@ fn scan(
             break true;
         }
         let line_number = replay.next_seq + 1;
-        let record = decode_record(&line, path, line_number)?;
+        let record = serde_json::from_slice::<Record>(&line).map_err(|error| {
+            let invocation = replay.active.unwrap_or(replay.next_invocation);
+            invalid(
+                path,
+                format!("line {line_number}: invocation {invocation}: {error}"),
+            )
+        })?;
         let at = timestamp(&record.at, path)?;
         replay
             .apply(&record, at)
             .map_err(|error| invalid(path, format!("line {line_number}: {error}")))?;
-        if let Event::Checkpoint { messages } = &record.event
-            && messages.len() > 1
-        {
-            let decoded = decode_checkpoint(messages, None).map_err(|error| {
-                invalid(path, format!("invocation {}: {error}", record.invocation))
-            })?;
-            replay.protect_pairs(&decoded);
+        match &record.event {
+            Event::InvocationStarted { attachments, .. } => {
+                remaining = MAX_READ_IMAGES_BYTES as u64;
+                for reference in attachments {
+                    attachment_format(session, reference)?;
+                }
+            }
+            Event::Checkpoint { messages } => {
+                for stored in messages {
+                    stored.validate_images(session, &mut remaining)?;
+                }
+            }
+            _ => {}
         }
-        visit(record)?;
+        visit(record);
         valid_len += bytes as u64;
     };
     Ok(Scan {
@@ -530,33 +540,30 @@ fn scan(
 
 fn read_log(file: &File, session: &Session) -> Result<(Scan, Vec<Invocation>)> {
     let mut invocations: Vec<Invocation> = Vec::new();
-    let scan = scan(file, session, |record| {
-        match record.event {
-            Event::InvocationStarted {
+    let scan = scan(file, session, |record| match record.event {
+        Event::InvocationStarted {
+            prompt,
+            provider,
+            model,
+            attachments,
+        } => {
+            invocations.push(Invocation {
+                id: record.invocation,
                 prompt,
                 provider,
                 model,
                 attachments,
-            } => {
-                invocations.push(Invocation {
-                    id: record.invocation,
-                    prompt,
-                    provider,
-                    model,
-                    attachments,
-                    events: Vec::new(),
-                    end: None,
-                });
-            }
-            event => {
-                let invocation = invocations.last_mut().expect("validated invocation start");
-                match event {
-                    Event::InvocationEnded { status } => invocation.end = Some(status),
-                    event => invocation.events.push(event),
-                }
+                events: Vec::new(),
+                end: None,
+            });
+        }
+        event => {
+            let invocation = invocations.last_mut().expect("validated invocation start");
+            match event {
+                Event::InvocationEnded { status } => invocation.end = Some(status),
+                event => invocation.events.push(event),
             }
         }
-        Ok(())
     })
     .map_err(persisted_format_error)?;
     Ok((scan, invocations))
@@ -573,40 +580,10 @@ pub(super) fn load(session: &Session) -> Result<SessionLog> {
 
 pub(super) fn summary(session: &Session) -> Result<super::SessionSummary> {
     let mut first_prompt = None;
-    let mut last_assistant = None;
-    let mut remaining = MAX_READ_IMAGES_BYTES as u64;
     let scan = scan(&open(session, false)?, session, |record| {
-        match record.event {
-            Event::InvocationStarted {
-                prompt,
-                attachments,
-                ..
-            } => {
-                if first_prompt.is_none() {
-                    first_prompt = Some(prompt);
-                }
-                for reference in &attachments {
-                    attachment_format(session, reference)?;
-                }
-                last_assistant = None;
-                remaining = MAX_READ_IMAGES_BYTES as u64;
-            }
-            Event::Checkpoint { messages } => {
-                // Validate without loading attachment blobs. Retain only the last
-                // assistant message to check adjacency across checkpoints.
-                let mut decoded = replay_checkpoint(
-                    session,
-                    record.invocation,
-                    &messages,
-                    last_assistant.as_ref(),
-                    &mut remaining,
-                    false,
-                )?;
-                last_assistant = decoded.pop().filter(|m| matches!(m, Message::Assistant(_)));
-            }
-            _ => {}
+        if let Event::InvocationStarted { prompt, .. } = record.event {
+            first_prompt.get_or_insert(prompt);
         }
-        Ok(())
     })
     .map_err(persisted_format_error)?;
     Ok(super::SessionSummary {
@@ -636,19 +613,12 @@ fn encode(record: &impl Serialize, path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn decode_record(bytes: &[u8], path: &Path, line_number: u64) -> Result<Record> {
-    serde_json::from_slice(bytes)
-        .map_err(|error| invalid(path, format!("line {line_number}: {error}")))
-}
-
 /// The writer owns the exclusive lock, and never rereads or replaces the log.
 /// If a write/flush fails its state is no longer safe to use.
 pub struct SessionWriter {
     guard: SessionWriteGuard,
     file: File,
     replay: Replay,
-    // A closed checkpoint can affect the next one only through assistant adjacency.
-    last_assistant: Option<Message>,
     // The last fully paired checkpoint confirmed by a usable model response.
     accepted_checkpoints: usize,
     poisoned: bool,
@@ -668,10 +638,8 @@ impl SessionWriter {
             },
             invocations,
         ) = read_log(&file, session)?;
-        // A structurally valid frame may still contain invalid messages or
-        // attachment references. Refuse recovery without touching the log.
-        let history = session_history(session, &invocations).map_err(persisted_format_error)?;
-        drop(invocations);
+        // Verify retained blobs before repairing a torn tail.
+        let history = session_history(session, invocations).map_err(persisted_format_error)?;
         if torn_tail {
             file.set_len(valid_len)
                 .map_err(|e| Error::io("repair torn tail of", &session.log_path, e))?;
@@ -681,9 +649,6 @@ impl SessionWriter {
             guard,
             file,
             replay,
-            // The previous invocation was already validated above and will
-            // only receive an interruption marker.
-            last_assistant: None,
             accepted_checkpoints: 0,
             poisoned: false,
             image_bytes_left: super::MAX_READ_IMAGES_BYTES as u64,
@@ -798,26 +763,13 @@ impl SessionWriter {
             // Serialization can succeed at depths the WAL decoder rejects.
             // Check the full envelope before any frame in the batch is written.
             let line = record.seq + 1;
-            let record = decode_record(&frame, path, line)?;
+            let record = serde_json::from_slice::<Record>(&frame)
+                .map_err(|error| invalid(path, format!("line {line}: {error}")))?;
             self.replay
                 .apply(&record, timestamp)
                 .map_err(|e| invalid(path, e))?;
-            match record.event {
-                Event::Checkpoint { messages } => {
-                    let mut decoded = decode_checkpoint(&messages, self.last_assistant.as_ref())
-                        .map_err(|error| invalid(path, format!("line {line}: {error}")))?;
-                    self.replay.protect_pairs(&decoded);
-                    self.last_assistant =
-                        decoded.pop().filter(|m| matches!(m, Message::Assistant(_)));
-                }
-                Event::InvocationEnded { .. } => {
-                    self.last_assistant = None;
-                    self.accepted_checkpoints = 0;
-                }
-                Event::InvocationStarted { .. }
-                | Event::Compaction { .. }
-                | Event::ToolIntent { .. }
-                | Event::ToolOutcome { .. } => {}
+            if matches!(record.event, Event::InvocationEnded { .. }) {
+                self.accepted_checkpoints = 0;
             }
             bytes.extend(frame);
         }

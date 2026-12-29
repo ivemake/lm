@@ -1,5 +1,6 @@
 use super::*;
 use crate::context;
+use rig::conversation::pairing;
 use rig::message::{AssistantContent, AssistantMessage, CallId, ToolCall, ToolFunction, ToolName};
 
 async fn session(root: &Path) -> Session {
@@ -473,6 +474,53 @@ async fn restores_tool_images_in_place_without_interpreting_tool_json() {
     std::fs::remove_dir_all(&session.attachments_dir).unwrap();
     assert!(matches!(guard.history().unwrap_err(), Error::Io { .. }));
     assert_eq!(wal::summary(&session).unwrap().id, session.id);
+}
+
+#[tokio::test]
+async fn compacted_prompt_and_tool_images_are_validated_without_opening_blobs() {
+    let temp = tempfile::tempdir().unwrap();
+    let session = session(temp.path()).await;
+    let attachment = PreparedAttachment::from_bytes(AttachmentFormat::Png, b"prompt".to_vec());
+    let (mut writer, _) = start(&session, &[attachment]).await;
+    writer
+        .record_checkpoint(&[
+            calls(&["a"]),
+            Message::User {
+                content: vec![read_result(
+                    "a",
+                    vec![ToolResultContent::image_base64(
+                        "aGVsbG8=",
+                        Some(ImageMediaType::PNG),
+                        None,
+                    )],
+                )],
+            },
+        ])
+        .unwrap();
+    writer.append([completed()]).unwrap();
+    drop(writer);
+    let (mut writer, _) = start(&session, &[]).await;
+    writer.record_compaction(3, "saved".into()).unwrap();
+    writer.append([completed()]).unwrap();
+    drop(writer);
+
+    std::fs::remove_dir_all(&session.attachments_dir).unwrap();
+    let history = read(&session).await.history().unwrap();
+    assert_eq!(history.len(), 2);
+    assert!(history[0].rag_text().unwrap().ends_with("saved"));
+    let (writer, resumed) = start(&session, &[]).await;
+    assert_eq!(resumed, history);
+    drop(writer);
+
+    let log = std::fs::read_to_string(&session.log_path).unwrap();
+    let damaged = log.replace(r#""block":0"#, r#""block":1"#);
+    assert_ne!(damaged, log);
+    std::fs::write(&session.log_path, damaged).unwrap();
+    let error = read(&session).await.history().unwrap_err();
+    assert!(
+        error.to_string().contains("no matching attachment slot"),
+        "{error}"
+    );
 }
 
 #[tokio::test]

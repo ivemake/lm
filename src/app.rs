@@ -548,7 +548,7 @@ async fn show(
         ))
     })?;
     if events {
-        return Ok(format_events(&selected, &current.log_path)?.into());
+        return Ok(format_events(&selected).into());
     }
     Ok(CommandOutput::Transcript {
         metadata: String::new(),
@@ -633,7 +633,7 @@ fn saved_turn(turn: session::Invocation) -> SavedTurn {
     }
 }
 
-fn format_events(turn: &session::Invocation, log_path: &Path) -> Result<String> {
+fn format_events(turn: &session::Invocation) -> String {
     use lm_terminal::sanitize;
     use std::fmt::Write as _;
 
@@ -648,14 +648,8 @@ fn format_events(turn: &session::Invocation, log_path: &Path) -> Result<String> 
         match event {
             Event::Checkpoint { messages } => {
                 for stored in messages {
-                    let message =
-                        stored
-                            .decode()
-                            .map_err(|error| Error::UnsupportedSessionFormat {
-                                path: log_path.into(),
-                                message: format!("invocation {}: {error}", turn.id),
-                            })?;
-                    if let Message::Assistant(assistant) = &message {
+                    let message = stored.message();
+                    if let Message::Assistant(assistant) = message {
                         let text = assistant.text();
                         if !text.trim().is_empty() {
                             let _ = writeln!(output, "\nAssistant:\n{}", sanitize(&text));
@@ -699,7 +693,17 @@ fn format_events(turn: &session::Invocation, log_path: &Path) -> Result<String> 
             } => {
                 let _ = writeln!(output, "Tool outcome {dispatch_id}: {}", outcome.label());
             }
-            Event::Compaction { .. } => {}
+            Event::Compaction {
+                prefix_len,
+                summary,
+                ..
+            } => {
+                let _ = writeln!(
+                    output,
+                    "\nContext summary (prefix length {prefix_len}):\n{}",
+                    sanitize(summary)
+                );
+            }
             Event::InvocationStarted { .. } | Event::InvocationEnded { .. } => {
                 unreachable!("replay projects lifecycle into invocation fields")
             }
@@ -711,7 +715,7 @@ fn format_events(turn: &session::Invocation, log_path: &Path) -> Result<String> 
         }
     }
     let _ = writeln!(output, "\nStatus: {}", turn.status());
-    Ok(output)
+    output
 }
 
 fn single_line_prompt(value: &str) -> String {
@@ -1212,6 +1216,21 @@ max_input_tokens = 5000
             relative_time(now - chrono::Duration::milliseconds(999), now),
             "0 seconds ago"
         );
+    }
+
+    #[test]
+    fn events_show_sanitized_compaction_summary() {
+        let mut invocation = turn(1, "question", "answer");
+        invocation.events.push(
+            serde_json::from_value(serde_json::json!({
+                "type": "compaction", "version": 1, "through": {"seq": 2, "index": 0},
+                "prefix_len": 3, "summary": "saved progress\u{1b}[2J"
+            }))
+            .unwrap(),
+        );
+        let output = format_events(&invocation);
+        assert!(output.contains("Context summary (prefix length 3):\nsaved progress"));
+        assert!(!output.contains('\u{1b}'));
     }
 
     #[test]

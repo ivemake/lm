@@ -72,24 +72,32 @@ impl RetryingModel {
         previous: Option<&Summary>,
         targets: Targets,
         original_size: u64,
+        required: bool,
         dispatch: &Dispatch,
     ) -> Result<(Summary, Arc<CompletionRequest>), Blocked> {
         let plan = history.prepare(previous, &self.budget, targets)?;
-        // Bypass this handler, the agent, and terminal deltas. In particular,
-        // a failed summary call cannot recursively compact or trigger backoff.
-        let answer = self
-            .inner
-            .handle(
-                EffectKind::Completion {
-                    request: Arc::new(plan.request.clone()),
-                    stream: dispatch.is_stream(),
-                },
-                Self::attempt_dispatch(dispatch),
-            )
-            .await
-            .into_outcome()
-            .await
-            .map_err(|_| Blocked::SummaryCall)?;
+        // Retry the same summary input without recursively compacting it or
+        // exposing its stream to the terminal.
+        let kind = EffectKind::Completion {
+            request: Arc::new(plan.request.clone()),
+            stream: dispatch.is_stream(),
+        };
+        let mut backoff = Backoff::default();
+        let answer = loop {
+            match self
+                .inner
+                .handle(kind.clone(), Self::attempt_dispatch(dispatch))
+                .await
+                .into_outcome()
+                .await
+            {
+                Ok(answer) => break answer,
+                Err(error) if required && error.is_retryable() && !error.is_context_overflow() => {
+                    backoff.wait(&self.events, &error).await;
+                }
+                Err(error) => return Err(Blocked::SummaryCall(error.http_status)),
+            }
+        };
         let Answered::Completion(response) = answer else {
             return Err(Blocked::SummaryReply);
         };
@@ -245,9 +253,17 @@ impl Serve for RetryingModel {
         if size > soft {
             // If the request cannot be sent unchanged, the headroom is a
             // preference, not a reason to reject an otherwise valid rebuild.
-            let targets = Targets::proactive(soft, if size > hard { hard } else { soft });
+            let required = size > hard;
+            let targets = Targets::proactive(soft, if required { hard } else { soft });
             match self
-                .compact(&history, summary.as_ref(), targets, size, &dispatch)
+                .compact(
+                    &history,
+                    summary.as_ref(),
+                    targets,
+                    size,
+                    required,
+                    &dispatch,
+                )
                 .await
             {
                 Ok((next, rebuilt)) => {
@@ -305,6 +321,7 @@ impl Serve for RetryingModel {
                         summary.as_ref(),
                         Targets::recovery(tighter),
                         size,
+                        true,
                         &dispatch,
                     )
                     .await
@@ -689,10 +706,61 @@ mod tests {
         assert!(estimate(&sent[3]) < estimate(&sent[1]));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn mandatory_summary_retries_transient_errors_without_replanning() {
+        let model = MockCompletionModel::from_stream_turns([
+            vec![MockStreamEvent::Error(MockError::ProviderResponse(
+                rig::ProviderResponseError::new(reqwest::StatusCode::TOO_MANY_REQUESTS, "private"),
+            ))],
+            vec![
+                MockStreamEvent::text("summary"),
+                MockStreamEvent::final_response_with_total_tokens(0),
+            ],
+            vec![
+                MockStreamEvent::text("answer"),
+                MockStreamEvent::final_response_with_total_tokens(0),
+            ],
+        ]);
+        let handler = handler(model.clone(), 2_000);
+        let input = request(&"x".repeat(6_000)).document(Document {
+            id: "instructions".into(),
+            text: "d".repeat(2_800),
+            additional_props: Default::default(),
+        });
+        assert!(estimate(&input) > 2_000);
+        send(&handler, input, true).await.unwrap();
+        let sent = model.requests();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[0].chat_history, sent[1].chat_history);
+        assert!(sent[1].tools.is_empty() && !sent[2].tools.is_empty());
+    }
+
+    #[tokio::test]
+    async fn permanent_summary_failure_reports_status_without_exposing_provider_body() {
+        let model = MockCompletionModel::from_turns([MockTurn::provider_response_error(
+            reqwest::StatusCode::UNAUTHORIZED,
+            "private summary error",
+            "id",
+        )]);
+        let handler = handler(model.clone(), 2_000);
+        let input = request(&"x".repeat(6_000)).message(Message::assistant("y".repeat(3_000)));
+        let error = send(&handler, input, false).await.unwrap_err();
+        assert!(
+            error.message.contains("summary request failed (HTTP 401)"),
+            "{error}"
+        );
+        assert!(!error.message.contains("private summary error"));
+        assert_eq!(model.request_count(), 1);
+    }
+
     #[tokio::test]
     async fn failed_proactive_summary_falls_back_only_under_the_hard_limit() {
         let model = MockCompletionModel::from_turns([
-            MockTurn::request_error("private summary error"),
+            MockTurn::provider_response_error(
+                reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                "private summary error",
+                "id",
+            ),
             MockTurn::text("answer"),
         ]);
         let input = request(&"x".repeat(3_800)).document(Document {
