@@ -1,4 +1,6 @@
 mod agent;
+mod budget;
+mod compaction;
 mod model;
 mod oauth;
 mod progress;

@@ -1,5 +1,6 @@
 use super::*;
 use crate::context;
+use rig::conversation::pairing;
 use rig::message::{AssistantContent, AssistantMessage, CallId, ToolCall, ToolFunction, ToolName};
 
 async fn session(root: &Path) -> Session {
@@ -476,6 +477,53 @@ async fn restores_tool_images_in_place_without_interpreting_tool_json() {
 }
 
 #[tokio::test]
+async fn compacted_prompt_and_tool_images_are_validated_without_opening_blobs() {
+    let temp = tempfile::tempdir().unwrap();
+    let session = session(temp.path()).await;
+    let attachment = PreparedAttachment::from_bytes(AttachmentFormat::Png, b"prompt".to_vec());
+    let (mut writer, _) = start(&session, &[attachment]).await;
+    writer
+        .record_checkpoint(&[
+            calls(&["a"]),
+            Message::User {
+                content: vec![read_result(
+                    "a",
+                    vec![ToolResultContent::image_base64(
+                        "aGVsbG8=",
+                        Some(ImageMediaType::PNG),
+                        None,
+                    )],
+                )],
+            },
+        ])
+        .unwrap();
+    writer.append([completed()]).unwrap();
+    drop(writer);
+    let (mut writer, _) = start(&session, &[]).await;
+    writer.record_compaction(3, "saved".into()).unwrap();
+    writer.append([completed()]).unwrap();
+    drop(writer);
+
+    std::fs::remove_dir_all(&session.attachments_dir).unwrap();
+    let history = read(&session).await.history().unwrap();
+    assert_eq!(history.len(), 2);
+    assert!(history[0].rag_text().unwrap().ends_with("saved"));
+    let (writer, resumed) = start(&session, &[]).await;
+    assert_eq!(resumed, history);
+    drop(writer);
+
+    let log = std::fs::read_to_string(&session.log_path).unwrap();
+    let damaged = log.replace(r#""block":0"#, r#""block":1"#);
+    assert_ne!(damaged, log);
+    std::fs::write(&session.log_path, damaged).unwrap();
+    let error = read(&session).await.history().unwrap_err();
+    assert!(
+        error.to_string().contains("no matching attachment slot"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn tool_image_budget_is_cumulative_per_invocation() {
     let temp = tempfile::tempdir().unwrap();
     let session = session(temp.path()).await;
@@ -719,4 +767,124 @@ async fn recovers_after_killing_a_writer_at_durable_boundaries() {
         );
         assert_eq!(read(&session).await.load().unwrap().invocations[1].id, 2);
     }
+}
+
+#[tokio::test]
+async fn compaction_recovery_uses_the_last_complete_frame_and_stable_boundaries() {
+    let temp = tempfile::tempdir().unwrap();
+    let session = session(temp.path()).await;
+    let attachment = PreparedAttachment::from_bytes(AttachmentFormat::Pdf, b"file".to_vec());
+    let (mut writer, _) = start(&session, std::slice::from_ref(&attachment)).await;
+    writer
+        .complete([&Message::assistant("raw")], "raw".into())
+        .unwrap();
+    drop(writer);
+    let original = std::fs::read(&session.log_path).unwrap();
+
+    let (mut writer, _) = start(&session, &[]).await;
+    writer.record_compaction(2, "first".into()).unwrap();
+    writer
+        .record_checkpoint([&Message::assistant("progress")])
+        .unwrap();
+    writer.mark_checkpoint_accepted().unwrap();
+    writer.record_compaction(4, "replacement".into()).unwrap();
+    drop(writer);
+    let mut bytes = std::fs::read(&session.log_path).unwrap();
+    assert!(bytes.starts_with(&original));
+    assert_eq!(bytes.pop(), Some(b'\n'));
+    std::fs::write(&session.log_path, &bytes).unwrap();
+    let interrupted = read(&session).await.history().unwrap();
+    assert!(interrupted[0].rag_text().unwrap().ends_with("first"));
+    assert_eq!(interrupted[1], Message::user("hello"));
+    assert_eq!(interrupted[2], Message::assistant("progress"));
+    assert!(matches!(interrupted[3], Message::System { .. }));
+    assert_eq!(std::fs::read(&session.log_path).unwrap(), bytes);
+
+    let (mut writer, recovered) = start(&session, &[]).await;
+    assert_eq!(recovered, interrupted);
+    writer.record_compaction(1, "shorter".into()).unwrap();
+    writer.record_compaction(4, "rolled".into()).unwrap();
+    drop(writer); // Crash after a complete summary but before settlement.
+    let (mut writer, history) = start(&session, &[]).await;
+    assert_eq!(history.len(), 3);
+    assert!(history[0].rag_text().unwrap().ends_with("rolled"));
+    assert_eq!(history[1], Message::user("hello"));
+    assert!(matches!(history[2], Message::System { .. }));
+    writer.interrupt().unwrap();
+    drop(writer);
+    let log = read(&session).await.load().unwrap();
+    assert_eq!(log.invocations[0].response(), Some("raw"));
+    assert_eq!(
+        std::fs::read(
+            session
+                .attachments_dir
+                .join(attachment_filename(&attachment))
+        )
+        .unwrap(),
+        b"file"
+    );
+}
+
+#[tokio::test]
+async fn invalid_compaction_frames_prevent_repair() {
+    for field in ["version", "through", "prefix_len", "summary"] {
+        let temp = tempfile::tempdir().unwrap();
+        let session = session(temp.path()).await;
+        let (mut writer, _) = start(&session, &[]).await;
+        writer
+            .record_checkpoint([&Message::assistant("progress")])
+            .unwrap();
+        writer.mark_checkpoint_accepted().unwrap();
+        writer.record_compaction(2, "summary".into()).unwrap();
+        drop(writer);
+        let mut bytes = std::fs::read(&session.log_path).unwrap();
+        bytes.pop();
+        let start = bytes.iter().rposition(|b| *b == b'\n').unwrap() + 1;
+        let mut frame: serde_json::Value = serde_json::from_slice(&bytes[start..]).unwrap();
+        match field {
+            "through" => frame[field]["seq"] = 999.into(),
+            "summary" => frame[field] = " ".into(),
+            _ => frame[field] = 999.into(),
+        }
+        bytes.truncate(start);
+        writeln!(bytes, "{frame}").unwrap();
+        bytes.extend_from_slice(b"{");
+        std::fs::write(&session.log_path, &bytes).unwrap();
+        assert!(matches!(
+            read(&session).await.history(),
+            Err(Error::UnsupportedSessionFormat { .. })
+        ));
+        assert_eq!(std::fs::read(&session.log_path).unwrap(), bytes);
+    }
+}
+
+#[tokio::test]
+async fn compaction_cannot_split_a_tool_batch() {
+    let temp = tempfile::tempdir().unwrap();
+    let session = session(temp.path()).await;
+    let (mut writer, _) = start(&session, &[]).await;
+    let batch = [
+        calls(&["a"]),
+        Message::tool_result(
+            CallId::from_wire("a"),
+            ToolName::new("read").unwrap(),
+            "result",
+        ),
+    ];
+    writer.record_checkpoint(&batch).unwrap();
+    writer.mark_checkpoint_accepted().unwrap();
+    let original = std::fs::read(&session.log_path).unwrap();
+    assert!(writer.record_compaction(2, "split".into()).is_err());
+    assert_eq!(std::fs::read(&session.log_path).unwrap(), original);
+    writer.record_compaction(3, "accepted".into()).unwrap();
+    writer
+        .record_checkpoint([&Message::assistant("rejected")])
+        .unwrap();
+    writer.fail(FailureCategory::ModelOrAgent).unwrap();
+    drop(writer);
+    let history = read(&session).await.history().unwrap();
+    assert_eq!(history.len(), 3);
+    assert_eq!(history[0], Message::user("hello"));
+    assert!(history[1].rag_text().unwrap().ends_with("accepted"));
+    assert!(matches!(history[2], Message::System { .. }));
 }

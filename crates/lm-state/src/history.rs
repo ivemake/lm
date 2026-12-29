@@ -1,5 +1,5 @@
 pub use rig::message::Message;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 
 use lm_core::error::{Error, Result};
@@ -28,30 +28,40 @@ fn preserves_values(original: &Value, round_tripped: &Value) -> bool {
     }
 }
 
-/// One opaque provider message, encoded with the current Rig codec.
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(transparent)]
-pub(crate) struct EncodedMessage(Value);
+/// Decode once at the WAL boundary and reject lossy provider round trips.
+pub(crate) fn deserialize_message<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Message, D::Error> {
+    decode(Value::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+}
 
-impl EncodedMessage {
-    pub(crate) fn decode(&self) -> Result<Message> {
-        let message = Message::deserialize(&self.0)
-            .map_err(|error| Error::Agent(format!("decode session message: {error}")))?;
-        let round_trip = serde_json::to_value(&message)
-            .map_err(|error| Error::Agent(format!("encode session message: {error}")))?;
-        if !preserves_values(&self.0, &round_trip) {
-            return Err(Error::Agent(
-                "session message contains fields the current codec cannot preserve".into(),
-            ));
+fn decode(data: Value) -> Result<Message> {
+    let message = Message::deserialize(&data)
+        .map_err(|error| Error::Agent(format!("decode session message: {error}")))?;
+    let round_trip = serde_json::to_value(&message)
+        .map_err(|error| Error::Agent(format!("encode session message: {error}")))?;
+    if !preserves_values(&data, &round_trip) {
+        return Err(Error::Agent(
+            "session message contains fields the current codec cannot preserve".into(),
+        ));
+    }
+    Ok(message)
+}
+
+/// Rig's pairing::safe_start rule in one reverse pass over a closed region.
+/// Each flag says whether a suffix may begin at that message.
+pub fn suffix_starts<'a>(
+    messages: impl DoubleEndedIterator<Item = &'a Message> + ExactSizeIterator,
+) -> impl Iterator<Item = (usize, bool)> {
+    let mut safe = true;
+    messages.enumerate().rev().map(move |(index, message)| {
+        if matches!(message, Message::Assistant(_)) {
+            safe = true;
+        } else if message.results().next().is_some() {
+            safe = false;
         }
-        Ok(message)
-    }
-
-    pub(crate) fn encode(message: &Message) -> Result<Self> {
-        serde_json::to_value(message)
-            .map(Self)
-            .map_err(|error| Error::Agent(format!("encode session message: {error}")))
-    }
+        (index, safe)
+    })
 }
 
 #[cfg(test)]
@@ -81,20 +91,19 @@ mod tests {
     fn current_message_roundtrips() {
         let message = Message::user("hello");
         assert_eq!(
-            EncodedMessage::encode(&message).unwrap().decode().unwrap(),
+            decode(serde_json::to_value(&message).unwrap()).unwrap(),
             message
         );
     }
 
     #[test]
     fn rejects_fields_the_current_codec_would_discard() {
-        let message = EncodedMessage(json!({
+        let message = json!({
             "role":"assistant",
             "content":[{"type":"text","text":"hello","unrecognized":true}]
-        }));
+        });
         assert!(
-            message
-                .decode()
+            decode(message)
                 .unwrap_err()
                 .to_string()
                 .contains("cannot preserve")

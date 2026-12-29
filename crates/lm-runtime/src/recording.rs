@@ -23,6 +23,7 @@ struct State {
     writer: SessionWriter,
     input_len: usize,
     recorded: usize,
+    pending_compaction: Option<(usize, String)>,
     /// Rig can close an unfinished batch with synthetic results on an error.
     /// The direct stream only projects results from batches it actually committed.
     committed_results: Vec<ToolResult>,
@@ -37,6 +38,7 @@ impl Recording {
             writer,
             input_len,
             recorded: 1,
+            pending_compaction: None,
             committed_results: Vec::new(),
             error: None,
         })))
@@ -50,6 +52,10 @@ impl Recording {
             state.error = write(&mut state).err();
         }
         state.error.is_none()
+    }
+
+    pub(crate) fn stage_compaction(&self, prefix_len: usize, summary: String) {
+        self.0.lock().unwrap().pending_compaction = Some((prefix_len, summary));
     }
 
     pub(crate) fn observe_commit(&self, result: ToolResult) {
@@ -126,7 +132,13 @@ impl AgentHook for Recording {
     ) -> ModelTurnAction {
         // The completion-call hook checkpointed this request's input, but
         // only a usable response confirms that the provider accepted it.
-        if self.write(|state| state.writer.mark_checkpoint_accepted()) {
+        if self.write(|state| {
+            state.writer.mark_checkpoint_accepted()?;
+            if let Some((end, summary)) = state.pending_compaction.take() {
+                state.writer.record_compaction(end, summary)?;
+            }
+            Ok(())
+        }) {
             ModelTurnAction::Continue
         } else {
             ModelTurnAction::stop(STOP)

@@ -217,7 +217,7 @@ pub struct ConfigArgs {
 #[derive(Debug, Subcommand)]
 pub enum ConfigOperation {
     /// Set a value (project model goes to config.local.toml; sandbox to config.toml).
-    /// `sandbox.dns_nameservers` requires --global.
+    /// `sandbox.dns_nameservers` and `models.<provider>/<model>.max_input_tokens` require --global.
     Set { key: String, value: String },
     /// Print an effective value, or only the global value with --global.
     Get { key: String },

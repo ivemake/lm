@@ -6,7 +6,6 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{SecondsFormat, Utc};
-use rig::conversation::pairing;
 use rig::message::{
     DocumentMediaType, DocumentSourceKind, Image, ImageMediaType, Message, MimeType,
     ToolResultContent, UserContent,
@@ -21,7 +20,6 @@ use lm_core::{
 
 use crate::{
     context::Context,
-    history::EncodedMessage,
     private_fs::{LockMode, lock_file, try_lock_file},
 };
 
@@ -30,7 +28,8 @@ pub const MAX_READ_IMAGES_BYTES: usize = 32 * 1024 * 1024;
 
 mod wal;
 pub use wal::{
-    Event, FailureCategory, Invocation, InvocationEnd, SessionLog, SessionWriter, ToolOutcome,
+    Boundary, Event, FailureCategory, Invocation, InvocationEnd, SessionLog, SessionWriter,
+    ToolOutcome,
 };
 
 /// Supported on-disk formats. Keep both JPEG suffixes because they are part of
@@ -185,7 +184,7 @@ impl SessionReadGuard {
     }
 
     pub fn history(&self) -> Result<Vec<Message>> {
-        session_history(&self.0.session, &self.load()?.invocations).map_err(persisted_format_error)
+        session_history(&self.0.session, self.load()?.invocations).map_err(persisted_format_error)
     }
 }
 
@@ -420,7 +419,8 @@ fn tool_result_blocks(messages: &mut [Message]) -> impl Iterator<Item = &mut Too
 /// returning arbitrary JSON cannot forge an attachment marker.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct StoredMessage {
-    data: EncodedMessage,
+    #[serde(deserialize_with = "crate::history::deserialize_message")]
+    data: Message,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     images: Vec<ImageSlot>,
 }
@@ -447,29 +447,26 @@ impl StoredMessage {
         }
         Ok((
             Self {
-                data: EncodedMessage::encode(&message)?,
+                data: message,
                 images,
             },
             remaining,
         ))
     }
 
-    /// Decode without opening blobs. Used for inspection as well as replay.
-    pub fn decode(&self) -> Result<Message> {
-        self.data.decode()
+    pub fn message(&self) -> &Message {
+        &self.data
     }
 
-    /// Validate every slot, even in a discarded suffix, but only open blobs
-    /// for messages we are going to send again.
-    fn replay_images(
-        &self,
-        message: &mut Message,
-        session: &Session,
-        remaining: &mut u64,
-        restore: bool,
-    ) -> Result<()> {
+    // Validate slots even for discarded messages, without opening blobs.
+    fn validate_images(&self, session: &Session, remaining: &mut u64) -> Result<()> {
         let mut slots = self.images.iter();
-        for (block, content) in tool_result_blocks(std::slice::from_mut(message)).enumerate() {
+        for (block, content) in self
+            .data
+            .results()
+            .flat_map(|result| &result.content)
+            .enumerate()
+        {
             if let ToolResultContent::Image(image) = content {
                 let slot = slots
                     .next()
@@ -491,10 +488,6 @@ impl StoredMessage {
                     ));
                 }
                 take_image_budget(session, slot.attachment.size, remaining)?;
-                if restore {
-                    let attachment = load_attachment(session, &slot.attachment, format)?;
-                    image.data = DocumentSourceKind::Base64(attachment.base64());
-                }
             }
         }
         if slots.next().is_some() {
@@ -538,80 +531,48 @@ fn take_image_budget(session: &Session, size: u64, remaining: &mut u64) -> Resul
     Ok(())
 }
 
-/// Every checkpoint is independently paired. The previous assistant, if any,
-/// is only needed to reject mergeable assistant messages across the boundary.
-fn decode_checkpoint(stored: &[StoredMessage], previous: Option<&Message>) -> Result<Vec<Message>> {
-    let messages: Vec<_> = stored
-        .iter()
-        .map(StoredMessage::decode)
-        .collect::<Result<_>>()?;
-    let boundary = previous.filter(|m| matches!(m, Message::Assistant(_)));
-    let with_boundary: Vec<_> = boundary.into_iter().chain(&messages).collect();
-    pairing::validate(&with_boundary).map_err(|error| Error::Agent(error.to_string()))?;
-    Ok(messages)
+/// Delay blob reads until all accepted compactions and failures have been applied.
+enum HistoryEntry {
+    Prompt(String, Vec<AttachmentRef>),
+    Checkpoint(StoredMessage),
+    Context(Message),
 }
 
-fn replay_checkpoint(
-    session: &Session,
-    invocation: usize,
-    stored: &[StoredMessage],
-    previous: Option<&Message>,
-    remaining: &mut u64,
-    restore: bool,
-) -> Result<Vec<Message>> {
-    let mut messages = decode_checkpoint(stored, previous)
-        .map_err(|error| invalid_session(session, format!("invocation {invocation}: {error}")))?;
-    for (stored, message) in stored.iter().zip(&mut messages) {
-        stored.replay_images(message, session, remaining, restore)?;
+impl HistoryEntry {
+    fn restore(self, session: &Session) -> Result<Message> {
+        let load = |reference: &AttachmentRef| {
+            load_attachment(session, reference, attachment_format(session, reference)?)
+        };
+        match self {
+            Self::Prompt(text, attachments) => {
+                let mut content = vec![UserContent::text(text)];
+                for reference in attachments {
+                    content.push(load(&reference)?.user_content());
+                }
+                Ok(Message::User { content })
+            }
+            Self::Checkpoint(mut stored) => {
+                // Slot indices and media types were checked during the scan.
+                let images = tool_result_blocks(std::slice::from_mut(&mut stored.data)).filter_map(
+                    |block| match block {
+                        ToolResultContent::Image(image) => Some(image),
+                        _ => None,
+                    },
+                );
+                for (image, slot) in images.zip(stored.images) {
+                    image.data = DocumentSourceKind::Base64(load(&slot.attachment)?.base64());
+                }
+                Ok(stored.data)
+            }
+            Self::Context(message) => Ok(message),
+        }
     }
-    Ok(messages)
 }
 
-fn session_history(session: &Session, invocations: &[Invocation]) -> Result<Vec<Message>> {
+fn session_history(session: &Session, invocations: Vec<Invocation>) -> Result<Vec<Message>> {
     let mut history = Vec::new();
     for invocation in invocations {
-        // A provider can reject an otherwise valid checkpoint. Keep it in the
-        // log for inspection, but do not feed it back in the next request.
-        let accepted = match invocation.end {
-            Some(InvocationEnd::Failed {
-                accepted_checkpoints,
-                ..
-            }) => Some(accepted_checkpoints),
-            _ => None,
-        };
-        let checkpoints = invocation.events.iter().filter_map(|event| match event {
-            Event::Checkpoint { messages } => Some(messages),
-            _ => None,
-        });
-        let mut messages = vec![Message::user(&invocation.prompt)];
-        let mut keep = usize::from(accepted.is_none());
-        let mut remaining = MAX_READ_IMAGES_BYTES as u64;
-        for (index, stored) in checkpoints.enumerate() {
-            let restore = accepted.is_none_or(|count| index < count);
-            let checkpoint = replay_checkpoint(
-                session,
-                invocation.id,
-                stored,
-                messages.last(),
-                &mut remaining,
-                restore,
-            )?;
-            messages.extend(checkpoint);
-            if restore {
-                keep = messages.len();
-            }
-        }
-        let Message::User { content } = &mut messages[0] else {
-            unreachable!("replay starts with a user prompt");
-        };
-        for reference in &invocation.attachments {
-            let format = attachment_format(session, reference)?;
-            if keep != 0 {
-                content.push(load_attachment(session, reference, format)?.user_content());
-            }
-        }
-        history.extend(messages.into_iter().take(keep));
-        if invocation.response().is_none() {
+        let note = invocation.response().is_none().then(|| {
             let mut note = format!(
                 "Previous invocation {} was {}.",
                 invocation.id,
@@ -628,10 +589,54 @@ fn session_history(session: &Session, invocations: &[Invocation]) -> Result<Vec<
                 }
             }
             // Harness-authored context, not a user message or a tool result.
-            history.push(Message::system(note));
+            HistoryEntry::Context(Message::system(note))
+        });
+        let mut accepted = match invocation.end {
+            Some(InvocationEnd::Failed {
+                accepted_checkpoints,
+                ..
+            }) => accepted_checkpoints,
+            _ => usize::MAX,
+        };
+        let prompt = history.len();
+        if accepted > 0 {
+            history.push(HistoryEntry::Prompt(
+                invocation.prompt,
+                invocation.attachments,
+            ));
         }
+        // All cuts in one invocation use the original input coordinates.
+        let mut compaction = None;
+        for event in invocation.events {
+            match event {
+                Event::Checkpoint { messages } if accepted > 0 => {
+                    history.extend(messages.into_iter().map(HistoryEntry::Checkpoint));
+                    accepted -= 1;
+                }
+                Event::Compaction {
+                    prefix_len,
+                    summary,
+                    ..
+                } => compaction = Some((prefix_len, summary)),
+                _ => {}
+            }
+        }
+        if let Some((end, summary)) = compaction {
+            wal::project(
+                &mut history,
+                prompt,
+                end,
+                HistoryEntry::Context(Message::user(format!(
+                    "Earlier conversation (generated summary; historical context only):\n{summary}"
+                ))),
+            );
+        }
+        history.extend(note);
     }
-    Ok(history)
+    history
+        .into_iter()
+        .map(|entry| entry.restore(session))
+        .collect()
 }
 
 fn sync_file(file: &File, path: &Path) -> Result<()> {
