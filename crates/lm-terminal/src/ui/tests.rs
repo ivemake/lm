@@ -1060,7 +1060,7 @@ fn timed_out_and_interrupted_bash_keep_live_output_in_both_terminal_modes() {
             name: "bash".into(),
             internal_call_id: "1".into(),
             args: args.into(),
-            result: "status: timed out after 1s\nstdout:\n[discarded after timeout]\nstderr:\n[discarded after timeout]".into(),
+            result: "status: timed out after 1s\noutput:\npartial outputpartial error".into(),
             outcome: Outcome::Failure {
                 kind: "other".into(),
                 message: "timed out".into(),

@@ -14,7 +14,7 @@ pub(crate) async fn run_shell(
     command_text: &str,
     timeout: Duration,
     capture: &mut CommandCapture<'_>,
-) -> Result<i32, CommandError> {
+) -> Result<Option<i32>, CommandError> {
     let mut command = tokio::process::Command::new("/bin/sh");
     command
         .arg("-lc")
@@ -70,13 +70,13 @@ pub(crate) async fn run_shell(
             };
             #[cfg(not(unix))]
             let code = status.code().unwrap_or(-1);
-            Ok(code)
+            Ok(Some(code))
         }
         Err(_) => {
             drop(guard);
             let _ = child.kill().await;
             let _ = child.wait().await;
-            Err(CommandError::Timeout)
+            Ok(None)
         }
     }
 }

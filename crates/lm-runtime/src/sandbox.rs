@@ -106,7 +106,7 @@ pub(crate) struct CommandOutput {
 
 #[derive(Debug)]
 pub(crate) enum CommandError {
-    Timeout,
+    Timeout(String),
     Message(String),
 }
 

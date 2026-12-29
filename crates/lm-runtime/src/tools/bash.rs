@@ -59,7 +59,7 @@ pub async fn run(
             },
             output.model_output.expect("bash collects model output"),
         ),
-        Err(CommandError::Timeout) => (
+        Err(CommandError::Timeout(tail)) => (
             BashReport {
                 status: BashStatus::TimedOut {
                     seconds: args.timeout_seconds,
@@ -69,7 +69,7 @@ pub async fn run(
                 stdout_truncated: false,
                 stderr_truncated: false,
             },
-            "[discarded after timeout]".into(),
+            tail,
         ),
         Err(CommandError::Message(message)) => return Err(message),
     };
@@ -106,7 +106,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(output.contains("timed out after 1s"));
+        assert_eq!(output, "status: timed out after 1s\noutput:\nstarted\n");
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 

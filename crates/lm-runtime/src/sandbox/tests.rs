@@ -945,8 +945,13 @@ async fn real_microvm_bash_log_is_guest_scratch_in_a_read_only_workspace() {
             None,
         )
         .await;
-        if !timed_out.is_err_and(|text| text.contains("discarded after timeout")) {
-            return Err("expected a timed-out command to discard output".into());
+        if !timed_out.is_err_and(|text| {
+            text.starts_with(&format!(
+                "status: timed out after 2s\noutput:\n{}[Showing lines 2-2001 of 2001.",
+                "row\n".repeat(2_000)
+            )) && !text.contains("Full output:")
+        }) {
+            return Err("expected the bounded output tail after timeout".into());
         }
         let check = run(
             &sandbox,

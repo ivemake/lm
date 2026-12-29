@@ -41,9 +41,13 @@ if [ "$mode" != quick ] || [ "$#" -gt 0 ]; then
     CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-${XDG_CACHE_HOME:-${HOME:?set HOME or CARGO_TARGET_DIR}/.cache}/lm/verify-target}
     mkdir -p -- "$CARGO_TARGET_DIR"
     export CARGO_TARGET_DIR
+    export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
+    export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
+    export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 fi
 export CARGO_TERM_COLOR=never
 log=$(mktemp "${TMPDIR:-/tmp}/lm-verify.XXXXXX")
+printf 'Verification log: %s\n' "$log"
 
 check() {
     label=$1

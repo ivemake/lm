@@ -62,7 +62,7 @@ impl SandboxTurn {
                     let _ = tokio::time::timeout(CLEANUP_TIMEOUT, handle.wait()).await;
                 }
                 *self.inner.active_exec.lock().await = None;
-                result.unwrap_or(Err(CommandError::Timeout))
+                result.ok().transpose()
             }
             #[cfg(test)]
             Runtime::Host => {
@@ -71,7 +71,14 @@ impl SandboxTurn {
             }
         };
         match code {
-            Ok(code) => Ok(capture.finish(code).await),
+            Ok(Some(code)) => Ok(capture.finish(code).await),
+            Ok(None) => {
+                let tail = match capture.bash {
+                    Some(bash) => bash.finish_timeout().await,
+                    None => String::new(),
+                };
+                Err(CommandError::Timeout(tail))
+            }
             Err(error) => {
                 if let Some(bash) = &mut capture.bash {
                     bash.discard().await;

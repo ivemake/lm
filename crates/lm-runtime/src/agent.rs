@@ -69,6 +69,16 @@ fn mount_preamble(allow_writes: bool, mounts: &BindMounts) -> String {
     text
 }
 
+fn project_preamble(mut text: String, has_instructions: bool) -> String {
+    text.push_str(if has_instructions {
+        "\n\nRoot AGENTS.md is included in the project context."
+    } else {
+        "\n\nNo root AGENTS.md was found."
+    });
+    text.push_str(" Check for nested AGENTS.md only along paths relevant to the task.");
+    text
+}
+
 pub struct AgentRequest<'a> {
     pub model: &'a ModelSelection,
     pub workspace_root: &'a Path,
@@ -265,7 +275,10 @@ async fn run_with_model(
     let mut builder = AgentBuilder::over_handlers(handlers, "lm", model_key)
         .name("lm")
         .options(GenerationOptions::new().cache_key(cache_key))
-        .preamble(mount_preamble(sandbox.allow_writes(), sandbox.mounts()))
+        .preamble(project_preamble(
+            mount_preamble(sandbox.allow_writes(), sandbox.mounts()),
+            project_prompt.is_some(),
+        ))
         .tool_server_handle(tool_server)
         .default_max_turns(MAX_TURNS);
     builder = builder.add_hook(ProgressHook::new(events.clone(), progress_calls));
@@ -488,10 +501,9 @@ mod tests {
         assert_eq!(serialized[1], serialized[2]);
         assert_eq!(serialized[3], serialized[4]);
         assert!(request_log.requests().iter().all(|request| {
-            request
-                .chat_history
-                .first()
-                .is_some_and(|message| **message == Message::system(preamble(false)))
+            request.chat_history.first().is_some_and(|message| {
+                **message == Message::system(project_preamble(preamble(false), true))
+            })
         }));
         assert!(requests.iter().all(|request| {
             request.documents.is_empty()
@@ -620,6 +632,7 @@ mod tests {
         assert!(
             first.contains("Example workflow")
                 && first.contains("/skills/demo/SKILL.md")
+                && first.contains("Root AGENTS.md is included")
                 && first.contains("PROJECT_MARKER")
         );
         assert!(!first.contains("BODY_MARKER"));
@@ -884,10 +897,12 @@ mod tests {
         .unwrap();
         assert_eq!(request_log.requests()[0].additional_params, None);
         assert!(
-            request_log.requests()[0]
-                .chat_history
-                .first()
-                .is_some_and(|message| **message == Message::system(PREAMBLE))
+            serde_json::to_string(&request_log.requests()[0].chat_history)
+                .unwrap()
+                .contains("No root AGENTS.md was found.")
         );
+        assert!(request_log.requests()[0].chat_history.first().is_some_and(
+            |message| **message == Message::system(project_preamble(preamble(true), false))
+        ));
     }
 }

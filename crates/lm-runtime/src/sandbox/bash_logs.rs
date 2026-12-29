@@ -274,6 +274,15 @@ impl<'a> BashCapture<'a> {
         }
     }
 
+    pub(super) async fn finish_timeout(mut self) -> String {
+        // The timeout can cancel a spool write midway. Only the in-memory tail is reliable.
+        if !matches!(self.log, Log::Failed(_)) {
+            self.discard().await;
+            self.log = Log::Failed("command timed out".into());
+        }
+        self.finish().await
+    }
+
     pub(super) async fn finish(mut self) -> String {
         self.tail.finish_decoding();
         if self.tail.truncated() {
@@ -384,6 +393,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn timeout_keeps_the_tail_and_releases_the_partial_log() {
+        let parent = tempfile::tempdir().unwrap();
+        let store = LogStore::new(parent.path(), LOG_QUOTA).unwrap();
+        let mut capture = BashCapture::new(Ok(&store), &Runtime::Host);
+        capture.push(b"first\n").await;
+        capture.push(&b"row\n".repeat(2_000)).await;
+        assert!(store.used.load(Ordering::Relaxed) > 0);
+
+        assert_eq!(
+            capture.finish_timeout().await,
+            "row\n".repeat(2_000)
+                + "[Showing lines 2-2001 of 2001. Could not save the full output: command timed out]"
+        );
+        assert!(empty(&store.host.as_ref().unwrap().staging));
+        assert!(empty(&store.host.as_ref().unwrap().published));
+        assert_eq!(store.used.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
     async fn bash_log_publish_failure_discards_the_staged_file() {
         let parent = tempfile::tempdir().unwrap();
         let store = LogStore::new(parent.path(), LOG_QUOTA).unwrap();
@@ -432,7 +460,7 @@ mod tests {
         let mut third = BashCapture::new(Ok(&store), &Runtime::Host);
         third.push(&rows).await;
         third.push(&[b'x'; 600]).await;
-        let result = third.finish().await;
+        let result = third.finish_timeout().await;
         assert!(result.ends_with("Could not save the full output: per-prompt log quota exceeded]"));
         assert!(empty(&store.host.as_ref().unwrap().published));
         assert!(empty(&store.host.as_ref().unwrap().staging));
