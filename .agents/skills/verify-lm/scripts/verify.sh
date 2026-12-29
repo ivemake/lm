@@ -72,7 +72,7 @@ check() {
 }
 
 if [ "$mode" = vm ]; then
-    check tests cargo test --locked -p lm-runtime real_microvm_ -- --ignored --test-threads=1
+    check tests cargo test --locked -p lm-runtime -p lm real_microvm_ -- --ignored --test-threads=1
 else
     check format cargo fmt --all -- --check
     check unstaged-diff git diff --no-ext-diff --check --

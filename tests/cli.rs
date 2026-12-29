@@ -2471,3 +2471,72 @@ fn plain_prompts_share_the_selected_session_and_overrides_leave_it_selected() {
 
 #[path = "cli/shell.rs"]
 mod shell;
+
+#[test]
+fn exec_preserves_error_status_when_stderr_pipe_is_closed() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let status = lm(dir.path(), dir.path())
+        .args(["exec", "-R5432", "-R5432:1234", "--", "true"])
+        .stderr(writer)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(1));
+}
+
+#[test]
+fn exec_validates_forwarding_without_creating_a_session() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let output = lm(dir.path(), dir.path())
+        .args(["exec", "-R5432", "-R5432:1234", "--", "true"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("guest port 5432 is forwarded more than once")
+    );
+    assert!(!dir.path().join(".lm").exists());
+}
+
+#[test]
+#[ignore = "requires microsandbox and hardware virtualization"]
+fn real_microvm_exec_preserves_stdio_arguments_cwd_and_status() {
+    use std::{io::Write, process::Stdio};
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join(".lm")).unwrap();
+    std::fs::write(
+        root.join(".lm/config.toml"),
+        "[sandbox]\nimage = 'alpine'\n",
+    )
+    .unwrap();
+    std::fs::create_dir(root.join("nested")).unwrap();
+    // Keep the SDK catalog in its protected home, outside the mounted workspace.
+    let mut child = Command::new(assert_cmd::cargo::cargo_bin!("lm"))
+        .current_dir(root.join("nested"))
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env_remove("LM_SHELL_ID")
+        .args([
+            "exec",
+            "--",
+            "sh",
+            "-c",
+            r#"printf '%s:%s:' "$PWD" "$1"; cat; printf err >&2; exit 42"#,
+            "sh",
+            "a b;$HOME",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"\0\xff").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(42), "{output:?}");
+    assert_eq!(output.stdout, b"/workspace/nested:a b;$HOME:\0\xff");
+    assert_eq!(output.stderr, b"err");
+    assert_eq!(std::fs::read_dir(root.join(".lm")).unwrap().count(), 1);
+}

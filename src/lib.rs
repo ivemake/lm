@@ -17,19 +17,23 @@ use tokio::signal::unix::{SignalKind, signal};
 /// Parse the process arguments and run one `lm` invocation.
 pub async fn run() -> ExitCode {
     match dispatch(cli::Cli::parse()).await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(Error::Interrupted) => {
-            eprintln!("lm: interrupted");
+            let _ = writeln!(io::stderr(), "lm: interrupted");
             ExitCode::from(130)
         }
         Err(error) => {
-            eprintln!("lm: {}", lm_terminal::sanitize(&error.to_string()));
+            let _ = writeln!(
+                io::stderr(),
+                "lm: {}",
+                lm_terminal::sanitize(&error.to_string())
+            );
             ExitCode::from(1)
         }
     }
 }
 
-async fn dispatch(cli: cli::Cli) -> Result<()> {
+async fn dispatch(cli: cli::Cli) -> Result<ExitCode> {
     if let Some(Command::Shell { operation }) = cli.command.as_ref() {
         return match operation {
             ShellOperation::Id => write_data(&format!("{}\n", uuid::Uuid::new_v4())),
@@ -39,7 +43,8 @@ async fn dispatch(cli: cli::Cli) -> Result<()> {
                 Shell::Nushell => include_str!("../shell/lm.nu"),
                 Shell::Zsh => include_str!("../shell/lm.zsh"),
             }),
-        };
+        }
+        .map(|()| ExitCode::SUCCESS);
     }
     let cancellation = Cancellation::new();
     let mut listeners = tokio::task::JoinSet::new();
@@ -54,9 +59,12 @@ async fn dispatch(cli: cli::Cli) -> Result<()> {
         Ok(())
     };
     listen(SignalKind::interrupt(), "interrupt")?;
-    // Let the selector restore the terminal before exiting. Other commands
+    // Allow terminal restoration and microVM cleanup. Other commands
     // retain their own SIGTERM handling.
-    if matches!(cli.command, Some(Command::Switch { session_id: None })) {
+    if matches!(
+        cli.command,
+        Some(Command::Switch { session_id: None } | Command::Exec { .. })
+    ) {
         listen(SignalKind::terminate(), "termination")?;
     }
     execute(cli, cancellation).await
@@ -69,10 +77,17 @@ fn write_data(text: &str) -> Result<()> {
         .map_err(|error| Error::Message(format!("write stdout: {error}")))
 }
 
-async fn execute(cli: cli::Cli, cancellation: Cancellation) -> Result<()> {
+async fn execute(cli: cli::Cli, cancellation: Cancellation) -> Result<ExitCode> {
     let cwd = std::env::current_dir()
         .map_err(|e| Error::Message(format!("determine current directory: {e}")))?;
     let paths = ConfigPaths::from_env()?;
+    if let Some(Command::Exec { sandbox, argv }) = cli.command {
+        return match app::exec(sandbox, &argv, &cwd, &paths, &cancellation).await {
+            // The interrupted command may have filled the stderr pipe.
+            Err(Error::Interrupted) => Ok(ExitCode::from(130)),
+            result => result.map(ExitCode::from),
+        };
+    }
     if let Some(command) = cli.command {
         return drive(
             ScreenMode::Primary,
@@ -81,7 +96,8 @@ async fn execute(cli: cli::Cli, cancellation: Cancellation) -> Result<()> {
                 app::execute_command(command, &cwd, &paths, &events, &cancellation).await
             },
         )
-        .await;
+        .await
+        .map(|()| ExitCode::SUCCESS);
     }
 
     let context = context::discover(&cwd)?;
@@ -123,4 +139,5 @@ async fn execute(cli: cli::Cli, cancellation: Cancellation) -> Result<()> {
         },
     )
     .await
+    .map(|()| ExitCode::SUCCESS)
 }

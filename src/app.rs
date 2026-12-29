@@ -1,6 +1,6 @@
 use std::{io::Write as _, path::Path};
 
-use crate::cli::{AuthOperation, Command, ConfigOperation, PromptOptions};
+use crate::cli::{AuthOperation, Command, ConfigOperation, PromptOptions, SandboxOptions};
 use lm_core::{
     BindMounts, Cancellation, EventSink, InvocationSession,
     error::{Error, Result},
@@ -14,6 +14,60 @@ use lm_state::{
     session::{self, Event, LockPolicy, PreparedAttachment, SessionWriteGuard},
 };
 use lm_terminal::{CommandOutput, SavedReply, SavedTurn};
+
+impl SandboxOptions {
+    fn validate_ports(&self) -> Result<()> {
+        lm_core::validate_ports(&self.ports).map_err(Error::Message)?;
+        lm_core::validate_remote_ports(&self.remote_ports).map_err(Error::Message)?;
+        Ok(())
+    }
+
+    fn prepare_mounts(
+        &self,
+        cwd: &Path,
+        workspace_root: &Path,
+        initialize: bool,
+    ) -> Result<BindMounts> {
+        let mounts = BindMounts::prepare(&self.mounts, cwd, workspace_root, initialize)?;
+        if !self.remote_ports.is_empty() {
+            agent::validate_forward_staging(&mounts)?;
+        }
+        lm_state::selection::validate_mounts(workspace_root, &mounts)?;
+        Ok(mounts)
+    }
+}
+
+pub async fn exec(
+    options: SandboxOptions,
+    argv: &[String],
+    cwd: &Path,
+    paths: &ConfigPaths,
+    cancellation: &Cancellation,
+) -> Result<u8> {
+    let context = context::discover(cwd)?;
+    let workspace_root = workspace_root(context.as_ref(), cwd);
+    let mut config = config::effective(paths, context.as_ref())?.sandbox;
+    if let Some(network) = options.network {
+        config.network = network;
+    }
+    options.validate_ports()?;
+    let mounts = options.prepare_mounts(cwd, workspace_root, false)?;
+    agent::exec(
+        agent::SandboxStart {
+            config: &config,
+            workspace_root,
+            cwd,
+            allow_writes: options.allow_writes,
+            ports: &options.ports,
+            remote_ports: &options.remote_ports,
+            mounts: &mounts,
+            skills: None,
+        },
+        argv,
+        cancellation,
+    )
+    .await
+}
 
 pub struct Invocation {
     context: Option<Context>,
@@ -30,15 +84,14 @@ impl Invocation {
         paths: &ConfigPaths,
     ) -> Result<Self> {
         let mut effective = config::effective(paths, context.as_ref())?;
-        if let Some(network) = options.network {
+        if let Some(network) = options.sandbox.network {
             effective.sandbox.network = network;
         }
         options.model = options.model.or(effective.model);
         if let Some(model) = &options.model {
             agent::validate_model_reference(model)?;
         }
-        lm_core::validate_ports(&options.ports).map_err(Error::Message)?;
-        lm_core::validate_remote_ports(&options.remote_ports).map_err(Error::Message)?;
+        options.sandbox.validate_ports()?;
         Ok(Self {
             context,
             options,
@@ -79,11 +132,9 @@ impl Invocation {
             .then(|| outside_context(&options))
             .transpose();
         let initialize = matches!(outside, Ok(Some(OutsideContext::Initialize)));
-        let mounts = BindMounts::prepare(&options.mounts, cwd, workspace_root, initialize)?;
-        if !options.remote_ports.is_empty() {
-            agent::validate_forward_staging(&mounts)?;
-        }
-        lm_state::selection::validate_mounts(workspace_root, &mounts)?;
+        let mounts = options
+            .sandbox
+            .prepare_mounts(cwd, workspace_root, initialize)?;
         let outside = outside?;
         let selection = options.model.as_ref().ok_or(Error::ModelNotConfigured)?;
         let project_prompt = load_project_prompt(workspace_root)?;
@@ -135,10 +186,10 @@ impl Invocation {
             cwd,
             sandbox: &sandbox,
             effort: options.effort,
-            allow_writes: options.allow_writes,
+            allow_writes: options.sandbox.allow_writes,
             attachments: &attachments,
-            ports: &options.ports,
-            remote_ports: &options.remote_ports,
+            ports: &options.sandbox.ports,
+            remote_ports: &options.sandbox.remote_ports,
             mounts: &mounts,
             attachment_paths: &attachment_paths,
             session: prepared.session,
@@ -203,7 +254,7 @@ pub async fn execute_command(
             }
             Ok(String::new())
         }
-        Command::Shell { .. } => {
+        Command::Shell { .. } | Command::Exec { .. } => {
             unreachable!("handled before terminal dispatch")
         }
         Command::Config(args) => {
@@ -883,7 +934,10 @@ mod tests {
             (None, NetworkMode::Public),
         ] {
             let options = PromptOptions {
-                network,
+                sandbox: crate::cli::SandboxOptions {
+                    network,
+                    ..Default::default()
+                },
                 ..Default::default()
             };
             let invocation = Invocation::prepare(None, options, "prompt".into(), &paths).unwrap();

@@ -1,8 +1,11 @@
 mod bash_log_guest;
 mod bash_logs;
 mod bash_tail;
+mod command;
 mod exec;
 mod fs;
+
+pub use command::exec_command;
 
 use std::{
     path::{Path, PathBuf},
@@ -18,8 +21,8 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use lm_core::{
-    BindMounts, Error, MountMode, PortMapping, RESERVED_MOUNT_DIRS, RemotePortMapping, Result,
-    validate_ports, validate_remote_ports,
+    BindMounts, Cancellation, Error, MountMode, PortMapping, RESERVED_MOUNT_DIRS,
+    RemotePortMapping, Result, validate_ports, validate_remote_ports,
 };
 use lm_state::{
     config::EffectiveSandboxConfig,
@@ -116,7 +119,7 @@ pub(crate) struct FileMetadata {
     pub size: u64,
 }
 
-pub(crate) struct SandboxStart<'a> {
+pub struct SandboxStart<'a> {
     pub config: &'a EffectiveSandboxConfig,
     pub workspace_root: &'a Path,
     pub cwd: &'a Path,
@@ -149,7 +152,18 @@ impl SandboxTurn {
         .await
     }
 
-    pub async fn start_configured(start: SandboxStart<'_>) -> Result<Self> {
+    #[cfg(test)]
+    async fn start_configured(start: SandboxStart<'_>) -> Result<Self> {
+        Self::start_cancellable(start, &Cancellation::new()).await
+    }
+
+    pub(crate) async fn start_cancellable(
+        start: SandboxStart<'_>,
+        cancellation: &Cancellation,
+    ) -> Result<Self> {
+        if cancellation.is_cancelled() {
+            return Err(Error::Interrupted);
+        }
         let SandboxStart {
             config,
             workspace_root,
@@ -213,8 +227,10 @@ impl SandboxTurn {
             Error::Sandbox("selected local microsandbox context is unavailable".into())
         })?;
         protect_backend_paths(local_backend, mounts)?;
-        let image = crate::sandbox_image::resolve(local_backend, &config.image)
+        let image = cancellation
+            .run_until_cancelled(crate::sandbox_image::resolve(local_backend, &config.image))
             .await
+            .ok_or(Error::Interrupted)?
             .map_err(Error::Sandbox)?;
         let name = format!("lm-{}", Uuid::new_v4().simple());
 
@@ -291,25 +307,36 @@ impl SandboxTurn {
                 builder = builder.vsock(path, *port);
             }
         }
-        let sandbox = builder.create().await.map_err(|error| {
-            Error::Sandbox(format!(
-                "start microVM (published ports {ports:?}): {error}"
-            ))
-        })?;
+        let sandbox = cancellation
+            .run_until_cancelled(builder.create())
+            .await
+            .ok_or(Error::Interrupted)?
+            .map_err(|error| {
+                Error::Sandbox(format!(
+                    "start microVM (published ports {ports:?}): {error}"
+                ))
+            })?;
         let mut startup = StartupSandbox {
             sandbox: Some(sandbox),
             skills,
         };
         let sandbox = startup.sandbox.as_ref().expect("startup owns sandbox");
-        if let Some(forwards) = &mut forwards
-            && let Err(error) = forwards.start_guest(sandbox, remote_ports).await
-        {
-            forwards.shutdown().await;
-            if let Err(cleanup) = sandbox.stop_with_timeout(CLEANUP_TIMEOUT).await {
-                eprintln!("warning: stop sandbox after forwarding failure: {cleanup}");
+        // Once we own a VM, cancellation must wait for cleanup before the
+        // CLI tears down Tokio. Drop is only a fallback for aborted tasks.
+        if let Some(forwards) = &mut forwards {
+            let ready = cancellation
+                .run_until_cancelled(forwards.start_guest(sandbox, remote_ports))
+                .await
+                .ok_or(Error::Interrupted)
+                .and_then(|result| result.map_err(Error::Sandbox));
+            if let Err(error) = ready {
+                forwards.shutdown().await;
+                if let Err(cleanup) = sandbox.stop_with_timeout(CLEANUP_TIMEOUT).await {
+                    eprintln!("warning: stop sandbox after forwarding failure: {cleanup}");
+                }
+                startup.sandbox.take();
+                return Err(error);
             }
-            startup.sandbox.take();
-            return Err(Error::Sandbox(error));
         }
         let sandbox = startup.sandbox.take().expect("startup owns sandbox");
         Ok(Self {

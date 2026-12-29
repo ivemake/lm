@@ -71,17 +71,23 @@ pub struct PromptOptions {
     #[arg(short = 'e', long, value_parser = effort_parser())]
     pub effort: Option<ReasoningEffort>,
 
-    /// Override outbound sandbox networking for this prompt.
-    #[arg(long, value_parser = network_parser())]
-    pub network: Option<NetworkMode>,
-
-    /// Allow writes to the guest workspace for this prompt (read-only by default).
-    #[arg(short = 'w', long = "write")]
-    pub allow_writes: bool,
-
     /// Attach a file to the prompt through the model API (repeatable).
     #[arg(short = 'a', long = "attach", value_name = "PATH")]
     pub attachments: Vec<std::path::PathBuf>,
+
+    #[command(flatten)]
+    pub sandbox: SandboxOptions,
+}
+
+#[derive(Debug, Args, Default)]
+pub struct SandboxOptions {
+    /// Override outbound sandbox networking for this invocation.
+    #[arg(long, value_parser = network_parser())]
+    pub network: Option<NetworkMode>,
+
+    /// Allow writes to the guest workspace for this invocation (read-only by default).
+    #[arg(short = 'w', long = "write")]
+    pub allow_writes: bool,
 
     /// Bind a host directory or file for this invocation (repeatable; defaults to ro).
     /// Only directories can be mounted rw.
@@ -100,6 +106,14 @@ pub struct PromptOptions {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Run a command in the configured microVM without starting an agent.
+    Exec {
+        #[command(flatten)]
+        sandbox: SandboxOptions,
+        /// Guest executable and arguments, passed directly without a shell.
+        #[arg(last = true, required = true, value_name = "COMMAND")]
+        argv: Vec<String>,
+    },
     /// Initialize a context in the current directory, preserving existing files.
     Init,
     /// Print the current session metadata and saved chat history.
@@ -235,12 +249,66 @@ mod tests {
     }
 
     #[test]
+    fn exec_separates_sandbox_flags_from_guest_arguments() {
+        let cli = parse(&[
+            "lm",
+            "exec",
+            "-R",
+            "5432",
+            "-L8080",
+            "-w",
+            "--network",
+            "none",
+            "-v",
+            "./data:/data",
+            "--",
+            "cargo",
+            "test",
+            "--test",
+            "integration",
+            "--",
+            "a b",
+            "",
+            "$x",
+        ])
+        .unwrap();
+        let Some(super::Command::Exec { sandbox, argv }) = cli.command else {
+            panic!()
+        };
+        assert_eq!(
+            argv,
+            [
+                "cargo",
+                "test",
+                "--test",
+                "integration",
+                "--",
+                "a b",
+                "",
+                "$x"
+            ]
+        );
+        assert_eq!(sandbox.remote_ports, ["5432".parse().unwrap()]);
+        assert_eq!(sandbox.ports, ["8080".parse().unwrap()]);
+        assert!(sandbox.allow_writes);
+        assert_eq!(sandbox.network, Some(NetworkMode::None));
+        assert_eq!(sandbox.mounts.len(), 1);
+        assert!(parse(&["lm", "exec", "--"]).is_err());
+        assert!(parse(&["lm", "exec", "echo"]).is_err());
+        assert!(parse(&["lm", "exec", "--new", "--", "echo"]).is_err());
+        assert_eq!(
+            parse(&["lm", "--", "exec"]).unwrap().prompt.as_deref(),
+            Some("exec")
+        );
+    }
+
+    #[test]
     fn template_invocations_share_prompt_flags_but_not_literal_parsing() {
         let cli = parse(&["lm", "--btw", "--template", "history"]).unwrap();
         assert!(cli.template && cli.command.is_none() && cli.template_args.is_empty());
         assert_eq!(cli.prompt.as_deref(), Some("history"));
         let cli = parse(&["lm", "-t", "review", "API stability", "-w", "--", "-x"]).unwrap();
-        assert!(cli.template && cli.options.allow_writes);
+        assert!(cli.template && cli.options.sandbox.allow_writes);
         assert_eq!(cli.template_args, ["API stability", "-x"]);
         for args in [
             vec!["lm", "-t"],
@@ -460,7 +528,7 @@ mod tests {
                 ])
                 .unwrap();
                 assert_eq!(
-                    cli.options.ports,
+                    cli.options.sandbox.ports,
                     vec![
                         super::PortMapping {
                             host: 8080,
@@ -472,14 +540,21 @@ mod tests {
                         }
                     ]
                 );
-                assert!(cli.options.allow_writes);
+                assert!(cli.options.sandbox.allow_writes);
             }
             assert!(parse(&["lm", flag, "3000"]).is_ok());
             assert!(parse(&["lm", "init", flag, "3000"]).is_err());
         }
         assert!(parse(&["lm", "prompt", "--local-forward=1234"]).is_ok());
         assert!(parse(&["lm", "-L1234", "prompt"]).is_ok());
-        assert!(parse(&["lm", "--", "-L"]).unwrap().options.ports.is_empty());
+        assert!(
+            parse(&["lm", "--", "-L"])
+                .unwrap()
+                .options
+                .sandbox
+                .ports
+                .is_empty()
+        );
     }
 
     #[test]
@@ -497,7 +572,7 @@ mod tests {
             ])
             .unwrap();
             assert_eq!(
-                cli.options.remote_ports,
+                cli.options.sandbox.remote_ports,
                 vec![
                     super::RemotePortMapping {
                         guest: 8080,
@@ -509,9 +584,9 @@ mod tests {
                     },
                 ]
             );
-            super::validate_ports(&cli.options.ports).unwrap();
-            super::validate_remote_ports(&cli.options.remote_ports).unwrap();
-            assert!(cli.options.allow_writes);
+            super::validate_ports(&cli.options.sandbox.ports).unwrap();
+            super::validate_remote_ports(&cli.options.sandbox.remote_ports).unwrap();
+            assert!(cli.options.sandbox.allow_writes);
             assert!(parse(&["lm", flag, "1234"]).is_ok());
             assert!(parse(&["lm", "init", flag, "1234"]).is_err());
             for value in [
@@ -522,18 +597,19 @@ mod tests {
         }
         let cli = parse(&["lm", "-R1:2", "-R1:3", "prompt"]).unwrap();
         assert!(
-            super::validate_remote_ports(&cli.options.remote_ports)
+            super::validate_remote_ports(&cli.options.sandbox.remote_ports)
                 .unwrap_err()
                 .contains("guest port 1")
         );
         let cli = parse(&["lm", "-R1:2", "-R3:2", "prompt"]).unwrap();
-        super::validate_remote_ports(&cli.options.remote_ports).unwrap();
+        super::validate_remote_ports(&cli.options.sandbox.remote_ports).unwrap();
         let cli = parse(&["lm", "-L1:2", "--local-forward=1:3", "prompt"]).unwrap();
-        assert!(super::validate_ports(&cli.options.ports).is_err());
+        assert!(super::validate_ports(&cli.options.sandbox.ports).is_err());
         assert!(
             parse(&["lm", "--", "-R"])
                 .unwrap()
                 .options
+                .sandbox
                 .remote_ports
                 .is_empty()
         );
@@ -557,7 +633,7 @@ mod tests {
         for value in ["3000", "3000:9000"] {
             let cli = parse(&["lm", "-L", "3000", "-L", value, "prompt"]).unwrap();
             assert!(
-                super::validate_ports(&cli.options.ports)
+                super::validate_ports(&cli.options.sandbox.ports)
                     .unwrap_err()
                     .contains("3000")
             );
@@ -575,17 +651,29 @@ mod tests {
             vec!["lm", "--btw", "prompt"],
             vec!["lm", "-e", "high", "-L3000", "-R5432", "prompt"],
         ] {
-            assert!(!parse(&args).unwrap().options.allow_writes);
+            assert!(!parse(&args).unwrap().options.sandbox.allow_writes);
         }
         for flag in ["--write", "-w"] {
-            assert!(parse(&["lm", flag, "prompt"]).unwrap().options.allow_writes);
-            assert!(parse(&["lm", "prompt", flag]).unwrap().options.allow_writes);
+            assert!(
+                parse(&["lm", flag, "prompt"])
+                    .unwrap()
+                    .options
+                    .sandbox
+                    .allow_writes
+            );
+            assert!(
+                parse(&["lm", "prompt", flag])
+                    .unwrap()
+                    .options
+                    .sandbox
+                    .allow_writes
+            );
             let cli = parse(&["lm", "--new", "init", flag]).unwrap();
-            assert!(cli.options.allow_writes);
+            assert!(cli.options.sandbox.allow_writes);
             assert_eq!(cli.prompt.as_deref(), Some("init"));
             for mode in ["--new", "--btw"] {
                 let cli = parse(&["lm", mode, flag, "-e", "high", "prompt"]).unwrap();
-                assert!(cli.options.allow_writes);
+                assert!(cli.options.sandbox.allow_writes);
                 assert_eq!(cli.options.effort, Some(ReasoningEffort::High));
             }
             assert!(parse(&["lm", flag]).is_ok());
@@ -598,7 +686,7 @@ mod tests {
     fn write_preserves_literals_and_rejects_invalid_values() {
         for flag in ["-w", "--write"] {
             let cli = parse(&["lm", "--", flag]).unwrap();
-            assert!(!cli.options.allow_writes);
+            assert!(!cli.options.sandbox.allow_writes);
             assert_eq!(cli.prompt.as_deref(), Some(flag));
         }
         for args in [
@@ -686,7 +774,7 @@ mod tests {
     fn network_accepts_only_supported_modes_for_prompts() {
         for mode in NetworkMode::ALL {
             let cli = Cli::try_parse_from(["lm", "--network", mode.as_str(), "prompt"]).unwrap();
-            assert_eq!(cli.options.network, Some(mode));
+            assert_eq!(cli.options.sandbox.network, Some(mode));
         }
         assert!(Cli::try_parse_from(["lm", "--network", "all"]).is_err());
         assert!(Cli::try_parse_from(["lm", "init", "--network", "none"]).is_err());
@@ -707,7 +795,7 @@ mod tests {
     #[test]
     fn compose_examples_and_subcommand_conflicts() {
         let cli = parse(&["lm", "-w", "-e", "high"]).unwrap();
-        assert!(cli.prompt.is_none() && cli.options.allow_writes);
+        assert!(cli.prompt.is_none() && cli.options.sandbox.allow_writes);
         assert_eq!(cli.options.effort, Some(ReasoningEffort::High));
         assert!(parse(&["lm", "-i", "implement the plan"]).unwrap().edit);
         let template = parse(&["lm", "--edit", "-t", "implement"]).unwrap();

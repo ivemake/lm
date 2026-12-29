@@ -32,10 +32,10 @@ fn render(options: &PromptOptions, body: &str) -> String {
     if let Some(effort) = options.effort {
         writeln!(out, "effort: {}", effort.as_str()).unwrap();
     }
-    if let Some(network) = options.network {
+    if let Some(network) = options.sandbox.network {
         writeln!(out, "network: {}", network.as_str()).unwrap();
     }
-    if options.allow_writes {
+    if options.sandbox.allow_writes {
         out.push_str("write: true\n");
     }
     fn mapping(listener: u16, destination: u16) -> String {
@@ -45,24 +45,27 @@ fn render(options: &PromptOptions, body: &str) -> String {
             format!("\"{listener}:{destination}\"")
         }
     }
-    if !options.ports.is_empty() {
+    if !options.sandbox.ports.is_empty() {
         let ports: Vec<_> = options
+            .sandbox
             .ports
             .iter()
             .map(|p| mapping(p.host, p.guest))
             .collect();
         writeln!(out, "to-host: [{}]", ports.join(", ")).unwrap();
     }
-    if !options.remote_ports.is_empty() {
+    if !options.sandbox.remote_ports.is_empty() {
         let ports: Vec<_> = options
+            .sandbox
             .remote_ports
             .iter()
             .map(|p| mapping(p.guest, p.host))
             .collect();
         writeln!(out, "to-guest: [{}]", ports.join(", ")).unwrap();
     }
-    if !options.mounts.is_empty() {
+    if !options.sandbox.mounts.is_empty() {
         let values = options
+            .sandbox
             .mounts
             .iter()
             .map(ToString::to_string)
@@ -123,23 +126,23 @@ fn finish(
     if body.trim().is_empty() {
         return Err(Error::Message("empty prompt; cancelled".into()));
     }
-    options.allow_writes = settings.write;
+    options.sandbox.allow_writes = settings.write;
     options.model = settings.model;
     options.effort = settings.effort;
-    options.network = settings.network;
-    options.remote_ports = settings
+    options.sandbox.network = settings.network;
+    options.sandbox.remote_ports = settings
         .to_guest
         .iter()
         .map(|p| p.parse())
         .collect::<std::result::Result<_, String>>()
         .map_err(Error::Message)?;
-    options.ports = settings
+    options.sandbox.ports = settings
         .to_host
         .iter()
         .map(|p| p.parse())
         .collect::<std::result::Result<_, String>>()
         .map_err(Error::Message)?;
-    options.mounts = settings
+    options.sandbox.mounts = settings
         .mounts
         .iter()
         .map(|m| m.parse())
@@ -281,15 +284,15 @@ mod tests {
             settings.mounts,
             ["./notes #1:/input a:ro", "out:/output:rw"]
         );
-        let old = opts.mounts.clone();
+        let old = opts.sandbox.mounts.clone();
         assert_eq!(finish(&draft, &mut opts, no_lookup).unwrap(), "do work");
-        assert_eq!(opts.mounts, old);
+        assert_eq!(opts.sandbox.mounts, old);
         let edited = "---\nmounts: [\"somewhere:/else\"]\n---\nnew body";
         assert_eq!(finish(edited, &mut opts, no_lookup).unwrap(), "new body");
-        assert_eq!(opts.mounts, ["somewhere:/else:ro".parse().unwrap()]);
+        assert_eq!(opts.sandbox.mounts, ["somewhere:/else:ro".parse().unwrap()]);
         assert!(finish("---\nmounts: [bad]\n---\nbody", &mut opts, no_lookup).is_err());
         finish("no settings", &mut opts, no_lookup).unwrap();
-        assert!(opts.mounts.is_empty());
+        assert!(opts.sandbox.mounts.is_empty());
     }
 
     #[test]
@@ -299,7 +302,7 @@ mod tests {
         let draft = render(&opts, body);
         assert_eq!(draft, format!("---\n{COMMENT}\n---\n{body}"));
         assert_eq!(finish(&draft, &mut opts, no_lookup).unwrap(), body);
-        assert!(!opts.allow_writes);
+        assert!(!opts.sandbox.allow_writes);
     }
 
     #[test]
@@ -332,10 +335,10 @@ mod tests {
             finish(edited, &mut opts, no_lookup).unwrap(),
             "  Edited $1\r\n"
         );
-        assert!(!opts.allow_writes && opts.effort.is_none() && opts.model.is_none());
+        assert!(!opts.sandbox.allow_writes && opts.effort.is_none() && opts.model.is_none());
         assert!(opts.btw && opts.attachments == [std::path::PathBuf::from("one.pdf")]);
-        assert_eq!(opts.remote_ports, ["15432:5432".parse().unwrap()]);
-        assert_eq!(opts.ports, ["3000".parse().unwrap()]);
+        assert_eq!(opts.sandbox.remote_ports, ["15432:5432".parse().unwrap()]);
+        assert_eq!(opts.sandbox.ports, ["3000".parse().unwrap()]);
     }
 
     #[test]
@@ -378,9 +381,9 @@ mod tests {
             let draft = render(&opts, "body");
             assert_eq!(parse(&draft).unwrap().0.network, Some(mode));
             finish("body", &mut opts, no_lookup).unwrap();
-            assert_eq!(opts.network, None);
+            assert_eq!(opts.sandbox.network, None);
             finish(&draft, &mut opts, no_lookup).unwrap();
-            assert_eq!(opts.network, Some(mode));
+            assert_eq!(opts.sandbox.network, Some(mode));
         }
         assert!(parse("---\nnetwork: all\n---\nbody").is_err());
     }

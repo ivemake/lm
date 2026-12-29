@@ -16,4 +16,5 @@ pub use agent::{AgentOutcome, AgentRequest, run};
 pub use model::validate_model_reference;
 pub use oauth::login as login_codex;
 
+pub use sandbox::{SandboxStart, exec_command as exec};
 pub use sandbox_forward::validate_forward_staging;

@@ -122,10 +122,20 @@ pub async fn run(mut request: AgentRequest<'_>) -> Result<AgentOutcome> {
         .take()
         .map(|writer| Recording::new(writer, request.history.len()));
     let catalog = request.skills.as_ref().map(skill_context);
-    let sandbox = tokio::select! {
-        result = SandboxTurn::start_configured(SandboxStart { config: request.sandbox, workspace_root: request.workspace_root, cwd: request.cwd, allow_writes: request.allow_writes, ports: request.ports, remote_ports: request.remote_ports, skills: request.skills, mounts: request.mounts }) => result,
-        _ = request.cancellation.cancelled() => Err(Error::Interrupted),
-    };
+    let sandbox = SandboxTurn::start_cancellable(
+        SandboxStart {
+            config: request.sandbox,
+            workspace_root: request.workspace_root,
+            cwd: request.cwd,
+            allow_writes: request.allow_writes,
+            ports: request.ports,
+            remote_ports: request.remote_ports,
+            skills: request.skills,
+            mounts: request.mounts,
+        },
+        &request.cancellation,
+    )
+    .await;
     let sandbox = match sandbox {
         Ok(sandbox) => sandbox,
         Err(error) => return settle(recording.as_ref(), Err(error)),
