@@ -724,9 +724,116 @@ async fn overflow_compaction_preserves_replay_and_does_not_rerun_completed_tools
     );
     let replay = serde_json::to_string(&guard.history().unwrap()).unwrap();
     assert!(
-        replay.contains("old raw history")
-            && replay.contains("updated note.txt")
+        !replay.contains("old raw history")
+            && !replay.contains("updated note.txt")
             && replay.contains("updated tool result")
     );
-    assert!(!replay.contains(SUMMARY) && !replay.contains("discarded partial answer"));
+    assert!(replay.contains(SUMMARY) && !replay.contains("discarded partial answer"));
+    assert_eq!(log.invocations[0].prompt, old_prompt);
+    assert_eq!(log.invocations[1].attachments.len(), 1);
+    assert!(
+        serde_json::to_string(&log.invocations[1].events)
+            .unwrap()
+            .contains("updated note.txt")
+    );
+}
+
+#[tokio::test]
+async fn read_only_compaction_rolls_up_saved_summary_without_writing() {
+    let workspace = tempfile::tempdir_in("/tmp").unwrap();
+    let (session, mut writer, _) = start_recording(workspace.path(), "original").await;
+    writer
+        .complete([&Message::assistant("raw answer")], "raw answer".into())
+        .unwrap();
+    drop(writer);
+    let cancel = Cancellation::new();
+    let (mut writer, _) = session
+        .lock_exclusive(&cancel)
+        .await
+        .unwrap()
+        .start("later".into(), "mock".into(), "test".into(), &[])
+        .unwrap();
+    writer
+        .record_compaction(2, format!("saved summary {}", "x".repeat(6000)))
+        .unwrap();
+    writer
+        .complete([&Message::assistant("later answer")], "later answer".into())
+        .unwrap();
+    drop(writer);
+    let before = std::fs::read(&session.log_path).unwrap();
+    let history = session
+        .lock_shared(&cancel)
+        .await
+        .unwrap()
+        .history()
+        .unwrap();
+    let model = MockCompletionModel::from_stream_turns([
+        vec![MockStreamEvent::Error(MockError::ProviderResponse(
+            rig::ProviderResponseError::new(
+                reqwest::StatusCode::BAD_REQUEST,
+                "maximum context length exceeded",
+            ),
+        ))],
+        vec![
+            MockStreamEvent::text("ephemeral summary"),
+            MockStreamEvent::final_response_with_total_tokens(0),
+        ],
+        vec![
+            MockStreamEvent::text("aside"),
+            MockStreamEvent::final_response_with_total_tokens(0),
+        ],
+    ]);
+    let (events, _) = tokio::sync::mpsc::unbounded_channel();
+    let result = run_with_model(
+        model.clone(),
+        SandboxTurn::for_test_with_allow_writes(workspace.path(), false),
+        None,
+        InvocationPrompt {
+            cache_key: session.id.clone(),
+            budget: ContextBudget::for_test(None),
+            history,
+            project: None,
+            skill_catalog: None,
+            user: "aside",
+            attachments: &[],
+            recording: None,
+        },
+        EventSink::new(events),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.output, "aside");
+    let requests = model.requests();
+    let input = requests[1].chat_history.last().unwrap().rag_text().unwrap();
+    assert!(input.contains("saved summary") && !input.contains("raw answer"));
+    assert!(
+        serde_json::to_string(&requests[2].chat_history)
+            .unwrap()
+            .contains("ephemeral summary")
+    );
+    assert_eq!(std::fs::read(&session.log_path).unwrap(), before);
+}
+
+#[tokio::test]
+async fn cancellation_before_model_acceptance_discards_pending_compaction() {
+    let workspace = tempfile::tempdir_in("/tmp").unwrap();
+    let (session, mut writer, _) = start_recording(workspace.path(), "original").await;
+    writer
+        .complete([&Message::assistant("raw answer")], "raw answer".into())
+        .unwrap();
+    drop(writer);
+    let cancel = Cancellation::new();
+    let (writer, history) = session
+        .lock_exclusive(&cancel)
+        .await
+        .unwrap()
+        .start("next".into(), "mock".into(), "test".into(), &[])
+        .unwrap();
+    let recording = Recording::new(writer, history.len());
+    recording.stage_compaction(2, "unaccepted".into());
+    recording.finish(&Err(Error::Interrupted)).unwrap();
+    drop(recording);
+    let guard = session.lock_shared(&cancel).await.unwrap();
+    assert_eq!(&guard.history().unwrap()[..2], history);
+    assert!(guard.load().unwrap().invocations[1].events.is_empty());
 }

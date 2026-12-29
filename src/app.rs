@@ -699,6 +699,7 @@ fn format_events(turn: &session::Invocation, log_path: &Path) -> Result<String> 
             } => {
                 let _ = writeln!(output, "Tool outcome {dispatch_id}: {}", outcome.label());
             }
+            Event::Compaction { .. } => {}
             Event::InvocationStarted { .. } | Event::InvocationEnded { .. } => {
                 unreachable!("replay projects lifecycle into invocation fields")
             }

@@ -20,6 +20,15 @@ use crate::history::Message;
 use lm_core::{Error, Result};
 
 const VERSION: u32 = 7;
+const COMPACTION_VERSION: u32 = 1;
+
+/// A message in an immutable WAL frame. Prompts, summaries and settlement
+/// notes occupy slot zero of their respective frames.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Boundary {
+    seq: u64,
+    index: usize,
+}
 
 #[derive(Debug, Deserialize, Serialize)]
 struct Header {
@@ -51,6 +60,14 @@ pub enum Event {
     },
     /// A closed transcript suffix. The frame commits all its messages together.
     Checkpoint { messages: Vec<StoredMessage> },
+    /// Replaces a prefix of this invocation's input plus committed exchanges.
+    /// The inclusive boundary is authoritative. Check the cached length on replay.
+    Compaction {
+        version: u32,
+        through: Boundary,
+        prefix_len: usize,
+        summary: String,
+    },
     ToolIntent {
         dispatch_id: u64,
         step: usize,
@@ -205,17 +222,51 @@ pub struct SessionLog {
 }
 
 // The same transition checker gates appends and replay. It keeps only the
-// active invocation's bookkeeping, regardless of what the reader projects.
+// effective message addresses, never the transcript bodies.
 struct Replay {
     updated_at: DateTime<Utc>,
     next_seq: u64,
     next_invocation: usize,
     active: Option<usize>,
-    checkpoint_count: usize,
+    checkpoint_ends: Vec<usize>,
+    // Keep the original input coordinates until settlement, just like Rig.
+    context: Vec<Option<Boundary>>,
+    prompt: usize,
+    compacted: Option<(usize, Boundary)>,
     tools: HashMap<u64, bool>,
 }
 
+/// A progress summary follows the prompt that was excluded from its input.
+pub(super) fn project<T>(context: &mut Vec<T>, prompt: usize, end: usize, summary: T) {
+    let pinned = (end > prompt).then(|| context.remove(prompt));
+    context.splice(
+        ..end - usize::from(pinned.is_some()),
+        pinned.into_iter().chain([summary]),
+    );
+}
+
 impl Replay {
+    fn boundary(&self, len: usize) -> Option<Boundary> {
+        self.context.get(len.checked_sub(1)?).copied().flatten()
+    }
+
+    // A checkpoint is closed, but a cut inside it must never leave a
+    // tool result without its call. Walk pairing::safe_start in reverse.
+    fn protect_pairs(&mut self, messages: &[Message]) {
+        let start = self.context.len() - messages.len();
+        let mut safe = true;
+        for i in (1..messages.len()).rev() {
+            if matches!(messages[i], Message::Assistant(_)) {
+                safe = true;
+            } else if messages[i].results().next().is_some() {
+                safe = false;
+            }
+            if !safe {
+                self.context[start + i - 1] = None;
+            }
+        }
+    }
+
     fn apply(
         &mut self,
         record: &Record,
@@ -228,6 +279,11 @@ impl Replay {
             if self.active.is_some() || record.invocation != self.next_invocation {
                 return Err("unexpected invocation start");
             }
+            self.prompt = self.context.len();
+            self.context.push(Some(Boundary {
+                seq: record.seq,
+                index: 0,
+            }));
             self.active = Some(record.invocation);
             self.next_invocation += 1;
         } else {
@@ -239,7 +295,38 @@ impl Replay {
                     if messages.is_empty() {
                         return Err("empty transcript checkpoint");
                     }
-                    self.checkpoint_count += 1;
+                    self.context.extend((0..messages.len()).map(|index| {
+                        Some(Boundary {
+                            seq: record.seq,
+                            index,
+                        })
+                    }));
+                    self.checkpoint_ends.push(self.context.len());
+                }
+                Event::Compaction {
+                    version,
+                    through,
+                    prefix_len,
+                    summary,
+                } => {
+                    if *version != COMPACTION_VERSION || summary.trim().is_empty() {
+                        return Err("invalid compaction version or summary");
+                    }
+                    if self.boundary(*prefix_len) != Some(*through)
+                        || *prefix_len == self.prompt + 1
+                        || self
+                            .compacted
+                            .is_some_and(|(previous, _)| *prefix_len <= previous)
+                    {
+                        return Err("invalid compaction boundary");
+                    }
+                    self.compacted = Some((
+                        *prefix_len,
+                        Boundary {
+                            seq: record.seq,
+                            index: 0,
+                        },
+                    ));
                 }
                 Event::ToolIntent { dispatch_id, .. } => {
                     if self.tools.insert(*dispatch_id, false).is_some() {
@@ -264,12 +351,34 @@ impl Replay {
                         accepted_checkpoints,
                         ..
                     } = status
-                        && *accepted_checkpoints > self.checkpoint_count
+                        && *accepted_checkpoints > self.checkpoint_ends.len()
                     {
                         return Err("accepted checkpoint count exceeds committed history");
                     }
                     self.active = None;
-                    self.checkpoint_count = 0;
+                    if let InvocationEnd::Failed {
+                        accepted_checkpoints,
+                        ..
+                    } = status
+                    {
+                        let keep = accepted_checkpoints
+                            .checked_sub(1)
+                            .map_or(self.prompt, |i| self.checkpoint_ends[i]);
+                        self.context.truncate(keep);
+                    }
+                    if let Some((end, summary)) = self.compacted.take() {
+                        if end > self.context.len() {
+                            return Err("compaction covers rejected history");
+                        }
+                        project(&mut self.context, self.prompt, end, Some(summary));
+                    }
+                    if !matches!(status, InvocationEnd::Completed { .. }) {
+                        self.context.push(Some(Boundary {
+                            seq: record.seq,
+                            index: 0,
+                        }));
+                    }
+                    self.checkpoint_ends.clear();
                     self.tools.clear();
                 }
                 Event::InvocationStarted { .. } => unreachable!("handled above"),
@@ -379,7 +488,10 @@ fn scan(
         next_seq: 1,
         next_invocation: 1,
         active: None,
-        checkpoint_count: 0,
+        checkpoint_ends: Vec::new(),
+        context: Vec::new(),
+        prompt: 0,
+        compacted: None,
         tools: HashMap::new(),
     };
     let torn_tail = loop {
@@ -396,6 +508,14 @@ fn scan(
         replay
             .apply(&record, at)
             .map_err(|error| invalid(path, format!("line {line_number}: {error}")))?;
+        if let Event::Checkpoint { messages } = &record.event
+            && messages.len() > 1
+        {
+            let decoded = decode_checkpoint(messages, None).map_err(|error| {
+                invalid(path, format!("invocation {}: {error}", record.invocation))
+            })?;
+            replay.protect_pairs(&decoded);
+        }
         visit(record)?;
         valid_len += bytes as u64;
     };
@@ -610,6 +730,21 @@ impl SessionWriter {
         }])
     }
 
+    /// The caller counts messages in the unprojected invocation input,
+    /// excluding the provider preamble and including the pinned prompt.
+    pub fn record_compaction(&mut self, prefix_len: usize, summary: String) -> Result<()> {
+        let through = self
+            .replay
+            .boundary(prefix_len)
+            .ok_or_else(|| invalid(&self.session().log_path, "invalid compaction boundary"))?;
+        self.append([Event::Compaction {
+            version: COMPACTION_VERSION,
+            through,
+            prefix_len,
+            summary,
+        }])
+    }
+
     /// Remember the current checkpoint once the model has responded to it.
     /// This is written to the log only if the invocation ends in failure.
     pub fn mark_checkpoint_accepted(&mut self) -> Result<()> {
@@ -620,7 +755,7 @@ impl SessionWriter {
         if self.replay.active.is_none() {
             return Err(invalid(path, "no active invocation"));
         }
-        self.accepted_checkpoints = self.replay.checkpoint_count;
+        self.accepted_checkpoints = self.replay.checkpoint_ends.len();
         Ok(())
     }
 
@@ -671,6 +806,7 @@ impl SessionWriter {
                 Event::Checkpoint { messages } => {
                     let mut decoded = decode_checkpoint(&messages, self.last_assistant.as_ref())
                         .map_err(|error| invalid(path, format!("line {line}: {error}")))?;
+                    self.replay.protect_pairs(&decoded);
                     self.last_assistant =
                         decoded.pop().filter(|m| matches!(m, Message::Assistant(_)));
                 }
@@ -679,6 +815,7 @@ impl SessionWriter {
                     self.accepted_checkpoints = 0;
                 }
                 Event::InvocationStarted { .. }
+                | Event::Compaction { .. }
                 | Event::ToolIntent { .. }
                 | Event::ToolOutcome { .. } => {}
             }

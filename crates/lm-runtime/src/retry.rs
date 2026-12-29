@@ -31,6 +31,7 @@ pub(crate) struct RetryingModel {
     events: EventSink,
     calls: ProgressCalls,
     rolling: Mutex<Rolling>,
+    recording: Option<crate::recording::Recording>,
 }
 
 #[derive(Default)]
@@ -45,6 +46,7 @@ impl RetryingModel {
         budget: ContextBudget,
         events: EventSink,
         calls: ProgressCalls,
+        recording: Option<crate::recording::Recording>,
     ) -> Self {
         Self {
             inner: ErasedHandler::new(ModelAdapter::new("default", model)),
@@ -52,6 +54,7 @@ impl RetryingModel {
             events,
             calls,
             rolling: Mutex::default(),
+            recording,
         }
     }
 
@@ -271,7 +274,13 @@ impl Serve for RetryingModel {
         loop {
             let error = match self.attempt(request.clone(), &dispatch).await {
                 Ok(reply) => {
-                    self.rolling.lock().unwrap().summary = summary;
+                    let mut rolling = self.rolling.lock().unwrap();
+                    if let (Some(recording), Some(next)) = (&self.recording, &summary)
+                        && let Some((end, text)) = history.update(rolling.summary.as_ref(), next)
+                    {
+                        recording.stage_compaction(end, text);
+                    }
+                    rolling.summary = summary;
                     return reply;
                 }
                 Err(error) => error,
@@ -351,6 +360,7 @@ mod tests {
             ContextBudget::for_test(NonZeroU32::new(1)),
             EventSink::new(sender),
             ProgressCalls::default(),
+            None,
         );
         let outcome = handler
             .serve(
@@ -395,6 +405,7 @@ mod tests {
             ContextBudget::for_test(NonZeroU32::new(limit)),
             EventSink::new(sender),
             ProgressCalls::default(),
+            None,
         )
     }
 

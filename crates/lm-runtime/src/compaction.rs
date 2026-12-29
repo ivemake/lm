@@ -1,4 +1,4 @@
-//! A rolling, provider-only projection. The agent still owns the original transcript.
+//! A rolling context projection. The agent still owns the original transcript.
 use std::{fmt, sync::Arc};
 
 use rig::{
@@ -47,6 +47,7 @@ impl Targets {
 #[derive(Clone)]
 pub(crate) struct Summary {
     end: usize,
+    text: Arc<str>,
     message: Arc<Message>,
 }
 
@@ -70,6 +71,19 @@ impl<'a> History<'a> {
             Some(Message::System { .. })
         ));
         (user >= start).then_some(Self { raw, start, user })
+    }
+
+    pub(crate) fn update(
+        &self,
+        previous: Option<&Summary>,
+        next: &Summary,
+    ) -> Option<(usize, String)> {
+        if previous.is_some_and(|old| old.end == next.end) {
+            return None;
+        }
+        // A cut just after the pinned prompt covers only prior history.
+        let len = next.end - self.start - usize::from(next.end == self.user + 1);
+        Some((len, next.text.to_string()))
     }
 
     fn includes_progress(&self, end: usize) -> bool {
@@ -261,6 +275,7 @@ impl<'a> History<'a> {
         Ok((
             Summary {
                 end: plan.end,
+                text: text.trim().into(),
                 message,
             },
             Arc::new(rebuilt),

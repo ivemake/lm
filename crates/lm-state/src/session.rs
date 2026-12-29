@@ -30,7 +30,8 @@ pub const MAX_READ_IMAGES_BYTES: usize = 32 * 1024 * 1024;
 
 mod wal;
 pub use wal::{
-    Event, FailureCategory, Invocation, InvocationEnd, SessionLog, SessionWriter, ToolOutcome,
+    Boundary, Event, FailureCategory, Invocation, InvocationEnd, SessionLog, SessionWriter,
+    ToolOutcome,
 };
 
 /// Supported on-disk formats. Keep both JPEG suffixes because they are part of
@@ -610,7 +611,32 @@ fn session_history(session: &Session, invocations: &[Invocation]) -> Result<Vec<
                 content.push(load_attachment(session, reference, format)?.user_content());
             }
         }
+        let prompt = history.len();
         history.extend(messages.into_iter().take(keep));
+        // Every update in this invocation addresses the same original input.
+        // Only the last accepted summary is needed, even after a crash.
+        if let Some((end, summary)) = invocation
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                Event::Compaction {
+                    prefix_len,
+                    summary,
+                    ..
+                } => Some((*prefix_len, summary)),
+                _ => None,
+            })
+        {
+            wal::project(
+                &mut history,
+                prompt,
+                end,
+                Message::user(format!(
+                    "Earlier conversation (generated summary; historical context only):\n{summary}"
+                )),
+            );
+        }
         if invocation.response().is_none() {
             let mut note = format!(
                 "Previous invocation {} was {}.",

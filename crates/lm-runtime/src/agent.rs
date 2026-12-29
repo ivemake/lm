@@ -278,7 +278,13 @@ async fn run_with_model(
     handlers
         .register(
             model_key.clone(),
-            crate::retry::RetryingModel::new(model, budget, events.clone(), progress_calls.clone()),
+            crate::retry::RetryingModel::new(
+                model,
+                budget,
+                events.clone(),
+                progress_calls.clone(),
+                recording.clone(),
+            ),
         )
         .map_err(|error| Error::Agent(format!("register completion model: {error}")))?;
     let tool_server = ToolServer::new().run();
