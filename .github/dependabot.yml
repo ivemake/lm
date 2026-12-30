@@ -2,6 +2,8 @@ version: 2
 updates:
   - package-ecosystem: "cargo"
     directory: "/"
+    exclude-paths:
+      - ".[.]/Cargo.toml"
     schedule:
       interval: "weekly"
     groups:
