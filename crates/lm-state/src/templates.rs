@@ -343,7 +343,7 @@ mod tests {
 
     #[test]
     fn explicit_string_tag_preserves_scalar_description() {
-        let (metadata, body) = parse("---\ndescription: !str true\n---\nbody").unwrap();
+        let (metadata, body) = parse("---\ndescription: !!str true\n---\nbody").unwrap();
         assert_eq!(metadata.description, "true");
         assert_eq!(body, "body");
     }

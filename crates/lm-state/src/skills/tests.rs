@@ -114,7 +114,7 @@ fn manifest_discovery_counts_non_dot_entries_including_the_manifest() {
 
 #[test]
 fn explicit_string_tag_preserves_numeric_skill_description() {
-    let manifest = "---\nname: demo\ndescription: !str 123\n---\nInstructions\n";
+    let manifest = "---\nname: demo\ndescription: !!str 123\n---\nInstructions\n";
     assert_eq!(parse(manifest, "demo").unwrap(), "123");
 }
 
