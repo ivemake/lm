@@ -22,13 +22,13 @@ lm "Summarize the changes" > changes.md
 
 ### Minimal by design
 
-Inspired by the renowned [Pi coding agent](https://pi.dev/), `lm` provides the model with four essential tools, a minimal system prompt, and little else. The model does the reasoning; the harness stays out of the way.
+Inspired by the renowned [Pi coding agent](https://pi.dev/), `lm` provides the model with a minimal system prompt and one tool, `bash`. The model uses it to inspect and modify files and run commands through `/bin/sh -c` in the sandbox.
 
 Fewer tokens spent on the harness, more available for the task.
 
 ### Strong isolation
 
-Agent tools execute inside hardware-isolated microVMs powered by [Microsandbox](https://microsandbox.dev/). Filesystem access is explicit, the workspace is read-only by default, and outbound network traffic is controlled through an allowlist.
+Commands run inside hardware-isolated microVMs powered by [Microsandbox](https://microsandbox.dev/). Filesystem access is explicit, the workspace is read-only by default, and outbound network traffic is controlled through an allowlist.
 
 Environments are defined using standard OCI images or Containerfiles, making them reproducible, shareable, and independent of your host setup.
 

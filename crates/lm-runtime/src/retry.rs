@@ -428,8 +428,8 @@ mod tests {
             .message(Message::user(old))
             .preamble("agent instructions")
             .tool(Arc::new(ToolDefinition::new(
-                ToolName::new("read").unwrap(),
-                "Read a file",
+                ToolName::new("bash").unwrap(),
+                "Run a command",
                 serde_json::json!({"type": "object"}),
             )))
     }
@@ -453,8 +453,8 @@ mod tests {
         let call = ToolCall::from_wire(
             id,
             ToolFunction::new(
-                ToolName::new("read").unwrap(),
-                serde_json::json!({"path": id}),
+                ToolName::new("bash").unwrap(),
+                serde_json::json!({"command": id}),
             ),
         );
         request.chat_history.extend([

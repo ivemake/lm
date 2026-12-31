@@ -20,8 +20,8 @@ use crossterm::{
 
 use crate::{
     event::{
-        BashReport, BashStatus, BashStream, EditSnapshot, InvocationHeading, Outcome,
-        ProgressEvent, ToolCallUpdate,
+        BashReport, BashStatus, BashStream, InvocationHeading, Outcome, ProgressEvent,
+        ToolCallUpdate,
     },
     ui_layout::*,
     ui_markdown,
@@ -104,7 +104,6 @@ struct ActiveTool {
     state: ActiveToolState,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
-    edit: Option<EditSnapshot>,
     bash_report: Option<BashReport>,
 }
 
@@ -174,13 +173,12 @@ impl ActiveTool {
             state: ActiveToolState::Streaming,
             stdout: Vec::new(),
             stderr: Vec::new(),
-            edit: None,
             bash_report: None,
         }
     }
 
-    fn is_executing(&self, name: &str) -> bool {
-        self.name == name && matches!(self.state, ActiveToolState::Executing)
+    fn is_executing_bash(&self) -> bool {
+        self.name == "bash" && matches!(self.state, ActiveToolState::Executing)
     }
 
     fn render(&self, width: usize) -> RenderedCard {
@@ -221,7 +219,6 @@ impl ActiveTool {
                     &self.args,
                     result,
                     outcome,
-                    self.edit.as_ref(),
                     self.bash_report.as_ref(),
                     width,
                 ),
@@ -645,26 +642,11 @@ impl<O: Write, E: Write> Ui<O, E> {
                 result,
                 outcome,
             } => self.finish_tool(name, internal_call_id, args, result, outcome)?,
-            UiEvent::EditPreview(snapshot) => {
-                let updated = if let Some(tool) = self
-                    .active_transcript
-                    .tools_mut()
-                    .find(|tool| tool.is_executing("edit"))
-                {
-                    tool.edit = Some(snapshot);
-                    true
-                } else {
-                    false
-                };
-                if updated {
-                    self.redraw_active_transcript()?;
-                }
-            }
             UiEvent::BashFinished(report) => {
                 if let Some(tool) = self
                     .active_transcript
                     .tools_mut()
-                    .find(|tool| tool.is_executing("bash"))
+                    .find(|tool| tool.is_executing_bash())
                 {
                     tool.bash_report = Some(report);
                 }
@@ -995,7 +977,7 @@ impl<O: Write, E: Write> Ui<O, E> {
         let updated = if let Some(tool) = self
             .active_transcript
             .tools_mut()
-            .find(|tool| tool.is_executing("bash"))
+            .find(|tool| tool.is_executing_bash())
         {
             tool.append_output(stream, bytes);
             true
@@ -1083,7 +1065,7 @@ impl<O: Write, E: Write> Ui<O, E> {
             if found {
                 self.redraw_active_transcript()?;
             } else {
-                self.render_tool(&name, &args, result, &outcome, None, None)?;
+                self.render_tool(&name, &args, result, &outcome, None)?;
             }
         } else {
             writeln!(
@@ -1301,7 +1283,6 @@ impl<O: Write, E: Write> Ui<O, E> {
         args: &str,
         result: &str,
         outcome: &Outcome,
-        edit: Option<&EditSnapshot>,
         bash_report: Option<&BashReport>,
     ) -> io::Result<()> {
         if !self.stderr_is_tty {
@@ -1313,7 +1294,7 @@ impl<O: Write, E: Write> Ui<O, E> {
             return self.stderr.flush();
         }
 
-        let card = tool_card(name, args, result, outcome, edit, bash_report, self.width);
+        let card = tool_card(name, args, result, outcome, bash_report, self.width);
         let background = if outcome.succeeded() {
             SUCCESS_BACKGROUND
         } else {

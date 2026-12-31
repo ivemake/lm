@@ -29,16 +29,16 @@ use lm_state::{
 };
 
 use crate::{
+    bash,
     budget::ContextBudget,
     model,
     progress::{ProgressCalls, ProgressHook},
     recording::Recording,
     sandbox::{SandboxStart, SandboxTurn},
-    tools,
 };
 
 const MAX_TURNS: usize = 512;
-const PREAMBLE: &str = r#"You are a coding agent. Work autonomously until the user's request is resolved or you are blocked. Inspect relevant files before making changes, follow repository-local instructions and conventions, and make precise edits. Do not overwrite or revert unrelated user changes. Verify your work when practical. Keep your final answer concise and state what you completed or what prevented completion."#;
+const PREAMBLE: &str = r#"You are a coding agent. Your only tool is `bash`. Use it for all filesystem operations and commands in the sandbox. Work autonomously until the user's request is resolved or you are blocked. Inspect relevant files before making changes, follow repository-local instructions and conventions, and make precise edits. Do not overwrite or revert unrelated user changes. Verify your work when practical. Keep your final answer concise and state what you completed or what prevented completion."#;
 
 const READONLY_NOTICE: &str = "The workspace mounted at `/workspace` is read-only for this invocation. You may inspect it, but cannot create, modify, rename, or delete files on that mount. Do not attempt to bypass this restriction. Use writable locations such as `/tmp` for scratch files; those files disappear when the sandbox stops. If the task requires workspace changes, explain the limitation and provide a proposed patch or plan instead.";
 
@@ -288,7 +288,7 @@ async fn run_with_model(
         )
         .map_err(|error| Error::Agent(format!("register completion model: {error}")))?;
     let tool_server = ToolServer::new().run();
-    tool_server.add_tools(tools::default_tools(sandbox.clone(), events.clone()));
+    tool_server.add_tools(bash::default_tools(sandbox.clone(), events.clone()));
     let mut builder = AgentBuilder::over_handlers(handlers, "lm", model_key)
         .name("lm")
         .options(GenerationOptions::new().cache_key(cache_key))
@@ -445,19 +445,22 @@ mod tests {
                 MockStreamEvent::text("discard this incomplete response"),
                 MockStreamEvent::tool_call(
                     "failed-call",
-                    "read",
-                    serde_json::json!({"path": "note.txt"}),
+                    "bash",
+                    serde_json::json!({"command":"cat note.txt"}),
                 ),
                 unavailable("stream disconnected"),
             ],
             vec![
                 MockStreamEvent::text("I'll read the note first.\n"),
-                MockStreamEvent::tool_call_name_delta("call-1", "read"),
-                MockStreamEvent::tool_call_arguments_delta("call-1", r#"{"path":"note.txt"}"#),
+                MockStreamEvent::tool_call_name_delta("call-1", "bash"),
+                MockStreamEvent::tool_call_arguments_delta(
+                    "call-1",
+                    r#"{"command":"cat note.txt"}"#,
+                ),
                 MockStreamEvent::tool_call(
                     "call-1",
-                    "read",
-                    serde_json::json!({ "path": "note.txt" }),
+                    "bash",
+                    serde_json::json!({ "command":"cat note.txt" }),
                 ),
                 MockStreamEvent::final_response_with_total_tokens(0),
             ],
@@ -616,8 +619,8 @@ mod tests {
             vec![
                 MockStreamEvent::tool_call(
                     "read-skill",
-                    "read",
-                    serde_json::json!({"path":"demo/SKILL.md"}),
+                    "bash",
+                    serde_json::json!({"command":"cat demo/SKILL.md"}),
                 ),
                 MockStreamEvent::final_response_with_total_tokens(0),
             ],
@@ -657,7 +660,7 @@ mod tests {
         assert!(!first.contains("BODY_MARKER"));
         assert!(history(1).contains("BODY_MARKER"));
         let saved = serde_json::to_string(&outcome.messages).unwrap();
-        assert!(saved.contains("BODY_MARKER")); // a normal read tool result
+        assert!(saved.contains("BODY_MARKER")); // a Bash result
         assert!(!saved.contains("/skills/demo/SKILL.md") && !saved.contains("PROJECT_MARKER"));
     }
 
@@ -754,8 +757,8 @@ mod tests {
             MockStreamEvent::text("discarded partial response"),
             MockStreamEvent::tool_call(
                 "discarded-call",
-                "read",
-                serde_json::json!({ "path": "note.txt" }),
+                "bash",
+                serde_json::json!({ "command":"cat note.txt" }),
             ),
             MockStreamEvent::Error(MockError::Request("unsupported reasoning effort".into())),
         ]]);
@@ -803,85 +806,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_returns_images_as_native_tool_content() {
-        use base64::{Engine, engine::general_purpose::STANDARD};
-        use rig::message::{DocumentSourceKind, ToolResultContent};
-
-        const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==";
-        let temp = tempfile::tempdir_in("/tmp").unwrap();
-        std::fs::write(
-            temp.path().join("pixel.PNG"),
-            STANDARD.decode(PIXEL).unwrap(),
-        )
-        .unwrap();
-        let model = MockCompletionModel::from_stream_turns([
-            vec![
-                MockStreamEvent::tool_call(
-                    "call-1",
-                    "read",
-                    serde_json::json!({"path": "pixel.PNG"}),
-                ),
-                MockStreamEvent::final_response_with_total_tokens(0),
-            ],
-            vec![
-                MockStreamEvent::text("Done."),
-                MockStreamEvent::final_response_with_total_tokens(0),
-            ],
-        ]);
-        let request_log = model.clone();
-        let (progress, mut events) = tokio::sync::mpsc::unbounded_channel();
-        let outcome = run_with_model(
-            model,
-            SandboxTurn::for_test(temp.path()),
-            None,
-            InvocationPrompt {
-                cache_key: invocation_cache_key(None),
-                budget: ContextBudget::for_test(None),
-                history: Vec::new(),
-                project: None,
-                skill_catalog: None,
-                user: "Inspect it",
-                attachments: &[],
-                recording: None,
-            },
-            EventSink::new(progress),
-        )
-        .await
-        .unwrap();
-
-        assert!(outcome.messages.iter().flat_map(Message::images).any(
-            |image| matches!(&image.data, DocumentSourceKind::Base64(value) if value == PIXEL)
-        ));
-        let progress = std::iter::from_fn(|| events.try_recv().ok())
-            .filter_map(|event| match event {
-                ProgressEvent::ToolResult { result, .. } => Some(result),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(progress, ["pixel.PNG — image/png, 67 bytes"]);
-
-        let requests = request_log.requests();
-        let Message::User { content } = &**requests[1].chat_history.last().unwrap() else {
-            panic!("expected tool-result user message")
-        };
-        let UserContent::ToolResult(result) = &content[0] else {
-            panic!("expected tool result")
-        };
-        assert!(matches!(
-            &result.content[1],
-            ToolResultContent::Image(image)
-                if matches!(&image.data, DocumentSourceKind::Base64(value) if value == PIXEL)
-        ));
-    }
-
-    #[tokio::test]
     async fn sends_attachments_as_media_without_persisting_their_bytes() {
         use rig::message::{DocumentSourceKind, UserContent};
 
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         let path = temp.path().join("pixel.png");
         std::fs::write(&path, b"binary-image-data").unwrap();
-        let attachment = lm_state::session::PreparedAttachment::read(&path).unwrap();
+        let pdf = temp.path().join("request.pdf");
+        std::fs::write(&pdf, b"%PDF-1.0").unwrap();
+        let attachments =
+            [path, pdf].map(|path| lm_state::session::PreparedAttachment::read(&path).unwrap());
         let model = MockCompletionModel::from_stream_turns([vec![
             MockStreamEvent::text("Done."),
             MockStreamEvent::final_response_with_total_tokens(0),
@@ -899,7 +833,7 @@ mod tests {
                 project: None,
                 skill_catalog: None,
                 user: "Describe the image",
-                attachments: std::slice::from_ref(&attachment),
+                attachments: &attachments,
                 recording: None,
             },
             EventSink::new(progress),
@@ -919,7 +853,15 @@ mod tests {
             UserContent::Image(image)
                 if matches!(&image.data, DocumentSourceKind::Base64(value) if value == "YmluYXJ5LWltYWdlLWRhdGE=")
         ));
+        assert_eq!(
+            content[2],
+            UserContent::document_base64(
+                "JVBERi0xLjA=",
+                Some(rig::message::DocumentMediaType::PDF)
+            )
+        );
         let stored = serde_json::to_string(&outcome.messages).unwrap();
+        assert!(!stored.contains("JVBERi0xLjA="));
         assert!(!stored.contains("YmluYXJ5LWltYWdlLWRhdGE"));
         assert_eq!(outcome.messages[0], Message::user("Describe the image"));
     }

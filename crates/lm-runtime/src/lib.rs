@@ -1,4 +1,5 @@
 mod agent;
+mod bash;
 mod budget;
 mod compaction;
 mod model;
@@ -12,7 +13,6 @@ mod sandbox_forward;
 mod sandbox_host;
 mod sandbox_image;
 mod sandbox_network;
-mod tools;
 
 pub use agent::{AgentOutcome, AgentRequest, run};
 pub use model::validate_model_reference;

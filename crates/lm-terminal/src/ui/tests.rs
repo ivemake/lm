@@ -145,9 +145,9 @@ fn compound_transitions_are_single_synchronized_frames() {
             outcome: Outcome::Success,
         },
         UiEvent::ToolResult {
-            name: "read".into(),
-            internal_call_id: "read-1".into(),
-            args: r#"{"path":"README.md"}"#.into(),
+            name: "bash".into(),
+            internal_call_id: "bash-1".into(),
+            args: r#"{"command":"cat README.md"}"#.into(),
             result: "contents".into(),
             outcome: Outcome::Success,
         },
@@ -208,12 +208,6 @@ fn initial_spacing_is_inside_the_synchronized_frame() {
 #[test]
 fn metadata_and_idle_ticks_do_not_open_synchronized_updates() {
     let mut ui = Ui::new(Vec::new(), FaultWriter::default(), true, 40);
-    ui.handle(UiEvent::EditPreview(EditSnapshot::from_match(
-        "old",
-        0..3,
-        "new",
-    )))
-    .unwrap();
     ui.handle(UiEvent::BashFinished(BashReport {
         status: crate::event::BashStatus::Exited(0),
         stdout: Vec::new(),
@@ -345,7 +339,7 @@ fn terminal_prose_redraws_only_the_changed_suffix() {
 #[test]
 fn tool_name_updates_replace_the_previous_name() {
     let mut ui = Ui::new(Vec::new(), Vec::new(), true, 80);
-    for name in ["provisional", "read"] {
+    for name in ["provisional", "bash"] {
         ui.handle(UiEvent::ToolCallDelta {
             internal_call_id: "call-1".into(),
             update: ToolCallUpdate::Name(name.into()),
@@ -354,15 +348,15 @@ fn tool_name_updates_replace_the_previous_name() {
     }
 
     let tool = ui.active_transcript.tools().next().unwrap();
-    assert_eq!(tool.name, "read");
+    assert_eq!(tool.name, "bash");
 }
 
 #[test]
 fn tool_argument_deltas_accumulate_until_the_complete_call() {
     let mut ui = Ui::new(Vec::new(), Vec::new(), true, 80);
     for (id, fragment) in [
-        ("first", r#"{"path":"#),
-        ("second", r#"{"path":"b"}"#),
+        ("first", r#"{"command":"#),
+        ("second", r#"{"command":"b"}"#),
         ("first", r#""a"}"#),
     ] {
         ui.handle(UiEvent::ToolCallDelta {
@@ -377,11 +371,11 @@ fn tool_argument_deltas_accumulate_until_the_complete_call() {
             .map(|tool| tool.args.clone())
             .collect::<Vec<_>>()
     };
-    assert_eq!(arguments(&ui), [r#"{"path":"a"}"#, r#"{"path":"b"}"#]);
+    assert_eq!(arguments(&ui), [r#"{"command":"a"}"#, r#"{"command":"b"}"#]);
 
-    let canonical = r#"{"path":"./a"}"#;
+    let canonical = r#"{"command":"./a"}"#;
     ui.handle(UiEvent::ToolCall {
-        name: "read".into(),
+        name: "bash".into(),
         internal_call_id: "first".into(),
         args: canonical.into(),
     })
@@ -391,7 +385,7 @@ fn tool_argument_deltas_accumulate_until_the_complete_call() {
         update: ToolCallUpdate::Arguments("late fragment".into()),
     })
     .unwrap();
-    assert_eq!(arguments(&ui), [canonical, r#"{"path":"b"}"#]);
+    assert_eq!(arguments(&ui), [canonical, r#"{"command":"b"}"#]);
 }
 
 #[test]
@@ -399,7 +393,7 @@ fn interleaved_tool_calls_and_prose_keep_arrival_order() {
     let mut ui = Ui::new(Vec::new(), Vec::new(), true, 80);
     ui.handle(UiEvent::ToolCallDelta {
         internal_call_id: "call-1".into(),
-        update: ToolCallUpdate::Name("read".into()),
+        update: ToolCallUpdate::Name("bash".into()),
     })
     .unwrap();
     ui.handle(UiEvent::TextDelta("between calls".into()))
@@ -411,16 +405,16 @@ fn interleaved_tool_calls_and_prose_keep_arrival_order() {
     .unwrap();
 
     let [
-        ActiveItem::Tool(read),
+        ActiveItem::Tool(first),
         ActiveItem::Prose(prose),
-        ActiveItem::Tool(bash),
+        ActiveItem::Tool(second),
     ] = ui.active_transcript.items.as_slice()
     else {
         panic!("expected tool, prose, tool")
     };
-    assert_eq!(read.name, "read");
+    assert_eq!(first.internal_call_id, "call-1");
     assert_eq!(prose, "between calls");
-    assert_eq!(bash.name, "bash");
+    assert_eq!(second.internal_call_id, "call-2");
 }
 
 #[test]
@@ -428,7 +422,7 @@ fn streamed_events_have_exactly_one_modeled_separator() {
     let mut ui = Ui::new(Vec::new(), Vec::new(), true, 80);
     ui.handle(UiEvent::ToolCallDelta {
         internal_call_id: "call-1".into(),
-        update: ToolCallUpdate::Name("read".into()),
+        update: ToolCallUpdate::Name("bash".into()),
     })
     .unwrap();
     ui.handle(UiEvent::TextDelta("\n\nbetween calls\n\n".into()))
@@ -457,7 +451,7 @@ fn prose_line_endings_do_not_change_the_gap_before_a_tool_card() {
 
         ui.handle(UiEvent::ToolCallDelta {
             internal_call_id: "call-1".into(),
-            update: ToolCallUpdate::Name("read".into()),
+            update: ToolCallUpdate::Name("bash".into()),
         })
         .unwrap();
 
@@ -471,13 +465,13 @@ fn cleared_spinner_gap_is_reused_by_the_next_tool_card() {
     let mut ui = Ui::new(Vec::new(), Vec::new(), true, 80);
     ui.handle(UiEvent::ToolCallDelta {
         internal_call_id: "call-1".into(),
-        update: ToolCallUpdate::Name("read".into()),
+        update: ToolCallUpdate::Name("bash".into()),
     })
     .unwrap();
     ui.handle(UiEvent::ToolResult {
-        name: "read".into(),
+        name: "bash".into(),
         internal_call_id: "call-1".into(),
-        args: r#"{"path":"one"}"#.into(),
+        args: r#"{"command":"cat one"}"#.into(),
         result: "contents".into(),
         outcome: Outcome::Success,
     })
@@ -486,7 +480,7 @@ fn cleared_spinner_gap_is_reused_by_the_next_tool_card() {
 
     ui.handle(UiEvent::ToolCallDelta {
         internal_call_id: "call-2".into(),
-        update: ToolCallUpdate::Name("read".into()),
+        update: ToolCallUpdate::Name("bash".into()),
     })
     .unwrap();
 
@@ -502,18 +496,20 @@ fn cleared_spinner_gap_is_reused_by_the_next_tool_card() {
 #[test]
 fn active_transcript_redraw_skips_unchanged_cards() {
     let mut ui = Ui::new(Vec::new(), Vec::new(), true, 80);
-    ui.handle(UiEvent::ToolCallDelta {
+    ui.handle(UiEvent::ToolCall {
+        name: "bash".into(),
         internal_call_id: "call-1".into(),
-        update: ToolCallUpdate::Name("read".into()),
+        args: r#"{"command":"cat README.md"}"#.into(),
     })
     .unwrap();
     ui.handle(UiEvent::TextDelta("partial".into())).unwrap();
+    assert!(strip_ansi(&ui.stderr).contains("cat README.md"));
     let update_start = ui.stderr.len();
 
     ui.handle(UiEvent::TextDelta(" tail".into())).unwrap();
 
     let update = strip_ansi(&ui.stderr[update_start..]);
-    assert!(!update.contains("read"), "{update:?}");
+    assert!(!update.contains("cat README.md"), "{update:?}");
     assert!(update.contains("partial tail"), "{update:?}");
 }
 
@@ -582,9 +578,9 @@ fn non_tty_streams_provisional_text_to_stderr_and_final_text_to_stdout() {
         ui.handle(UiEvent::CompletionCall).unwrap();
         ui.handle(UiEvent::TextDelta("hello".into())).unwrap();
         ui.handle(UiEvent::ToolResult {
-            name: "read".into(),
+            name: "bash".into(),
             internal_call_id: "1".into(),
-            args: r#"{"path":"a.txt"}"#.into(),
+            args: r#"{"command":"cat a.txt"}"#.into(),
             result: "contents".into(),
             outcome: Outcome::Success,
         })
@@ -594,7 +590,7 @@ fn non_tty_streams_provisional_text_to_stderr_and_final_text_to_stdout() {
     assert_eq!(String::from_utf8(stdout).unwrap(), "hello\n");
     assert_eq!(
         String::from_utf8(stderr).unwrap(),
-        "hello\nread a.txt: success\n"
+        "hello\nbash $ cat a.txt: success\n"
     );
 }
 
@@ -602,23 +598,23 @@ fn non_tty_streams_provisional_text_to_stderr_and_final_text_to_stdout() {
 fn redirected_interleaved_prose_and_tools_start_on_new_lines() {
     let mut ui = Ui::new(Vec::new(), Vec::new(), false, 80);
     ui.handle(UiEvent::ToolCall {
-        name: "read".into(),
+        name: "bash".into(),
         internal_call_id: "1".into(),
-        args: r#"{"path":"one"}"#.into(),
+        args: r#"{"command":"cat one"}"#.into(),
     })
     .unwrap();
     ui.handle(UiEvent::TextDelta("between calls".into()))
         .unwrap();
     ui.handle(UiEvent::ToolCall {
-        name: "read".into(),
+        name: "bash".into(),
         internal_call_id: "2".into(),
-        args: r#"{"path":"two"}"#.into(),
+        args: r#"{"command":"cat two"}"#.into(),
     })
     .unwrap();
 
     assert_eq!(
         ui.stderr,
-        b"read one: in progress\nbetween calls\nread two: in progress\n"
+        b"bash $ cat one: in progress\nbetween calls\nbash $ cat two: in progress\n"
     );
 }
 
@@ -632,9 +628,9 @@ fn streams_intermediate_and_final_turns_to_stderr() {
         ui.handle(UiEvent::TextDelta("before the tool".into()))
             .unwrap();
         ui.handle(UiEvent::ToolCall {
-            name: "read".into(),
+            name: "bash".into(),
             internal_call_id: "1".into(),
-            args: r#"{"path":"a.txt"}"#.into(),
+            args: r#"{"command":"cat a.txt"}"#.into(),
         })
         .unwrap();
         ui.handle(UiEvent::CompletionCall).unwrap();
@@ -645,7 +641,7 @@ fn streams_intermediate_and_final_turns_to_stderr() {
     assert_eq!(String::from_utf8(stdout).unwrap(), "after the tool\n");
     assert_eq!(
         String::from_utf8(stderr).unwrap(),
-        "before the tool\nread a.txt: in progress\nafter the tool\n"
+        "before the tool\nbash $ cat a.txt: in progress\nafter the tool\n"
     );
 }
 
@@ -802,9 +798,9 @@ fn spinner_hides_for_text_and_returns_for_tool_work() {
     ui.handle(UiEvent::TextDelta("prose".into())).unwrap();
     ui.tick().unwrap();
     ui.handle(UiEvent::ToolCall {
-        name: "read".into(),
+        name: "bash".into(),
         internal_call_id: "1".into(),
-        args: r#"{"path":"a.txt"}"#.into(),
+        args: r#"{"command":"cat a.txt"}"#.into(),
     })
     .unwrap();
     ui.finish(None).unwrap();
@@ -821,9 +817,9 @@ fn reuses_cleared_spinner_row_without_adding_a_second_gap() {
     let mut stderr = Vec::new();
     let mut ui = Ui::new(&mut stdout, &mut stderr, true, 80);
     ui.handle(UiEvent::ToolResult {
-        name: "read".into(),
+        name: "bash".into(),
         internal_call_id: "1".into(),
-        args: r#"{"path":"a.txt"}"#.into(),
+        args: r#"{"command":"cat a.txt"}"#.into(),
         result: "contents".into(),
         outcome: Outcome::Success,
     })
@@ -869,7 +865,6 @@ fn bash_success_hides_machine_labels() {
         "status: 0\nstdout:\nhi\nstderr:\n",
         &Outcome::Success,
         None,
-        None,
         80,
     );
     let text = card
@@ -905,7 +900,6 @@ fn bash_card_uses_structured_report_instead_of_display_text() {
             kind: "tool_error".into(),
             message: String::new(),
         },
-        None,
         Some(&report),
         80,
     );
@@ -1144,9 +1138,9 @@ fn interrupted_attempt_is_frozen_before_the_retry_response() {
     ui.handle(UiEvent::TextDelta("partial prose".into()))
         .unwrap();
     ui.handle(UiEvent::ToolCall {
-        name: "read".into(),
-        internal_call_id: "failed-read".into(),
-        args: r#"{"path":"old.txt"}"#.into(),
+        name: "bash".into(),
+        internal_call_id: "failed-bash".into(),
+        args: r#"{"command":"cat old.txt"}"#.into(),
     })
     .unwrap();
     ui.handle(UiEvent::LlmRequestRetry {
@@ -1161,9 +1155,9 @@ fn interrupted_attempt_is_frozen_before_the_retry_response() {
 
     assert_eq!(ui.stdout, b"replacement\n");
     let stderr = String::from_utf8(ui.stderr.clone()).unwrap();
-    assert!(
-        stderr.starts_with("partial prose\nread old.txt: in progress\nread old.txt: unfinished\n")
-    );
+    assert!(stderr.starts_with(
+        "partial prose\nbash $ cat old.txt: in progress\nbash $ cat old.txt: unfinished\n"
+    ));
     assert!(stderr.contains("Retrying in 1s (retry #1)…\nreplacement\n"));
 }
 
