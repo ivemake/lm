@@ -22,8 +22,8 @@ use crate::{
 
 mod wal;
 pub use wal::{
-    Boundary, Event, FailureCategory, Invocation, InvocationEnd, SessionLog, SessionWriter,
-    ToolOutcome,
+    Boundary, Draft, Event, FailureCategory, Fork, Invocation, InvocationEnd, SessionLog,
+    SessionWriter, ToolOutcome,
 };
 
 /// Supported on-disk formats. Keep both JPEG suffixes because they are part of
@@ -353,11 +353,8 @@ fn attachment_format(session: &Session, reference: &AttachmentRef) -> Result<Att
     Ok(format)
 }
 
-fn load_attachment(
-    session: &Session,
-    reference: &AttachmentRef,
-    format: AttachmentFormat,
-) -> Result<PreparedAttachment> {
+fn load_attachment(session: &Session, reference: &AttachmentRef) -> Result<PreparedAttachment> {
+    let format = attachment_format(session, reference)?;
     require_real_directory(&session.attachments_dir)?;
     let path = session
         .attachments_dir
@@ -396,14 +393,11 @@ enum HistoryEntry {
 
 impl HistoryEntry {
     fn restore(self, session: &Session) -> Result<Message> {
-        let load = |reference: &AttachmentRef| {
-            load_attachment(session, reference, attachment_format(session, reference)?)
-        };
         match self {
             Self::Prompt(text, attachments) => {
                 let mut content = vec![UserContent::text(text)];
                 for reference in attachments {
-                    content.push(load(&reference)?.user_content());
+                    content.push(load_attachment(session, &reference)?.user_content());
                 }
                 Ok(Message::User { content })
             }
@@ -631,10 +625,21 @@ pub async fn inspect(
 }
 
 pub async fn create(context: &Context, cancellation: &Cancellation) -> Result<Session> {
+    create_fork(context, Fork::default(), cancellation).await
+}
+
+pub async fn create_fork(
+    context: &Context,
+    fork: Fork,
+    cancellation: &Cancellation,
+) -> Result<Session> {
     validate_store(context)?;
     let _context_lock =
         lock_session_dir(&context.lm_dir, LockMode::Exclusive, cancellation).await?;
-    create_locked(context, Uuid::new_v4())
+    if cancellation.is_cancelled() {
+        return Err(Error::Interrupted);
+    }
+    create_locked(context, Uuid::new_v4(), fork, cancellation)
 }
 
 /// Check that the context has an initialized session store without creating it.
@@ -664,7 +669,12 @@ fn require_real_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn create_locked(context: &Context, id: Uuid) -> Result<Session> {
+fn create_locked(
+    context: &Context,
+    id: Uuid,
+    fork: Fork,
+    cancellation: &Cancellation,
+) -> Result<Session> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
     let sessions = context.sessions_dir();
@@ -702,9 +712,12 @@ fn create_locked(context: &Context, id: Uuid) -> Result<Session> {
     };
     create(&staging.path().join(".lock"))?;
     let mut file = create(&staged_log)?;
-    wal::create(&session, &mut file)?;
+    wal::create(&session, &mut file, fork)?;
     sync_file(&file, &staged_log)?;
     sync_directory(staging.path())?;
+    if cancellation.is_cancelled() {
+        return Err(Error::Interrupted);
+    }
     std::fs::rename(staging.path(), &session.dir)
         .map_err(|e| Error::io("publish session", &session.dir, e))?;
     sync_directory(&sessions)?;

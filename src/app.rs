@@ -80,7 +80,39 @@ pub async fn exec(
     .await
 }
 
+pub async fn fork(
+    context: &Context,
+    session: Option<uuid::Uuid>,
+    from: Option<isize>,
+    turn: Option<isize>,
+    edit: bool,
+    cancellation: &Cancellation,
+) -> Result<Option<(session::Fork, session::Draft)>> {
+    let source = match session {
+        Some(id) => session::open(context, id)?,
+        None => shell_selection(context)?
+            .ok_or(Error::NoCurrentSession)?
+            .resume_for_prompt(cancellation)
+            .await?
+            .ok_or(Error::NoCurrentSession)?,
+    };
+    let (fork, draft) = source
+        .lock_shared(cancellation)
+        .await?
+        .fork(from, turn, edit)?;
+    if let Some(draft) = draft {
+        return Ok(Some((fork, draft)));
+    }
+    let (created, pending) = create_new(context, fork, cancellation).await?;
+    if let Some(pending) = pending {
+        pending.publish()?;
+    }
+    crate::write_data(&format!("{}\n", created.id))?;
+    Ok(None)
+}
+
 pub struct Invocation {
+    pub edited_fork: Option<(session::Fork, Vec<PreparedAttachment>)>,
     context: Option<Context>,
     options: PromptOptions,
     prompt: String,
@@ -108,6 +140,7 @@ impl Invocation {
             .and_then(|model| effective.models.get(model))
             .map(|settings| settings.max_input_tokens);
         Ok(Self {
+            edited_fork: None,
             context,
             options,
             prompt,
@@ -128,6 +161,7 @@ impl Invocation {
             return Err(Error::Interrupted);
         }
         let Self {
+            edited_fork,
             context,
             options,
             prompt,
@@ -141,10 +175,16 @@ impl Invocation {
             .iter()
             .map(|path| cwd.join(path))
             .collect();
-        let attachments = attachment_paths
-            .iter()
-            .map(|path| PreparedAttachment::read(path))
-            .collect::<Result<Vec<_>>>()?;
+        let (fork, attachments) = match edited_fork {
+            Some((fork, attachments)) => (Some(fork), attachments),
+            None => (
+                None,
+                attachment_paths
+                    .iter()
+                    .map(|path| PreparedAttachment::read(path))
+                    .collect::<Result<Vec<_>>>()?,
+            ),
+        };
         // Keep execution's existing validation order for direct prompts.
         let outside = context
             .is_none()
@@ -173,7 +213,7 @@ impl Invocation {
             None
         };
         let context = context.as_ref().or(initialized.as_ref());
-        let prepared = prepare_session(context, &options, &cancellation).await?;
+        let prepared = prepare_session(context, &options, fork, &cancellation).await?;
         if cancellation.is_cancelled() {
             return Err(Error::Interrupted);
         }
@@ -302,7 +342,7 @@ pub async fn execute_command(
             }
             Ok(String::new())
         }
-        Command::Shell { .. } | Command::Exec { .. } => {
+        Command::Shell { .. } | Command::Exec { .. } | Command::Fork { .. } => {
             unreachable!("handled before terminal dispatch")
         }
         Command::Config(args) => {
@@ -919,9 +959,27 @@ fn load_project_prompt(workspace_root: &Path) -> Result<Option<String>> {
     }
 }
 
+async fn create_new(
+    context: &Context,
+    fork: session::Fork,
+    cancellation: &Cancellation,
+) -> Result<(session::Session, Option<PendingSelection>)> {
+    match shell_selection(context)? {
+        Some(shell) => {
+            let (created, pending) = shell.create_fork(fork, cancellation).await?;
+            Ok((created, Some(pending)))
+        }
+        None => Ok((
+            session::create_fork(context, fork, cancellation).await?,
+            None,
+        )),
+    }
+}
+
 async fn prepare_session(
     context: Option<&Context>,
     options: &PromptOptions,
+    fork: Option<session::Fork>,
     cancellation: &Cancellation,
 ) -> Result<PreparedSession> {
     let Some(context) = context else {
@@ -949,13 +1007,11 @@ async fn prepare_session(
         }
         PromptSession::Resume(current) => (current, false, None),
         PromptSession::Detached => (session::create(context, cancellation).await?, true, None),
-        PromptSession::New => match shell_selection(context)? {
-            Some(shell) => {
-                let (current, pending) = shell.create_for_prompt(cancellation).await?;
-                (current, true, Some(pending))
-            }
-            None => (session::create(context, cancellation).await?, true, None),
-        },
+        PromptSession::New => {
+            let (current, pending) =
+                create_new(context, fork.unwrap_or_default(), cancellation).await?;
+            (current, true, pending)
+        }
     };
     let guard = current.lock_exclusive(cancellation).await?;
     Ok(PreparedSession {
@@ -1066,7 +1122,7 @@ max_input_tokens = 5000
         let temp = tempfile::tempdir().unwrap();
         let context = context::initialize(temp.path()).unwrap();
         let cancellation = Cancellation::new();
-        let ephemeral = prepare_session(None, &PromptOptions::default(), &cancellation)
+        let ephemeral = prepare_session(None, &PromptOptions::default(), None, &cancellation)
             .await
             .unwrap();
         assert!(ephemeral.guard.is_none());
@@ -1079,6 +1135,7 @@ max_input_tokens = 5000
                 detached: true,
                 ..Default::default()
             },
+            None,
             &cancellation,
         )
         .await
@@ -1116,6 +1173,7 @@ max_input_tokens = 5000
                 btw: true,
                 ..Default::default()
             },
+            None,
             &cancellation,
         )
         .await
@@ -1151,6 +1209,7 @@ max_input_tokens = 5000
                 detached: true,
                 ..Default::default()
             },
+            None,
             &cancellation,
         )
         .await
@@ -1167,6 +1226,7 @@ max_input_tokens = 5000
                 session: Some(id),
                 ..Default::default()
             },
+            None,
             &cancellation,
         )
         .await
@@ -1187,6 +1247,7 @@ max_input_tokens = 5000
                 detached: true,
                 ..Default::default()
             },
+            None,
             &cancellation,
         )
         .await

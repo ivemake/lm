@@ -114,6 +114,7 @@ fn parse(text: &str) -> Result<(Settings, &str)> {
 
 fn finish(
     text: &str,
+    attachment_only: bool,
     options: &mut PromptOptions,
     resolve: impl FnOnce(&str, &[&str]) -> Result<Expansion>,
 ) -> Result<String> {
@@ -131,7 +132,7 @@ fn finish(
         }
         None => body.to_owned(),
     };
-    if body.trim().is_empty() {
+    if body.trim().is_empty() && (!attachment_only || text.trim().is_empty()) {
         return Err(Error::Message("empty prompt; cancelled".into()));
     }
     options.sandbox.allow_writes = settings.write;
@@ -198,6 +199,7 @@ impl Drop for DraftSignal {
 pub async fn prompt(
     options: &mut PromptOptions,
     body: &str,
+    fork_edit: bool,
     workspace: &Path,
     cancellation: &Cancellation,
     resolve: impl FnOnce(&str, &[&str]) -> Result<Expansion>,
@@ -216,12 +218,14 @@ pub async fn prompt(
         .and_then(|mut file| file.write_all(render(options, body).as_bytes()))
         .map_err(|e| Error::io("write", &path, e))?;
     editor::edit(&path, &tty, cancellation).await?;
-    read_draft(&path, options, cancellation, resolve)
+    let attachment_only = fork_edit && body.trim().is_empty() && !options.attachments.is_empty();
+    read_draft(&path, options, attachment_only, cancellation, resolve)
 }
 
 fn read_draft(
     path: &Path,
     options: &mut PromptOptions,
+    attachment_only: bool,
     cancellation: &Cancellation,
     resolve: impl FnOnce(&str, &[&str]) -> Result<Expansion>,
 ) -> Result<String> {
@@ -239,7 +243,7 @@ fn read_draft(
         return Err(Error::Message("saved draft is not a regular file".into()));
     }
     let saved = std::io::read_to_string(file).map_err(|e| Error::io("read", path, e))?;
-    let prompt = finish(&saved, options, resolve);
+    let prompt = finish(&saved, attachment_only, options, resolve);
     if cancellation.is_cancelled() {
         Err(Error::Interrupted)
     } else {
@@ -267,7 +271,7 @@ mod tests {
         let path = tmp.path().join("prompt.md");
         fs::write(&path, "---\ntemplate: plan\n---\nsaved").unwrap();
         let token = Cancellation::new();
-        let result = read_draft(&path, &mut options(&["lm"]), &token, |_, args| {
+        let result = read_draft(&path, &mut options(&["lm"]), false, &token, |_, args| {
             assert_eq!(args, ["saved"]);
             token.cancel();
             Ok(Expansion {
@@ -283,9 +287,15 @@ mod tests {
         let mut opts = options(&["lm", "--secret", "B", "--secret", "A"]);
         let draft = render(&opts, "body");
         assert_eq!(parse(&draft).unwrap().0.secrets, ["B", "A"]);
-        finish("---\nsecrets:\n  - C\n---\nbody", &mut opts, no_lookup).unwrap();
+        finish(
+            "---\nsecrets:\n  - C\n---\nbody",
+            false,
+            &mut opts,
+            no_lookup,
+        )
+        .unwrap();
         assert_eq!(opts.sandbox.secrets, ["C"]);
-        finish("---\nwrite: true\n---\nbody", &mut opts, no_lookup).unwrap();
+        finish("---\nwrite: true\n---\nbody", false, &mut opts, no_lookup).unwrap();
         assert!(opts.sandbox.secrets.is_empty());
     }
 
@@ -305,13 +315,19 @@ mod tests {
             ["./notes #1:/input a:ro", "out:/output:rw"]
         );
         let old = opts.sandbox.mounts.clone();
-        assert_eq!(finish(&draft, &mut opts, no_lookup).unwrap(), "do work");
+        assert_eq!(
+            finish(&draft, false, &mut opts, no_lookup).unwrap(),
+            "do work"
+        );
         assert_eq!(opts.sandbox.mounts, old);
         let edited = "---\nmounts: [\"somewhere:/else\"]\n---\nnew body";
-        assert_eq!(finish(edited, &mut opts, no_lookup).unwrap(), "new body");
+        assert_eq!(
+            finish(edited, false, &mut opts, no_lookup).unwrap(),
+            "new body"
+        );
         assert_eq!(opts.sandbox.mounts, ["somewhere:/else:ro".parse().unwrap()]);
-        assert!(finish("---\nmounts: [bad]\n---\nbody", &mut opts, no_lookup).is_err());
-        finish("no settings", &mut opts, no_lookup).unwrap();
+        assert!(finish("---\nmounts: [bad]\n---\nbody", false, &mut opts, no_lookup).is_err());
+        finish("no settings", false, &mut opts, no_lookup).unwrap();
         assert!(opts.sandbox.mounts.is_empty());
     }
 
@@ -321,7 +337,7 @@ mod tests {
         let body = "# A heading\n\n---\nwrite: true\n---\n    $1 \n";
         let draft = render(&opts, body);
         assert_eq!(draft, format!("---\n{COMMENT}\n---\n{body}"));
-        assert_eq!(finish(&draft, &mut opts, no_lookup).unwrap(), body);
+        assert_eq!(finish(&draft, false, &mut opts, no_lookup).unwrap(), body);
         assert!(!opts.sandbox.allow_writes);
     }
 
@@ -352,7 +368,7 @@ mod tests {
         let edited =
             "---\r\nto-guest: [\"15432:5432\"]\r\nto-host: [3000]\r\n---\r\n  Edited $1\r\n";
         assert_eq!(
-            finish(edited, &mut opts, no_lookup).unwrap(),
+            finish(edited, false, &mut opts, no_lookup).unwrap(),
             "  Edited $1\r\n"
         );
         assert!(!opts.sandbox.allow_writes && opts.effort.is_none() && opts.model.is_none());
@@ -374,6 +390,7 @@ mod tests {
         let mut submit = |body: &str| {
             finish(
                 &format!("---\ntemplate: plan\n---\n{body}"),
+                false,
                 &mut opts,
                 |name, args| lm_state::templates::resolve(&paths, None, name, args),
             )
@@ -391,7 +408,7 @@ mod tests {
         );
         fs::write(&plan, "$1").unwrap();
         assert!(submit("").unwrap_err().to_string().contains("empty prompt"));
-        assert!(finish("\n", &mut opts, no_lookup).is_err());
+        assert!(finish("\n", false, &mut opts, no_lookup).is_err());
     }
 
     #[test]
@@ -400,9 +417,9 @@ mod tests {
             let mut opts = options(&["lm", "--network", mode.as_str()]);
             let draft = render(&opts, "body");
             assert_eq!(parse(&draft).unwrap().0.network, Some(mode));
-            finish("body", &mut opts, no_lookup).unwrap();
+            finish("body", false, &mut opts, no_lookup).unwrap();
             assert_eq!(opts.sandbox.network, None);
-            finish(&draft, &mut opts, no_lookup).unwrap();
+            finish(&draft, false, &mut opts, no_lookup).unwrap();
             assert_eq!(opts.sandbox.network, Some(mode));
         }
         assert!(parse("---\nnetwork: all\n---\nbody").is_err());
@@ -439,7 +456,13 @@ mod tests {
             "---\nto-guest: ['1:']\n---",
         ] {
             assert!(
-                finish(&format!("{header}\ntext"), &mut options(&["lm"]), no_lookup).is_err(),
+                finish(
+                    &format!("{header}\ntext"),
+                    false,
+                    &mut options(&["lm"]),
+                    no_lookup
+                )
+                .is_err(),
                 "{header}"
             );
         }

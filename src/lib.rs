@@ -88,7 +88,29 @@ async fn execute(cli: cli::Cli, cancellation: Cancellation) -> Result<ExitCode> 
             result => result.map(ExitCode::from),
         };
     }
-    if let Some(command) = cli.command {
+    let mut options = cli.options;
+    let mut edited_fork = None;
+    let edit = cli.edit || cli.prompt.is_none();
+    let mut input = cli.prompt.unwrap_or_default();
+    let context = if let Some(Command::Fork {
+        session,
+        from,
+        turn,
+        edit: fork_edit,
+    }) = cli.command
+    {
+        let context = context::discover(&cwd)?.ok_or(Error::NoContext)?;
+        let Some((fork, draft)) =
+            app::fork(&context, session, from, turn, fork_edit, &cancellation).await?
+        else {
+            return Ok(ExitCode::SUCCESS);
+        };
+        input = draft.prompt;
+        options.new = true;
+        options.attachments = draft.paths;
+        edited_fork = Some((fork, draft.attachments));
+        Some(context)
+    } else if let Some(command) = cli.command {
         return drive(
             ScreenMode::Primary,
             cancellation,
@@ -98,14 +120,11 @@ async fn execute(cli: cli::Cli, cancellation: Cancellation) -> Result<ExitCode> 
         )
         .await
         .map(|()| ExitCode::SUCCESS);
-    }
-
-    let context = context::discover(&cwd)?;
+    } else {
+        context::discover(&cwd)?
+    };
     let resolve =
         |name: &str, args: &[&str]| templates::resolve(&paths, context.as_ref(), name, args);
-    let edit = cli.edit || cli.prompt.is_none();
-    let input = cli.prompt.unwrap_or_default();
-    let mut options = cli.options;
     let mut prompt = if cli.template {
         let args: Vec<_> = cli.template_args.iter().map(String::as_str).collect();
         let expanded = resolve(&input, &args)?.text;
@@ -124,13 +143,15 @@ async fn execute(cli: cli::Cli, cancellation: Cancellation) -> Result<ExitCode> 
         prompt = compose::prompt(
             &mut options,
             &prompt,
+            edited_fork.is_some(),
             app::workspace_root(context.as_ref(), &cwd),
             &cancellation,
             resolve,
         )
         .await?;
     }
-    let invocation = app::Invocation::prepare(context, options, prompt, &paths)?;
+    let mut invocation = app::Invocation::prepare(context, options, prompt, &paths)?;
+    invocation.edited_fork = edited_fork;
     drive(
         ScreenMode::Alternate,
         cancellation,

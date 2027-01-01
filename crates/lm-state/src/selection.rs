@@ -24,7 +24,7 @@ pub struct SessionSelection<'a> {
     path: PathBuf,
 }
 
-/// Held only for a newly created conversation, until its first turn starts.
+/// Holds the selection lock until a new session is ready to publish.
 #[must_use]
 pub struct PendingSelection {
     _lock: File,
@@ -120,17 +120,18 @@ impl<'a> SessionSelection<'a> {
 
     /// Wait for any pending publication, then release the selection lock before
     /// the caller waits on the selected conversation's write lock.
-    pub async fn resume_for_prompt(self, cancellation: &Cancellation) -> Result<Option<Session>> {
+    pub async fn resume_for_prompt(&self, cancellation: &Cancellation) -> Result<Option<Session>> {
         let _lock = self.lock(cancellation).await?;
         self.current()
     }
 
-    pub async fn create_for_prompt(
+    pub async fn create_fork(
         self,
+        fork: session::Fork,
         cancellation: &Cancellation,
     ) -> Result<(Session, PendingSelection)> {
         let lock = self.lock(cancellation).await?;
-        let session = session::create(self.context, cancellation).await?;
+        let session = session::create_fork(self.context, fork, cancellation).await?;
         let pending = PendingSelection {
             _lock: lock,
             path: self.path,
@@ -281,9 +282,13 @@ mod tests {
         );
         assert_eq!(context.sessions_dir().read_dir().unwrap().count(), 0);
 
-        let (created, pending) = selection().create_for_prompt(&cancel).await.unwrap();
+        let (created, pending) = selection()
+            .create_fork(session::Fork::default(), &cancel)
+            .await
+            .unwrap();
         assert!(selection().current().unwrap().is_none());
-        let resume = selection().resume_for_prompt(&cancel);
+        let shell = selection();
+        let resume = shell.resume_for_prompt(&cancel);
         tokio::pin!(resume);
         assert!(
             tokio::time::timeout(Duration::ZERO, &mut resume)
@@ -297,7 +302,10 @@ mod tests {
         pending.publish().unwrap();
         let existing = resume.await.unwrap().unwrap();
         assert_eq!(existing.id, created.id);
-        let (_, replacement) = selection().create_for_prompt(&cancel).await.unwrap();
+        let (_, replacement) = selection()
+            .create_fork(session::Fork::default(), &cancel)
+            .await
+            .unwrap();
         drop(replacement);
         assert_eq!(selection().current().unwrap().unwrap().id, created.id);
     }

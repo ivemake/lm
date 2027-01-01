@@ -499,12 +499,7 @@ async fn rejects_a_stored_file_that_outgrew_its_reference() {
         .unwrap()
         .set_len(reference.size + 1)
         .unwrap();
-    let error = load_attachment(
-        &session,
-        &reference,
-        attachment_format(&session, &reference).unwrap(),
-    )
-    .unwrap_err();
+    let error = load_attachment(&session, &reference).unwrap_err();
     assert!(error.to_string().contains("logged size"));
     assert!(store_attachment(dir, &image).is_err());
 }
@@ -518,17 +513,17 @@ async fn session_creation_does_not_replace_an_existing_path() {
     let dir = context.sessions_dir().join(id.to_string());
 
     std::fs::create_dir(&dir).unwrap();
-    assert!(create_locked(&context, id).is_err());
+    assert!(create_locked(&context, id, Fork::default(), &Cancellation::new()).is_err());
     assert_eq!(dir.read_dir().unwrap().count(), 0);
     std::fs::remove_dir(&dir).unwrap();
 
     let missing = temp.path().join("missing");
     std::os::unix::fs::symlink(&missing, &dir).unwrap();
-    assert!(create_locked(&context, id).is_err());
+    assert!(create_locked(&context, id, Fork::default(), &Cancellation::new()).is_err());
     assert_eq!(std::fs::read_link(&dir).unwrap(), missing);
     std::fs::remove_file(&dir).unwrap();
 
-    let session = create_locked(&context, id).unwrap();
+    let session = create_locked(&context, id, Fork::default(), &Cancellation::new()).unwrap();
     assert_eq!(session.dir, dir);
     assert_eq!(
         inspect(&context, id, LockPolicy::Wait, &cancellation)
@@ -825,4 +820,91 @@ async fn compaction_cannot_split_a_tool_batch() {
     assert_eq!(history[0], Message::user("hello"));
     assert!(history[1].rag_text().unwrap().ends_with("accepted"));
     assert!(matches!(history[2], Message::System { .. }));
+}
+
+#[test]
+fn fork_bounds_are_inclusive_and_checked() {
+    use wal::bounds;
+    assert_eq!(bounds(5, None, None).unwrap(), (1, 5));
+    assert_eq!(bounds(5, Some(-2), Some(-1)).unwrap(), (3, 4));
+    assert_eq!(bounds(5, Some(3), Some(-2)).unwrap(), (3, 3));
+    assert_eq!(
+        bounds(usize::MAX, None, Some(-1)).unwrap(),
+        (1, usize::MAX - 1)
+    );
+    for n in [0, -5, 6, isize::MIN, isize::MAX] {
+        assert!(bounds(5, Some(n), None).is_err());
+        assert!(bounds(5, None, Some(n)).is_err());
+    }
+    assert!(bounds(0, None, None).is_err());
+    assert!(bounds(5, Some(4), Some(3)).is_err());
+}
+
+#[tokio::test]
+async fn fork_preserves_history_and_rebuilds_trimmed_context() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = session(temp.path()).await;
+    let context = context::discover(temp.path()).unwrap().unwrap();
+    let (mut writer, _) = start(&source, &[]).await;
+    writer
+        .complete([&Message::assistant("discard")], "discard".into())
+        .unwrap();
+    drop(writer);
+    let attachment = PreparedAttachment::from_bytes(AttachmentFormat::Pdf, b"saved".to_vec());
+    let (mut writer, _) = start(&source, &[attachment]).await;
+    writer.record_compaction(2, "old summary".into()).unwrap();
+    writer.append([intent(1), outcome(1)]).unwrap();
+    writer
+        .complete([&Message::assistant("retain")], "retain".into())
+        .unwrap();
+    drop(writer);
+    let (mut writer, _) = start(&source, &[]).await;
+    writer.fail(FailureCategory::Sandbox).unwrap();
+    drop(writer);
+    let (mut writer, _) = start(&source, &[]).await;
+    writer.append([intent(2)]).unwrap();
+    drop(writer);
+    let original = std::fs::read(&source.log_path).unwrap();
+    let cancel = Cancellation::new();
+    let guard = read(&source).await;
+    let (full, _) = guard.fork(None, None, false).unwrap();
+    let full = create_fork(&context, full, &cancel).await.unwrap();
+    assert_ne!(source.id, full.id);
+    assert_eq!(
+        read(&full).await.history().unwrap(),
+        guard.history().unwrap()
+    );
+    let (trimmed, _) = guard.fork(Some(2), None, false).unwrap();
+    drop(guard);
+    let trimmed = create_fork(&context, trimmed, &cancel).await.unwrap();
+    let turns = read(&trimmed).await.load().unwrap().invocations;
+    assert_eq!(turns.len(), 3);
+    assert_eq!(turns[0].id, 1);
+    assert_eq!(turns[0].provider, "openrouter");
+    assert_eq!(turns[0].model, "anthropic/test-model");
+    assert_eq!(turns[0].attachments.len(), 1);
+    assert_eq!(turns[0].response(), Some("retain"));
+    assert_eq!(
+        turns[0].tools().next(),
+        Some(("bash", Some(ToolOutcome::Success)))
+    );
+    assert!(matches!(
+        turns[1].end,
+        Some(InvocationEnd::Failed {
+            category: FailureCategory::Sandbox,
+            ..
+        })
+    ));
+    assert!(matches!(turns[2].end, Some(InvocationEnd::Interrupted)));
+    let (mut writer, history) = start(&trimmed, &[]).await;
+    assert_eq!(history.len(), 5);
+    assert_eq!(history[1], Message::assistant("retain"));
+    writer
+        .complete([&Message::assistant("next")], "next".into())
+        .unwrap();
+    drop(writer);
+    assert_eq!(read(&trimmed).await.load().unwrap().invocations[3].id, 4);
+    let log = std::fs::read_to_string(trimmed.log_path).unwrap();
+    assert!(!log.contains("discard") && !log.contains("old summary"));
+    assert_eq!(std::fs::read(source.log_path).unwrap(), original);
 }

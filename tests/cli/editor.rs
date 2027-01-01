@@ -529,6 +529,8 @@ printf 'editor-on-tty\n'
 printf '%s' "$2" > draft-path
 cp "$2" seed
 case "$ACTION" in
+  settings-only) printf '%s\n' '---' 'model: openai/override' '---' > "$2";;
+  rewrite) printf "%s\n" "---" "model: openai/current" "---" > "$2"; printf replacement >> "$2";;
   rename) printf '%s\n' '---' 'to-guest: ["1:2", "1:3"]' '---' 'edited' > "$2.new"; mv "$2.new" "$2";;
   template) rm .config/lm/templates/implement.md; printf '%s\n' 'Additional text $1' >> "$2";;
   select) printf '%s\n' '---' 'template: missing' '---' 'input' > "$2";;
@@ -547,3 +549,137 @@ case "$ACTION" in
   suspend) echo $$ > editor-pid; kill -TSTP 0; touch resumed; : > "$2";;
 esac
 "#;
+
+impl Pty {
+    fn fork_edit(&self, args: &str, action: &str) -> std::process::Output {
+        self.mock_editor(
+            &format!(r#"stty -g >original-tty; exec "$LM_BIN" fork {args} --edit >answer"#),
+            action,
+        )
+        .env("LM_SHELL_ID", super::SHELL.with(|shell| shell.id.clone()))
+        // Fail deterministically after prompt acceptance, before booting a VM.
+        .env("MSB_HOME", self.root().join("msb"))
+        .output()
+        .unwrap()
+    }
+}
+
+#[test]
+fn fork_edit_seeds_and_submits_unchanged_prompts() {
+    let Some(pty) = Pty::new() else { return };
+    let root = pty.root();
+    let (log, original) = super::seed_status_session(root, super::FORK_TURNS);
+    fs::create_dir_all(root.join(".config/lm")).unwrap();
+    fs::write(
+        root.join(".config/lm/config.toml"),
+        "model = \"openai/current\"\n",
+    )
+    .unwrap();
+    for (args, first, last) in [
+        ("4 --from 2", 2, 4),
+        ("-1", 1, 4),
+        ("3 --from 3", 3, 3),
+        ("1", 1, 1),
+        ("", 1, 5),
+    ] {
+        super::select(root, super::STATUS_SESSION);
+        let output = pty.fork_edit(args, "unchanged");
+        let tty = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            tty.contains("workspace overlaps private Microsandbox storage"),
+            "{args}: {tty}"
+        );
+        assert!(pty.read("seed").ends_with(super::FORK_TURNS[last - 1].0));
+        pty.assert_draft_removed();
+        let id = fs::read_to_string(super::selection_file()).unwrap();
+        assert_ne!(id, super::STATUS_SESSION);
+        let records = super::fork_records(root, &id);
+        assert_eq!(records.len(), 1 + 2 * (last - first + 1));
+        for (i, (prompt, _)) in super::FORK_TURNS[first - 1..last].iter().enumerate() {
+            assert_eq!(records[1 + 2 * i]["prompt"], *prompt);
+        }
+        assert_eq!(records[records.len() - 2]["model"], "current");
+        assert_eq!(records.last().unwrap()["status"], "failed");
+    }
+    assert_eq!(fs::read_to_string(log).unwrap(), original);
+}
+
+#[test]
+fn fork_edit_reuses_verified_attachments_after_original_file_is_removed() {
+    let Some(pty) = Pty::new() else { return };
+    let root = pty.root();
+    fs::write(root.join("note.pdf"), b"%PDF-1.0\n").unwrap();
+    let output = super::integrated_lm(root, root)
+        .env("MSB_HOME", root.join("msb"))
+        .args(["--new", "-m", "openai/test", "-a", "note.pdf", ""])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("workspace overlaps"),
+        "{output:?}"
+    );
+    fs::remove_file(root.join("note.pdf")).unwrap();
+    let source = fs::read_to_string(super::selection_file()).unwrap();
+    let original = super::fork_records(root, &source);
+    fs::create_dir_all(root.join(".config/lm")).unwrap();
+    fs::write(
+        root.join(".config/lm/config.toml"),
+        "model = \"openai/current\"\n",
+    )
+    .unwrap();
+    let cancelled = pty.fork_edit("", "blank");
+    assert!(String::from_utf8_lossy(&cancelled.stdout).contains("empty prompt"));
+    super::assert_selected(root, &source);
+    let unchanged = pty.fork_edit("", "unchanged");
+    let fork = fs::read_to_string(super::selection_file()).unwrap();
+    assert_ne!(fork, source, "{unchanged:?}");
+    let records = super::fork_records(root, &fork);
+    assert_eq!(records[1]["prompt"], "");
+    assert_eq!(records[1]["attachments"], original[1]["attachments"]);
+
+    let output = pty.fork_edit(&format!("--session {source}"), "settings-only");
+    let edited = fs::read_to_string(super::selection_file()).unwrap();
+    assert_ne!(edited, fork, "{output:?}");
+    let records = super::fork_records(root, &edited);
+    assert_eq!(records[1]["model"], "override");
+    assert_eq!(records[1]["prompt"], "");
+    assert_eq!(records[1]["attachments"], original[1]["attachments"]);
+
+    let output = pty.fork_edit("", "rewrite");
+    let id = fs::read_to_string(super::selection_file()).unwrap();
+    assert_ne!(edited, id, "{output:?}");
+    let records = super::fork_records(root, &id);
+    assert_eq!(records[1]["prompt"], "replacement");
+    assert_eq!(records[1]["attachments"], original[1]["attachments"]);
+    assert_eq!(records[1]["attachments"].as_array().unwrap().len(), 1);
+    let path = records[1]["attachments"][0]["path"].as_str().unwrap();
+    fs::write(root.join(".lm").join(path), "bad").unwrap();
+    fs::remove_file(root.join("seed")).unwrap();
+    assert!(!pty.fork_edit("", "rewrite").status.success());
+    assert!(!root.join("seed").exists());
+    assert_eq!(fs::read_to_string(super::selection_file()).unwrap(), id);
+}
+
+#[test]
+fn fork_edit_cancellation_and_preflight_errors_leave_selection_and_store_intact() {
+    let Some(pty) = Pty::new() else { return };
+    let root = pty.root();
+    let (log, original) = super::seed_selected_status_session(root, super::FORK_TURNS);
+    pty.assert_composition_blocked(
+        "fork 1 --from 2 --edit",
+        Some(&super::SHELL.with(|s| s.id.clone())),
+        "start turn",
+    );
+    for action in ["blank", "fail", "INT", "model", "unchanged"] {
+        let output = pty.fork_edit("", action);
+        assert_eq!(
+            output.status.code(),
+            Some(if action == "INT" { 130 } else { 1 }),
+            "{output:?}"
+        );
+        pty.assert_draft_removed();
+        super::assert_selected(root, super::STATUS_SESSION);
+        assert_eq!(root.join(".lm/sessions").read_dir().unwrap().count(), 1);
+        assert_eq!(fs::read_to_string(&log).unwrap(), original);
+    }
+}

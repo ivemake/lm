@@ -137,6 +137,26 @@ pub enum Command {
         #[arg(short, long)]
         full: bool,
     },
+    /// Copy an inclusive range of turns and select the new session in integrated shells.
+    ///
+    /// Turns start at 1. Negative numbers count back from the latest turn
+    /// (-1 is the penultimate turn). Plain forks print the new UUID.
+    /// For example, lm fork 4 --from 2 --edit copies turns 2 and 3,
+    /// then opens prompt 4 in $EDITOR and submits it on save.
+    Fork {
+        /// Fork a saved session instead of the current shell selection.
+        #[arg(long, value_name = "UUID", value_parser = parse_session_id)]
+        session: Option<uuid::Uuid>,
+        /// Last turn to include (defaults to the latest).
+        #[arg(allow_negative_numbers = true)]
+        turn: Option<isize>,
+        /// First turn to include (defaults to 1).
+        #[arg(long, value_name = "TURN", allow_negative_numbers = true)]
+        from: Option<isize>,
+        /// Edit the final prompt in $EDITOR and run it in place of that turn.
+        #[arg(long)]
+        edit: bool,
+    },
     /// Show a saved invocation.
     Show {
         /// Inspect a saved session without changing the shell selection.

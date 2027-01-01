@@ -2575,3 +2575,162 @@ fn real_microvm_exec_preserves_stdio_arguments_cwd_and_status() {
 
 #[path = "cli/secrets.rs"]
 mod secrets;
+
+const FORK_TURNS: &[(&str, &str)] = &[
+    ("one", "1"),
+    ("two", "2"),
+    ("three", "3"),
+    ("four", "4"),
+    ("five", "5"),
+];
+
+fn fork_records(root: &Path, id: &str) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(root.join(".lm/sessions").join(id).join("log.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn fork_selects_and_prints_a_new_session_without_a_model() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (log, original) = seed_status_session(root, FORK_TURNS);
+    for (args, first, last) in [
+        ("fork", 1, 5),
+        ("fork 3", 1, 3),
+        ("fork 3 --from 2", 2, 3),
+        ("fork -1", 1, 4),
+        ("fork --from -2", 3, 5),
+        ("fork -1 --from -2", 3, 4),
+        ("fork 3 --from -2", 3, 3),
+        ("fork -1 --from 2", 2, 4),
+        ("fork 3 --from 3", 3, 3),
+    ] {
+        select(root, STATUS_SESSION);
+        let output = integrated_lm(root, root)
+            .args(args.split_whitespace())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args}: {output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let id = stdout.strip_suffix('\n').unwrap();
+        assert_eq!(uuid::Uuid::parse_str(id).unwrap().to_string(), id);
+        assert_ne!(id, STATUS_SESSION);
+        assert_selected(root, id);
+        let records = fork_records(root, id);
+        assert_eq!(records[0]["id"], id);
+        assert_ne!(records[0]["created_at"], "2026-01-01T00:00:00Z");
+        assert_eq!(records.len(), 1 + 2 * (last - first + 1));
+        for (i, (prompt, response)) in FORK_TURNS[first - 1..last].iter().enumerate() {
+            assert_eq!(records[1 + 2 * i]["prompt"], *prompt);
+            assert_eq!(records[2 + 2 * i]["response"], *response);
+        }
+    }
+    assert_eq!(std::fs::read_to_string(log).unwrap(), original);
+}
+
+#[test]
+fn fork_explicit_source_works_without_integration_and_overrides_selection() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (log, original) = seed_status_session(root, FORK_TURNS);
+    let output = lm(root, root)
+        .args(["fork", "--session", STATUS_SESSION, "2"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let source = stdout.trim();
+    assert_ne!(source, STATUS_SESSION);
+    assert_eq!(fork_records(root, source).len(), 5);
+
+    select(root, STATUS_SESSION);
+    let output = integrated_lm(root, root)
+        .args(["fork", "--session", source, "--from", "2"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let id = stdout.trim();
+    assert_selected(root, id);
+    let records = fork_records(root, id);
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[1]["prompt"], "two");
+    assert_eq!(std::fs::read_to_string(log).unwrap(), original);
+}
+
+#[test]
+fn fork_rejects_missing_empty_and_invalid_ranges_without_creating_sessions() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let reject = |args: &str| {
+        let output = integrated_lm(root, root)
+            .args(args.split_whitespace())
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{args}: {output:?}"
+        );
+    };
+    reject("fork");
+    seed_status_session(root, &[]);
+    reject("fork");
+    select(root, STATUS_SESSION);
+    reject("fork");
+    seed_status_session(root, FORK_TURNS);
+    for args in [
+        "fork 0",
+        "fork -5",
+        "fork 6",
+        "fork --from 0",
+        "fork --from -6",
+        "fork 2 --from 3",
+        "fork 999999999999999999999",
+        "fork --session invalid",
+        "fork --session 00000000-0000-4000-8000-000000000002",
+    ] {
+        reject(args);
+    }
+    assert_selected(root, STATUS_SESSION);
+    assert_eq!(root.join(".lm/sessions").read_dir().unwrap().count(), 1);
+}
+
+#[test]
+fn fork_checks_only_attachments_needed_by_the_new_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (log, _) = seed_selected_status_session(root, &FORK_TURNS[..2]);
+    let mut records = fork_records(root, STATUS_SESSION);
+    let hash = "1".repeat(64);
+    records[1]["attachments"] = serde_json::json!([{
+        "path": format!("attachments/{hash}.pdf"), "media_type": "application/pdf",
+        "size": 5, "blake3": hash
+    }]);
+    records[4]["seq"] = 5.into();
+    records.insert(
+        4,
+        serde_json::json!({
+            "type": "compaction", "seq": 4, "invocation": 2, "at": "2026-01-01T00:00:01Z",
+            "version": 1, "through": {"seq": 1, "index": 0}, "prefix_len": 1, "summary": "saved"
+        }),
+    );
+    std::fs::write(log, jsonl(&records)).unwrap();
+
+    let output = integrated_lm(root, root)
+        .args(["fork", "1"])
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success() && output.stdout.is_empty(),
+        "{output:?}"
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("attachments"));
+    assert_selected(root, STATUS_SESSION);
+    assert_eq!(root.join(".lm/sessions").read_dir().unwrap().count(), 1);
+
+    let output = integrated_lm(root, root).arg("fork").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+}

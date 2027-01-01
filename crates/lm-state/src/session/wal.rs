@@ -1,7 +1,7 @@
 //! The session log is authoritative. A record is framed by its terminating LF;
 //! only an incomplete frame at EOF can be discarded during recovery.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs::{File, OpenOptions},
     io::{BufRead, BufReader, Write},
     os::unix::fs::OpenOptionsExt,
@@ -85,6 +85,15 @@ pub enum Event {
         #[serde(flatten)]
         status: InvocationEnd,
     },
+}
+
+impl Event {
+    fn attachments(&self) -> &[AttachmentRef] {
+        match self {
+            Self::InvocationStarted { attachments, .. } => attachments,
+            _ => &[],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -249,6 +258,21 @@ pub(super) fn project<T>(context: &mut Vec<T>, prompt: usize, end: usize, summar
 }
 
 impl Replay {
+    fn new(created_at: DateTime<Utc>) -> Self {
+        Self {
+            updated_at: created_at,
+            next_seq: 1,
+            next_invocation: 1,
+            active: None,
+            checkpoint_ends: Vec::new(),
+            last_assistant: None,
+            context: Vec::new(),
+            prompt: 0,
+            compacted: None,
+            tools: HashMap::new(),
+        }
+    }
+
     fn boundary(&self, len: usize) -> Option<Boundary> {
         self.context.get(len.checked_sub(1)?).copied().flatten()
     }
@@ -475,18 +499,7 @@ fn scan(file: &File, session: &Session, mut visit: impl FnMut(Record)) -> Result
     let mut line = Vec::new();
     let (header, created_at) = read_header(&mut reader, session, &mut line)?;
     let mut valid_len = line.len() as u64;
-    let mut replay = Replay {
-        updated_at: created_at,
-        next_seq: 1,
-        next_invocation: 1,
-        active: None,
-        checkpoint_ends: Vec::new(),
-        last_assistant: None,
-        context: Vec::new(),
-        prompt: 0,
-        compacted: None,
-        tools: HashMap::new(),
-    };
+    let mut replay = Replay::new(created_at);
     let torn_tail = loop {
         let bytes = read_frame(&mut reader, path, &mut line)?;
         if bytes == 0 {
@@ -507,10 +520,8 @@ fn scan(file: &File, session: &Session, mut visit: impl FnMut(Record)) -> Result
         replay
             .apply(&record, at)
             .map_err(|error| invalid(path, format!("line {line_number}: {error}")))?;
-        if let Event::InvocationStarted { attachments, .. } = &record.event {
-            for reference in attachments {
-                attachment_format(session, reference)?;
-            }
+        for reference in record.event.attachments() {
+            attachment_format(session, reference)?;
         }
         visit(record);
         valid_len += bytes as u64;
@@ -580,16 +591,165 @@ pub(super) fn summary(session: &Session) -> Result<super::SessionSummary> {
     })
 }
 
-pub(super) fn create(session: &Session, file: &mut File) -> Result<()> {
+/// A validated snapshot, independent of the source lock.
+#[derive(Default)]
+pub struct Fork(Vec<Record>);
+
+pub struct Draft {
+    pub prompt: String,
+    pub attachments: Vec<super::PreparedAttachment>,
+    pub paths: Vec<std::path::PathBuf>,
+}
+
+pub(super) fn bounds(
+    count: usize,
+    from: Option<isize>,
+    turn: Option<isize>,
+) -> Result<(usize, usize)> {
+    if count == 0 {
+        return Err(Error::Message("session has no invocations".into()));
+    }
+    let resolve = |n: isize| {
+        let index = if n < 0 {
+            count.checked_add_signed(n)
+        } else {
+            Some(n as usize)
+        };
+        index.filter(|i| (1..=count).contains(i)).ok_or_else(|| {
+            Error::Message(format!(
+                "turn {n} not found in session (available turns: 1..={count})"
+            ))
+        })
+    };
+    let first = from.map(resolve).transpose()?.unwrap_or(1);
+    let last = turn.map(resolve).transpose()?.unwrap_or(count);
+    if first > last {
+        return Err(Error::Message(format!(
+            "start turn {first} follows end turn {last}"
+        )));
+    }
+    Ok((first, last))
+}
+
+impl super::SessionReadGuard {
+    pub fn fork(
+        &self,
+        from: Option<isize>,
+        turn: Option<isize>,
+        edit: bool,
+    ) -> Result<(Fork, Option<Draft>)> {
+        let session = &self.0.session;
+        let mut records = VecDeque::<Record>::new();
+        let scan = scan(&open(session, false)?, session, |record| {
+            // Validate the entire log, but keep only possible members of the range.
+            if let Some(start) = from.filter(|n| *n < 0) {
+                let earliest = record.invocation.saturating_sub(start.unsigned_abs());
+                while records.front().is_some_and(|r| r.invocation < earliest) {
+                    records.pop_front();
+                }
+            } else if record.invocation < from.unwrap_or(1) as usize {
+                return;
+            }
+            if turn.is_some_and(|end| end >= 0 && record.invocation > end as usize) {
+                return;
+            }
+            records.push_back(record);
+        })
+        .map_err(persisted_format_error)?;
+        let (first, last) = bounds(scan.replay.next_invocation - 1, from, turn)?;
+        let mut draft = None;
+        let copy_through = last - usize::from(edit);
+        while let Some(record) = records.pop_back_if(|r| r.invocation > copy_through) {
+            if record.invocation == last
+                && let Event::InvocationStarted {
+                    prompt,
+                    attachments,
+                    ..
+                } = record.event
+            {
+                let attachments = attachments
+                    .iter()
+                    .map(|reference| super::load_attachment(session, reference))
+                    .collect::<Result<Vec<_>>>()?;
+                let paths = attachments
+                    .iter()
+                    .map(|a| session.attachments_dir.join(super::attachment_filename(a)))
+                    .collect();
+                draft = Some(Draft {
+                    prompt,
+                    attachments,
+                    paths,
+                });
+            }
+        }
+        let mut retained = Vec::from(records);
+        if first != 1 {
+            // Compaction boundaries address the original prefix by WAL sequence.
+            retained.retain(|record| !matches!(record.event, Event::Compaction { .. }));
+            for (index, record) in retained.iter_mut().enumerate() {
+                record.invocation -= first - 1;
+                record.seq = index as u64 + 1;
+            }
+        }
+        if let Some(record) = retained.last()
+            && !matches!(record.event, Event::InvocationEnded { .. })
+        {
+            retained.push(Record {
+                seq: record.seq + 1,
+                invocation: record.invocation,
+                at: now(),
+                event: Event::InvocationEnded {
+                    status: InvocationEnd::Interrupted,
+                },
+            });
+        }
+        let fork = Fork(retained);
+        fork.verify_attachments(session, scan.created_at)?;
+        Ok((fork, draft))
+    }
+}
+
+impl Fork {
+    fn verify_attachments(&self, session: &Session, created_at: DateTime<Utc>) -> Result<()> {
+        if self
+            .0
+            .iter()
+            .all(|record| record.event.attachments().is_empty())
+        {
+            return Ok(());
+        }
+        // Trimming can remove a compaction and make old attachments necessary again.
+        let mut replay = Replay::new(created_at);
+        for record in &self.0 {
+            replay
+                .apply(record, created_at)
+                .map_err(|message| invalid(&session.log_path, message))?;
+        }
+        for boundary in replay.context.into_iter().flatten() {
+            let record = &self.0[boundary.seq as usize - 1];
+            for reference in record.event.attachments() {
+                super::load_attachment(session, reference)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn create(session: &Session, file: &mut File, fork: Fork) -> Result<()> {
     let header = Header {
         kind: "session".into(),
         version: VERSION,
         id: session.id.clone(),
         created_at: now(),
     };
-    let bytes = encode(&header, &session.log_path)?;
-    file.write_all(&bytes)
-        .map_err(|e| Error::io("write header to", &session.log_path, e))
+    file.write_all(&encode(&header, &session.log_path)?)
+        .map_err(|e| Error::io("write header to", &session.log_path, e))?;
+    for mut record in fork.0 {
+        record.at.clone_from(&header.created_at);
+        file.write_all(&encode(&record, &session.log_path)?)
+            .map_err(|e| Error::io("write fork to", &session.log_path, e))?;
+    }
+    Ok(())
 }
 
 fn encode(record: &impl Serialize, path: &Path) -> Result<Vec<u8>> {
