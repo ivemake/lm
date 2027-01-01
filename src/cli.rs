@@ -162,9 +162,10 @@ pub enum Command {
         /// Inspect a saved session without changing the shell selection.
         #[arg(long, value_name = "UUID", value_parser = parse_session_id)]
         session: Option<uuid::Uuid>,
-        /// One-based invocation number from history (defaults to the latest).
-        #[arg(value_name = "TURN")]
-        turn: Option<std::num::NonZeroUsize>,
+        /// One-based turn (defaults to the latest). Negative numbers count
+        /// back from the latest turn (-1 is the penultimate turn).
+        #[arg(allow_negative_numbers = true)]
+        turn: Option<std::num::NonZeroIsize>,
         /// Show intermediate messages and tool activity.
         #[arg(long)]
         events: bool,
@@ -477,20 +478,20 @@ mod tests {
     }
 
     #[test]
-    fn show_command_accepts_optional_positive_turn() {
+    fn show_command_accepts_optional_nonzero_turn() {
         for (args, expected) in [
             (vec!["lm", "show"], None),
             (vec!["lm", "show", "1"], Some(1)),
             (vec!["lm", "show", "10"], Some(10)),
+            (vec!["lm", "show", "-1"], Some(-1)),
         ] {
             assert!(matches!(
                 parse(&args).unwrap().command,
-                Some(super::Command::Show { turn, events: false, .. }) if turn.map(std::num::NonZeroUsize::get) == expected
+                Some(super::Command::Show { turn, events: false, .. }) if turn.map(std::num::NonZeroIsize::get) == expected
             ));
         }
         for args in [
             vec!["lm", "show", "0"],
-            vec!["lm", "show", "-1"],
             vec!["lm", "show", "abc"],
             vec!["lm", "show", "999999999999999999999999999999"],
             vec!["lm", "show", "1", "2"],

@@ -607,7 +607,7 @@ fn elapsed_units(
 
 async fn show(
     cwd: &Path,
-    turn: Option<std::num::NonZeroUsize>,
+    turn: Option<std::num::NonZeroIsize>,
     events: bool,
     id: Option<uuid::Uuid>,
     cancellation: &Cancellation,
@@ -615,17 +615,16 @@ async fn show(
     let context = context::discover(cwd)?.ok_or(Error::NoContext)?;
     let current = selected(&context, id)?.ok_or(Error::NoCurrentSession)?;
     let guard = current.lock_shared(cancellation).await?;
-    let log = guard.load()?;
-    if log.invocations.is_empty() {
+    let mut log = guard.load()?;
+    let count = log.invocations.len();
+    if count == 0 {
         return Err(Error::Message("current session has no invocations".into()));
     }
-    let count = log.invocations.len();
-    let id = turn.map_or(count, std::num::NonZeroUsize::get);
-    let selected = log.invocations.into_iter().nth(id - 1).ok_or_else(|| {
-        Error::Message(format!(
-            "turn {id} not found in current session (available turns: 1..={count})"
-        ))
-    })?;
+    let id = match turn {
+        Some(turn) => session::resolve_turn(count, turn.get())?,
+        None => count,
+    };
+    let selected = log.invocations.swap_remove(id - 1);
     if events {
         return Ok(format_events(&selected).into());
     }

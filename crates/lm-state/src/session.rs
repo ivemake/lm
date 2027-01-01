@@ -23,7 +23,7 @@ use crate::{
 mod wal;
 pub use wal::{
     Boundary, Draft, Event, FailureCategory, Fork, Invocation, InvocationEnd, SessionLog,
-    SessionWriter, ToolOutcome,
+    SessionWriter, ToolOutcome, resolve_turn,
 };
 
 /// Supported on-disk formats. Keep both JPEG suffixes because they are part of

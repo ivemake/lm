@@ -986,6 +986,10 @@ fn show_selects_full_turn_without_events_or_mutations() {
             format!("10  User:\n{prompt}\n    Assistant:\n{response}\n"),
         ),
         (
+            vec!["show", "-1"],
+            "9  User:\nother prompt\n\n   Assistant:\nother response\n".into(),
+        ),
+        (
             vec!["show", "1"],
             "1  User:\n(empty)\n\n   Assistant:\nred\n    text\n".into(),
         ),
@@ -999,17 +1003,19 @@ fn show_selects_full_turn_without_events_or_mutations() {
         assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
     }
-    let output = integrated_lm(&nested, temp.path())
-        .args(["show", "11"])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
-    assert!(
-        String::from_utf8(output.stderr)
-            .unwrap()
-            .contains("turn 11 not found")
-    );
+    for turn in ["11", "-10", "-11"] {
+        let output = integrated_lm(&nested, temp.path())
+            .args(["show", turn])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8(output.stderr)
+                .unwrap()
+                .contains(&format!("turn {turn} not found"))
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]

@@ -601,6 +601,20 @@ pub struct Draft {
     pub paths: Vec<std::path::PathBuf>,
 }
 
+/// Resolve a one-based turn or a negative offset from the latest turn.
+pub fn resolve_turn(count: usize, n: isize) -> Result<usize> {
+    let index = if n < 0 {
+        count.checked_add_signed(n)
+    } else {
+        Some(n as usize)
+    };
+    index.filter(|i| (1..=count).contains(i)).ok_or_else(|| {
+        Error::Message(format!(
+            "turn {n} not found in session (available turns: 1..={count})"
+        ))
+    })
+}
+
 pub(super) fn bounds(
     count: usize,
     from: Option<isize>,
@@ -609,18 +623,7 @@ pub(super) fn bounds(
     if count == 0 {
         return Err(Error::Message("session has no invocations".into()));
     }
-    let resolve = |n: isize| {
-        let index = if n < 0 {
-            count.checked_add_signed(n)
-        } else {
-            Some(n as usize)
-        };
-        index.filter(|i| (1..=count).contains(i)).ok_or_else(|| {
-            Error::Message(format!(
-                "turn {n} not found in session (available turns: 1..={count})"
-            ))
-        })
-    };
+    let resolve = |n| resolve_turn(count, n);
     let first = from.map(resolve).transpose()?.unwrap_or(1);
     let last = turn.map(resolve).transpose()?.unwrap_or(count);
     if first > last {
