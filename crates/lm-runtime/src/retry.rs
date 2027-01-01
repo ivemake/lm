@@ -14,7 +14,7 @@ use lm_core::{EventSink, ProgressEvent, ToolCallUpdate};
 use rig::{
     completion::CompletionRequest,
     driver::DynModel,
-    effect::{Answered, EffectKind, HandlerDescriptor, family},
+    effect::{Answered, EffectKind, HandlerDescriptor},
     error::{ErrorKind, ErrorReport},
     message::AssistantContent,
     operation::Completion,
@@ -215,8 +215,6 @@ fn retry_reason(error: &ErrorReport) -> &'static str {
 }
 
 impl Serve for RetryingModel {
-    type Family = family::Completion;
-
     fn descriptor(&self) -> HandlerDescriptor {
         let mut descriptor = self.inner.descriptor();
         descriptor.layers.insert(0, "selective-retry".into());
@@ -354,10 +352,11 @@ mod tests {
     use super::*;
     use rig::{
         completion::{Document, Message, ToolDefinition},
+        driver::Model,
         effect::EffectId,
         error::ProviderError,
         message::{AssistantContent, ToolCall, ToolFunction, ToolName, ToolResultContent},
-        test_utils::{MockCompletionModel, MockError, MockStreamEvent, MockTurn, sent_documents},
+        test_utils::{MockError, MockStreamEvent, MockTurn, sent_documents},
     };
     use std::num::NonZeroU32;
 
@@ -367,7 +366,7 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_unary_request_never_reaches_provider() {
-        let model = MockCompletionModel::from_turns([MockTurn::request_error("unexpected call")]);
+        let model = Model::from_turns([MockTurn::request_error("unexpected call")]);
         let (sender, _) = tokio::sync::mpsc::unbounded_channel();
         let handler = RetryingModel::new(
             model.clone(),
@@ -412,7 +411,10 @@ mod tests {
             .map_err(Box::new)
     }
 
-    fn handler(model: MockCompletionModel, limit: u32) -> RetryingModel {
+    fn handler(
+        model: Model<rig::test_utils::MockScript, rig::test_utils::MockRuntime>,
+        limit: u32,
+    ) -> RetryingModel {
         let (sender, _) = tokio::sync::mpsc::unbounded_channel();
         RetryingModel::new(
             model,
@@ -467,7 +469,7 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_summary_input_tries_an_earlier_cut_without_extra_calls() {
-        let model = MockCompletionModel::from_turns([
+        let model = Model::from_turns([
             MockTurn::text("SUMMARY: summary of the oldest exchange"),
             MockTurn::text("answer"),
         ]);
@@ -498,7 +500,7 @@ mod tests {
 
     #[tokio::test]
     async fn mandatory_compaction_can_plan_against_the_hard_limit() {
-        let model = MockCompletionModel::from_turns([
+        let model = Model::from_turns([
             MockTurn::text("SUMMARY: summary of the old exchange"),
             MockTurn::text("answer"),
         ]);
@@ -525,7 +527,7 @@ mod tests {
 
     #[tokio::test]
     async fn mandatory_compaction_tries_the_hard_limit_before_accepting_a_tiny_summary() {
-        let model = MockCompletionModel::from_turns([
+        let model = Model::from_turns([
             MockTurn::text(format!("SUMMARY: {}", "s".repeat(840))),
             MockTurn::text("answer"),
         ]);
@@ -550,7 +552,7 @@ mod tests {
 
     #[tokio::test]
     async fn compaction_rolls_forward_using_only_newly_evicted_history() {
-        let model = MockCompletionModel::from_turns([
+        let model = Model::from_turns([
             MockTurn::text("SUMMARY: first summary"),
             MockTurn::text("first turn"),
             MockTurn::text("second turn"),
@@ -612,7 +614,7 @@ mod tests {
                 let overflow = MockStreamEvent::Error(MockError::ProviderResponse(
                     rig::ProviderResponseError::new(reqwest::StatusCode::BAD_REQUEST, body),
                 ));
-                MockCompletionModel::from_stream_turns([
+                Model::from_stream_turns([
                     vec![MockStreamEvent::text("failed partial"), overflow.clone()],
                     vec![
                         MockStreamEvent::text("SUMMARY: summary"),
@@ -623,7 +625,7 @@ mod tests {
             } else {
                 let overflow =
                     MockTurn::provider_response_error(reqwest::StatusCode::BAD_REQUEST, body, "id");
-                MockCompletionModel::from_turns([
+                Model::from_turns([
                     overflow.clone(),
                     MockTurn::text("SUMMARY: summary"),
                     overflow,
@@ -654,7 +656,7 @@ mod tests {
 
     #[tokio::test]
     async fn overflow_recovery_can_shrink_by_less_than_the_preferred_margin() {
-        let model = MockCompletionModel::from_turns([
+        let model = Model::from_turns([
             MockTurn::provider_response_error(
                 reqwest::StatusCode::BAD_REQUEST,
                 "maximum context length exceeded",
@@ -683,7 +685,7 @@ mod tests {
 
     #[tokio::test]
     async fn overflow_recovery_does_not_send_a_summary_above_the_recovery_limit() {
-        let model = MockCompletionModel::from_turns([MockTurn::provider_response_error(
+        let model = Model::from_turns([MockTurn::provider_response_error(
             reqwest::StatusCode::BAD_REQUEST,
             "maximum context length exceeded",
             "id",
@@ -698,7 +700,7 @@ mod tests {
 
     #[tokio::test]
     async fn can_recover_after_preflight_compaction_without_resending_the_old_prefix() {
-        let model = MockCompletionModel::from_turns([
+        let model = Model::from_turns([
             MockTurn::text("SUMMARY: preflight summary"),
             MockTurn::provider_response_error(
                 reqwest::StatusCode::BAD_REQUEST,
@@ -734,7 +736,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn mandatory_summary_retries_transient_errors_without_replanning() {
-        let model = MockCompletionModel::from_stream_turns([
+        let model = Model::from_stream_turns([
             vec![MockStreamEvent::Error(MockError::ProviderResponse(
                 rig::ProviderResponseError::new(reqwest::StatusCode::TOO_MANY_REQUESTS, "private"),
             ))],
@@ -763,7 +765,7 @@ mod tests {
 
     #[tokio::test]
     async fn permanent_summary_failure_reports_status_without_exposing_provider_body() {
-        let model = MockCompletionModel::from_turns([MockTurn::provider_response_error(
+        let model = Model::from_turns([MockTurn::provider_response_error(
             reqwest::StatusCode::UNAUTHORIZED,
             "private summary error",
             "id",
@@ -789,7 +791,7 @@ mod tests {
             ),
             MockTurn::text("I cannot summarize this."),
         ] {
-            let model = MockCompletionModel::from_turns([failure, MockTurn::text("answer")]);
+            let model = Model::from_turns([failure, MockTurn::text("answer")]);
             let input = request(&"x".repeat(3_800)).document(Document {
                 id: "instructions".into(),
                 text: "d".repeat(1_200),
@@ -813,7 +815,7 @@ mod tests {
 
     #[tokio::test]
     async fn ambiguous_body_size_error_never_calls_the_summarizer() {
-        let model = MockCompletionModel::from_turns([MockTurn::provider_response_error(
+        let model = Model::from_turns([MockTurn::provider_response_error(
             reqwest::StatusCode::PAYLOAD_TOO_LARGE,
             "body size",
             "id",
@@ -828,10 +830,7 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_summary_input_or_output_never_reaches_the_agent_provider_call() {
-        let model = MockCompletionModel::from_turns([MockTurn::text(format!(
-            "SUMMARY: {}",
-            "z".repeat(9_000)
-        ))]);
+        let model = Model::from_turns([MockTurn::text(format!("SUMMARY: {}", "z".repeat(9_000)))]);
         let blocked = handler(model.clone(), 2_000);
         let error = send(&blocked, request(&"x".repeat(10_000)), false)
             .await

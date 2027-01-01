@@ -298,8 +298,7 @@ async fn run_with_model(
             mount_preamble(sandbox.allow_writes(), sandbox.mounts()),
             project_prompt.is_some(),
         ))
-        .tool_server_handle(tool_server)
-        .default_max_turns(MAX_TURNS);
+        .tool_server_handle(tool_server);
     builder = builder.add_hook(ProgressHook::new(events.clone(), progress_calls));
     if let Some(recording) = &recording {
         // Observe the effective dispatch after any argument-rewriting hooks.
@@ -374,7 +373,8 @@ mod tests {
         recording_tests::{heading, start_recording},
         *,
     };
-    use rig::test_utils::{MockCompletionModel, MockError, MockStreamEvent};
+    use rig::driver::Model;
+    use rig::test_utils::{MockError, MockStreamEvent};
 
     #[test]
     fn cache_key_follows_the_session_across_invocations() {
@@ -441,7 +441,7 @@ mod tests {
                 rig::ProviderResponseError::new(reqwest::StatusCode::SERVICE_UNAVAILABLE, message),
             ))
         };
-        let model = MockCompletionModel::from_stream_turns([
+        let model = Model::from_stream_turns([
             vec![unavailable("initial request failed")],
             vec![
                 MockStreamEvent::text("discard this incomplete response"),
@@ -617,7 +617,7 @@ mod tests {
         let catalog = skill_context(&skills);
         // The host fixture has no guest mounts. Read relative to the snapshot;
         // the ignored microVM test covers the real absolute mount path.
-        let model = MockCompletionModel::from_stream_turns([
+        let model = Model::from_stream_turns([
             vec![
                 MockStreamEvent::tool_call(
                     "read-skill",
@@ -669,7 +669,7 @@ mod tests {
     #[tokio::test]
     async fn oversized_initial_request_never_reaches_provider() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
-        let model = MockCompletionModel::from_stream_turns([vec![
+        let model = Model::from_stream_turns([vec![
             MockStreamEvent::text("unexpected response"),
             MockStreamEvent::final_response_with_total_tokens(0),
         ]]);
@@ -714,7 +714,7 @@ mod tests {
             reqwest::StatusCode::BAD_REQUEST,
             "maximum context length exceeded: private provider echo",
         );
-        let model = MockCompletionModel::from_stream_turns([vec![MockStreamEvent::Error(
+        let model = Model::from_stream_turns([vec![MockStreamEvent::Error(
             MockError::ProviderResponse(response),
         )]]);
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
@@ -755,7 +755,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn permanent_model_errors_are_not_retried() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
-        let model = MockCompletionModel::from_stream_turns([vec![
+        let model = Model::from_stream_turns([vec![
             MockStreamEvent::text("discarded partial response"),
             MockStreamEvent::tool_call(
                 "discarded-call",
@@ -818,7 +818,7 @@ mod tests {
         std::fs::write(&pdf, b"%PDF-1.0").unwrap();
         let attachments =
             [path, pdf].map(|path| lm_state::session::PreparedAttachment::read(&path).unwrap());
-        let model = MockCompletionModel::from_stream_turns([vec![
+        let model = Model::from_stream_turns([vec![
             MockStreamEvent::text("Done."),
             MockStreamEvent::final_response_with_total_tokens(0),
         ]]);
@@ -873,7 +873,7 @@ mod tests {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         let input = format!("OMITTED_PREFIX\n{}TAIL_END", "row\n".repeat(1_999));
         std::fs::write(temp.path().join("large.txt"), input).unwrap();
-        let model = MockCompletionModel::from_stream_turns([
+        let model = Model::from_stream_turns([
             vec![
                 MockStreamEvent::tool_call(
                     "call-1",
@@ -925,7 +925,7 @@ mod tests {
     #[tokio::test]
     async fn omits_reasoning_params_when_effort_is_not_set() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
-        let model = MockCompletionModel::from_stream_turns([vec![
+        let model = Model::from_stream_turns([vec![
             MockStreamEvent::text("Done."),
             MockStreamEvent::final_response_with_total_tokens(0),
         ]]);

@@ -5,12 +5,13 @@ use lm_core::{Error, Result};
 use lm_state::session::{FailureCategory, SessionWriter, ToolOutcome};
 use rig::{
     conversation::pairing,
+    effect::EffectFamily,
     error::ErrorKind,
     message::{Message, ToolResult},
 };
 use rig_agent::agent::{
-    AgentHook, CompletionCallAction, CompletionCallEvent, DispatchAction, DispatchEvent,
-    HookContext, ModelTurnAction, ModelTurnFinished, OutcomeAction, OutcomeEvent, RunSettled,
+    AgentHook, CompletionCallEvent, DispatchAction, DispatchEvent, HookAction, HookContext,
+    ModelTurnFinished, OutcomeAction, OutcomeEvent, RequestPatch, RetryRequest, RunSettled,
     SettledOutcome, StepEventKind,
 };
 
@@ -107,7 +108,7 @@ impl AgentHook for Recording {
         &self,
         _: &HookContext,
         event: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
+    ) -> HookAction<RequestPatch> {
         if self.write(|state| {
             let history = event
                 .history
@@ -119,9 +120,9 @@ impl AgentHook for Recording {
             }
             state.checkpoint(history, event.prompt)
         }) {
-            CompletionCallAction::Continue
+            HookAction::Continue
         } else {
-            CompletionCallAction::stop(STOP)
+            HookAction::stop(STOP)
         }
     }
 
@@ -129,7 +130,7 @@ impl AgentHook for Recording {
         &self,
         _: &HookContext,
         _: ModelTurnFinished<'_>,
-    ) -> ModelTurnAction {
+    ) -> HookAction<RetryRequest> {
         // The completion-call hook checkpointed this request's input, but
         // only a usable response confirms that the provider accepted it.
         if self.write(|state| {
@@ -139,9 +140,9 @@ impl AgentHook for Recording {
             }
             Ok(())
         }) {
-            ModelTurnAction::Continue
+            HookAction::Continue
         } else {
-            ModelTurnAction::stop(STOP)
+            HookAction::stop(STOP)
         }
     }
 
@@ -230,7 +231,7 @@ impl AgentHook for Recording {
     fn observes(&self, kind: StepEventKind) -> bool {
         matches!(
             kind,
-            StepEventKind::ToolDispatch | StepEventKind::RunSettled
+            StepEventKind::Dispatch(EffectFamily::Tool) | StepEventKind::RunSettled
         )
     }
 }

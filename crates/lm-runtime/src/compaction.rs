@@ -4,9 +4,8 @@ use std::{fmt, sync::Arc};
 use rig::{
     completion::{CompletionRequest, CompletionResponse, Message},
     conversation::pairing,
-    message::{AssistantContent, ToolResultContent, UserContent},
+    message::{AssistantContent, UserContent},
 };
-use rig_memory::HeuristicTokenCounter;
 
 use crate::budget::{ContextBudget, estimate};
 
@@ -224,13 +223,12 @@ impl<'a> History<'a> {
             retained: 0,
         }];
         let mut retained = 0_u64;
-        let counter = HeuristicTokenCounter::default();
         let region = &self.raw.chat_history[first..latest];
         for (index, safe) in lm_state::history::suffix_starts(region.iter().map(Arc::as_ref)) {
             let end = first + index;
             let message = self.raw.chat_history[end].as_ref();
             if end != self.user {
-                retained = retained.saturating_add(counter.count(message) as u64);
+                retained = retained.saturating_add(rig_memory::message_estimate(message) as u64);
             }
             if retained >= room {
                 break;
@@ -250,8 +248,7 @@ impl<'a> History<'a> {
         original_size: u64,
         budget: &ContextBudget,
     ) -> Result<(Summary, Arc<CompletionRequest>), Blocked> {
-        let text =
-            rig_memory::summary_text(response, "summary").map_err(|_| Blocked::SummaryReply)?;
+        let text = rig_memory::extract_summary(response).map_err(|_| Blocked::SummaryReply)?;
         if has_refusal(&response.raw) {
             return Err(Blocked::SummaryReply);
         }
@@ -318,8 +315,7 @@ impl SummaryInput<'_, '_> {
         let historical = &messages[self.start.min(user)..end.min(user)];
         let current = &messages[self.start.max(user + 1).min(end)..end];
         let transcript = |region: &[Arc<Message>], media_note| {
-            let messages: Vec<_> = region.iter().map(summary_message).collect();
-            let mut text = rig_memory::serialize_conversation(&messages);
+            let mut text = summary_transcript(region);
             if region.iter().any(|message| has_media(message)) {
                 text.push_str(media_note);
             }
@@ -340,7 +336,6 @@ impl SummaryInput<'_, '_> {
         let mut request = CompletionRequest::new(text)
             .preamble(SUMMARY_SYSTEM)
             .max_tokens(self.budget.summary_output_cap(tokens));
-        request.model.clone_from(&self.history.raw.model);
         request
             .options
             .reasoning
@@ -456,30 +451,55 @@ fn has_refusal(raw: &serde_json::Value) -> bool {
     })
 }
 
-fn summary_message(message: &Arc<Message>) -> Arc<Message> {
-    if !message
-        .results()
-        .any(|result| result.name.as_str() == "bash")
-    {
-        return message.clone();
-    }
-    let mut copy = message.as_ref().clone();
-    if let Message::User { content } = &mut copy {
-        for item in content {
-            if let UserContent::ToolResult(result) = item
-                && result.name.as_str() == "bash"
-                && let [ToolResultContent::Text(text)] = result.content.as_mut_slice()
-                && let Some(shortened) = bash_tail(&text.text)
-            {
-                text.text = shortened;
+// Rig's budgeted transcript omits call arguments and clips tool output from
+// the end. Keep the command and its final diagnostics together for the next turn.
+fn summary_transcript(messages: &[Arc<Message>]) -> String {
+    let mut parts = Vec::new();
+    for message in messages {
+        match message.as_ref() {
+            Message::System { content } => parts.push(format!("[User]: {content}")),
+            Message::Assistant(turn) => {
+                let text = turn
+                    .content
+                    .iter()
+                    .filter_map(AssistantContent::as_text)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !text.is_empty() {
+                    parts.push(format!("[Assistant]: {text}"));
+                }
+                for call in turn.tool_calls() {
+                    let function = &call.function;
+                    parts.push(format!(
+                        "[Assistant tool call]: {} {}",
+                        function.name.as_str(),
+                        function.arguments_json()
+                    ));
+                }
+            }
+            Message::User { content } => {
+                for result in message.results() {
+                    let text: String = result.content.iter().map(|part| part.to_text("")).collect();
+                    if !text.is_empty() {
+                        let text = if result.name.as_str() == "bash" {
+                            bash_tail(&text).unwrap_or(text)
+                        } else {
+                            text
+                        };
+                        parts.push(format!("[Tool result]: {text}"));
+                    }
+                }
+                let text: String = content.iter().filter_map(UserContent::as_text).collect();
+                if !text.is_empty() {
+                    parts.push(format!("[User]: {text}"));
+                }
             }
         }
     }
-    Arc::new(copy)
+    parts.join("\n\n")
 }
 
 fn bash_tail(text: &str) -> Option<String> {
-    // Rig keeps only the first 2,000 UTF-16 units of each tool result.
     const LIMIT: usize = 2_000;
     const MARKER: &str = "[Earlier output truncated]\n";
     text.encode_utf16().nth(LIMIT)?;
@@ -501,16 +521,10 @@ fn bash_tail(text: &str) -> Option<String> {
 }
 
 fn has_media(message: &Message) -> bool {
-    match message {
-        Message::System { .. } => false,
-        Message::Assistant(turn) => turn
-            .content
-            .iter()
-            .any(|part| matches!(part, AssistantContent::Image(_))),
-        Message::User { content } => content
-            .iter()
-            .any(|item| !matches!(item, UserContent::Text(_) | UserContent::ToolResult(_))),
-    }
+    message.images().next().is_some()
+        || matches!(message, Message::User { content } if content.iter().any(|item|
+            !matches!(item, UserContent::Text(_) | UserContent::ToolResult(_))
+        ))
 }
 
 #[derive(Debug)]
@@ -571,8 +585,8 @@ mod tests {
     use super::*;
     use rig::{
         completion::{Effort, Reasoning},
-        message::{ImageMediaType, ToolCall, ToolFunction, ToolName},
-        test_utils::MockCompletionModel,
+        driver::Model,
+        message::{ImageMediaType, ToolCall, ToolFunction, ToolName, ToolResultContent},
     };
     use std::num::NonZeroU32;
 
@@ -611,10 +625,7 @@ mod tests {
             let plan = history
                 .prepare(None, &budget, Targets::proactive(400, 400))
                 .unwrap();
-            let mut response = MockCompletionModel::text(text)
-                .call(plan.request.clone())
-                .await
-                .unwrap();
+            let mut response = Model::text(text).call(plan.request.clone()).await.unwrap();
             response.raw = metadata;
             assert!(
                 matches!(
@@ -625,6 +636,18 @@ mod tests {
                 response.raw
             );
         }
+    }
+
+    #[test]
+    fn summary_separates_assistant_text_blocks() {
+        let message = Message::from(vec![
+            AssistantContent::text("Build passed."),
+            AssistantContent::text("Tests failed."),
+        ]);
+        assert_eq!(
+            summary_transcript(&[Arc::new(message)]),
+            "[Assistant]: Build passed.\nTests failed."
+        );
     }
 
     #[test]
@@ -646,8 +669,7 @@ mod tests {
         let original =
             Message::tool_results(vec![result("first", &long), result("second", &short)]);
         let raw = Arc::new(original.clone());
-        let projected = summary_message(&raw);
-        let rendered = rig_memory::serialize_conversation(&[projected]);
+        let rendered = summary_transcript(std::slice::from_ref(&raw));
         let results: Vec<_> = rendered.split("[Tool result]: ").skip(1).collect();
         let bash = results[0].trim_end();
         assert!(bash.starts_with("status: 101\noutput:\n[Earlier output truncated]\n🦀"));
@@ -791,7 +813,7 @@ mod tests {
         assert!(input.contains("Historical media omitted"));
         assert!(!input.contains("aGlzdG9yaWNhbA==") && !input.contains("Y3VycmVudA=="));
         assert!(!input.contains("first new") && !input.contains("preserve me"));
-        let response = MockCompletionModel::text("SUMMARY: compacted old batch")
+        let response = Model::text("SUMMARY: compacted old batch")
             .call(plan.request.clone())
             .await
             .unwrap();

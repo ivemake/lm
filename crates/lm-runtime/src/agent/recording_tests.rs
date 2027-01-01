@@ -1,5 +1,6 @@
 use super::*;
-use rig::test_utils::{MockCompletionModel, MockError, MockStreamEvent};
+use rig::driver::Model;
+use rig::test_utils::{MockError, MockStreamEvent};
 
 pub(super) async fn start_recording(
     root: &Path,
@@ -35,7 +36,7 @@ async fn wal_intent_failure_prevents_tool_side_effects() {
         )
         .unwrap();
     let recording = Recording::new(writer, history.len());
-    let model = MockCompletionModel::from_stream_turns([vec![
+    let model = Model::from_stream_turns([vec![
         MockStreamEvent::tool_call(
             "update-note",
             "bash",
@@ -81,7 +82,7 @@ async fn wal_preserves_canonical_tool_batch_messages() {
     std::fs::write(workspace.path().join("note.txt"), "contents").unwrap();
     let (session, writer, history) = start_recording(workspace.path(), "Check both files").await;
     let recording = Recording::new(writer, history.len());
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::text("I'll inspect the two files."),
             MockStreamEvent::tool_call(
@@ -165,9 +166,9 @@ async fn rejected_input_stays_in_the_log_but_not_in_the_next_model_request() {
         )
         .unwrap();
     let recording = Recording::new(writer, history.len());
-    let model = MockCompletionModel::from_stream_turns([vec![MockStreamEvent::Error(
-        MockError::Request("unsupported document".into()),
-    )]]);
+    let model = Model::from_stream_turns([vec![MockStreamEvent::Error(MockError::Request(
+        "unsupported document".into(),
+    ))]]);
     let (events, _) = tokio::sync::mpsc::unbounded_channel();
     let result = run_with_model(
         model.clone(),
@@ -217,7 +218,7 @@ async fn rejected_input_stays_in_the_log_but_not_in_the_next_model_request() {
         .unwrap();
     assert_eq!(history, read_only_history);
     let recording = Recording::new(writer, history.len());
-    let model = MockCompletionModel::from_stream_turns([vec![
+    let model = Model::from_stream_turns([vec![
         MockStreamEvent::text("Done."),
         MockStreamEvent::final_response_with_total_tokens(0),
     ]]);
@@ -258,7 +259,7 @@ async fn rejected_tool_result_stays_in_the_log_but_not_in_the_next_model_request
     std::fs::write(root.join("other.txt"), REJECTED).unwrap();
     let (session, writer, history) = start_recording(root, "Inspect both files").await;
     let recording = Recording::new(writer, history.len());
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call(
                 "text-call",
@@ -347,7 +348,7 @@ async fn rejected_tool_result_stays_in_the_log_but_not_in_the_next_model_request
         )
         .unwrap();
     assert_eq!(history, read_only_history);
-    let model = MockCompletionModel::from_stream_turns([vec![
+    let model = Model::from_stream_turns([vec![
         MockStreamEvent::text("Done."),
         MockStreamEvent::final_response_with_total_tokens(0),
     ]]);
@@ -385,7 +386,7 @@ async fn tool_result_over_budget_is_recorded_but_not_sent_or_replayed() {
     std::fs::write(root.join("note.txt"), &large_result).unwrap();
     let (session, writer, history) = start_recording(root, "Inspect note.txt").await;
     let recording = Recording::new(writer, history.len());
-    let model = MockCompletionModel::from_stream_turns([vec![
+    let model = Model::from_stream_turns([vec![
         MockStreamEvent::tool_call(
             "cat-note",
             "bash",
@@ -444,7 +445,7 @@ async fn tool_result_over_budget_is_recorded_but_not_sent_or_replayed() {
 async fn cancelled_edit_is_remembered(workspace: &Path, sandbox: SandboxTurn) {
     let (session, writer, history) = start_recording(workspace, "Edit the note").await;
     let recording = Recording::new(writer, history.len());
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call(
                 "update-note",
@@ -511,7 +512,7 @@ async fn cancelled_edit_is_remembered(workspace: &Path, sandbox: SandboxTurn) {
     let history = guard.history().unwrap();
     assert_eq!(history[0], Message::user("Edit the note"));
     assert_eq!(history.iter().flat_map(Message::results).count(), 1);
-    let model = MockCompletionModel::from_stream_turns([vec![
+    let model = Model::from_stream_turns([vec![
         MockStreamEvent::text("Done."),
         MockStreamEvent::final_response_with_total_tokens(0),
     ]]);
@@ -617,7 +618,7 @@ async fn overflow_compaction_preserves_replay_and_does_not_rerun_completed_tools
         .start(prompt.into(), "mock".into(), "test".into(), &attachments)
         .unwrap();
     let recording = Recording::new(writer, history.len());
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             // Make the edit exchange large enough that the planner evicts it
             // along with prior history, rather than retaining it verbatim.
@@ -782,7 +783,7 @@ async fn read_only_compaction_rolls_up_saved_summary_without_writing() {
         .unwrap()
         .history()
         .unwrap();
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![MockStreamEvent::Error(MockError::ProviderResponse(
             rig::ProviderResponseError::new(
                 reqwest::StatusCode::BAD_REQUEST,
@@ -845,7 +846,7 @@ async fn refused_overflow_summary_leaves_recorded_history_intact() {
         .start("next".into(), "mock".into(), "test".into(), &[])
         .unwrap();
     let recording = Recording::new(writer, history.len());
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![MockStreamEvent::Error(MockError::ProviderResponse(
             rig::ProviderResponseError::new(
                 reqwest::StatusCode::BAD_REQUEST,
@@ -955,7 +956,7 @@ allow = ["api.example.com"]
     .await
     .unwrap();
     let recording = Recording::new(writer, history.len());
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call(
                 "check",

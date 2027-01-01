@@ -4,10 +4,10 @@ use std::{
 };
 
 use lm_core::{EventSink, Outcome, ProgressEvent};
-use rig::tool::ToolResult;
+use rig::{effect::EffectFamily, tool::ToolResult};
 use rig_agent::agent::{
-    AgentHook, CompletionCallAction, CompletionCallEvent, DispatchAction, DispatchEvent,
-    HookContext, InvalidToolCallAction, InvalidToolCallContext, OutcomeAction, OutcomeEvent,
+    AgentHook, CompletionCallEvent, DispatchAction, DispatchEvent, HookAction, HookContext,
+    InvalidToolCallAction, InvalidToolCallContext, OutcomeAction, OutcomeEvent, RequestPatch,
     StepEventKind,
 };
 
@@ -56,9 +56,9 @@ impl AgentHook for ProgressHook {
         &self,
         _: &HookContext,
         _: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
+    ) -> HookAction<RequestPatch> {
         self.emit(ProgressEvent::CompletionCall);
-        CompletionCallAction::Continue
+        HookAction::Continue
     }
 
     async fn on_dispatch(&self, _: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
@@ -107,7 +107,7 @@ impl AgentHook for ProgressHook {
     fn observes(&self, kind: StepEventKind) -> bool {
         matches!(
             kind,
-            StepEventKind::CompletionDispatch | StepEventKind::ToolDispatch
+            StepEventKind::Dispatch(EffectFamily::Completion | EffectFamily::Tool)
         )
     }
 }
