@@ -244,6 +244,7 @@ async fn real_microvm_forwards_both_directions() {
     // Exercise reverse-only (IP NIC disabled) as well as both directions.
     for ports in [vec![], vec![local]] {
         let sandbox = SandboxTurn::start_configured(SandboxStart {
+            secrets: &Default::default(),
             config: &config,
             workspace_root: temp.path(),
             cwd: temp.path(),
@@ -535,6 +536,7 @@ async fn real_microvm_skill_snapshot_is_executable_and_read_only_with_write_enab
         dns_nameservers: Vec::new(),
     };
     let sandbox = SandboxTurn::start_configured(SandboxStart {
+        secrets: &Default::default(),
         config: &config,
         workspace_root: workspace.path(),
         cwd: workspace.path(),
@@ -593,6 +595,7 @@ async fn real_microvm_enforces_bind_modes_and_keeps_workspace_readonly() {
         dns_nameservers: Vec::new(),
     };
     let sandbox = SandboxTurn::start_configured(SandboxStart {
+        secrets: &Default::default(),
         config: &config,
         workspace_root: &workspace,
         cwd: &workspace,
@@ -674,6 +677,7 @@ async fn real_microvm_rejects_symlinked_bind_parents_before_mounting() {
         let mounts =
             BindMounts::prepare(&[spec.parse().unwrap()], &workspace, &workspace, false).unwrap();
         let result = SandboxTurn::start_configured(SandboxStart {
+            secrets: &Default::default(),
             config: &config,
             workspace_root: &workspace,
             cwd: &workspace,
@@ -984,6 +988,7 @@ async fn real_microvm_bash_log_refuses_redirect_into_writable_bind() {
         dns_nameservers: Vec::new(),
     };
     let sandbox = SandboxTurn::start_configured(SandboxStart {
+        secrets: &Default::default(),
         config: &config,
         workspace_root: &workspace,
         cwd: &workspace,

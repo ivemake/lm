@@ -1,3 +1,6 @@
+mod secrets;
+pub use secrets::{SecretConfig, SecretGrants};
+
 use std::{
     collections::BTreeMap,
     fmt,
@@ -180,6 +183,8 @@ pub struct ModelConfig {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secrets: BTreeMap<String, SecretConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelSelection>,
     #[serde(default, skip_serializing_if = "SandboxConfig::is_empty")]
@@ -221,6 +226,7 @@ pub struct EffectiveSandboxConfig {
 
 #[derive(Clone, Debug)]
 pub struct EffectiveConfig {
+    pub secrets: BTreeMap<String, SecretConfig>,
     pub model: Option<ModelSelection>,
     pub sandbox: EffectiveSandboxConfig,
     pub models: BTreeMap<ModelSelection, ModelConfig>,
@@ -316,6 +322,7 @@ fn load_scope(path: &Path, project: bool) -> Result<ConfigScope> {
     } else {
         read_config(path)?
     };
+    secrets::validate(&config.secrets)?;
     config.sandbox.validate(path)?;
 
     let containerfile = inspect_containerfile(&config, path)?;
@@ -363,6 +370,7 @@ pub fn effective(paths: &ConfigPaths, context: Option<&Context>) -> Result<Effec
         .unwrap_or_else(|| SandboxImageSource::Oci(DEFAULT_SANDBOX_IMAGE.into()));
 
     Ok(EffectiveConfig {
+        secrets: global.config.secrets,
         model: personal.model.or(global.config.model),
         models: global.config.models,
         sandbox: EffectiveSandboxConfig {
@@ -764,6 +772,7 @@ fn validate_dns_name(host: &str) -> std::result::Result<(), String> {
 }
 
 pub fn save(path: &Path, config: &Config) -> Result<()> {
+    secrets::validate(&config.secrets)?;
     config.sandbox.validate(path)?;
     inspect_containerfile(config, path)?;
     save_encoded(path, config)

@@ -84,6 +84,7 @@ fn project_preamble(mut text: String, has_instructions: bool) -> String {
 pub struct AgentRequest<'a> {
     pub model: &'a ModelSelection,
     pub max_input_tokens: Option<NonZeroU32>,
+    pub secrets: &'a lm_state::config::SecretGrants,
     pub workspace_root: &'a Path,
     pub cwd: &'a Path,
     pub sandbox: &'a EffectiveSandboxConfig,
@@ -139,6 +140,7 @@ pub async fn run(mut request: AgentRequest<'_>) -> Result<AgentOutcome> {
     let sandbox = SandboxTurn::start_cancellable(
         SandboxStart {
             config: request.sandbox,
+            secrets: request.secrets,
             workspace_root: request.workspace_root,
             cwd: request.cwd,
             allow_writes: request.allow_writes,

@@ -16,6 +16,19 @@ use lm_state::{
 use lm_terminal::{CommandOutput, SavedReply, SavedTurn};
 
 impl SandboxOptions {
+    fn resolve(
+        &self,
+        paths: &ConfigPaths,
+        context: Option<&Context>,
+    ) -> Result<(config::EffectiveConfig, config::SecretGrants)> {
+        let mut effective = config::effective(paths, context)?;
+        if let Some(network) = self.network {
+            effective.sandbox.network = network;
+        }
+        let grants = effective.grants(&self.secrets)?;
+        Ok((effective, grants))
+    }
+
     fn validate_ports(&self) -> Result<()> {
         lm_core::validate_ports(&self.ports).map_err(Error::Message)?;
         lm_core::validate_remote_ports(&self.remote_ports).map_err(Error::Message)?;
@@ -46,15 +59,13 @@ pub async fn exec(
 ) -> Result<u8> {
     let context = context::discover(cwd)?;
     let workspace_root = workspace_root(context.as_ref(), cwd);
-    let mut config = config::effective(paths, context.as_ref())?.sandbox;
-    if let Some(network) = options.network {
-        config.network = network;
-    }
+    let (effective, secrets) = options.resolve(paths, context.as_ref())?;
     options.validate_ports()?;
     let mounts = options.prepare_mounts(cwd, workspace_root, false)?;
     agent::exec(
         agent::SandboxStart {
-            config: &config,
+            config: &effective.sandbox,
+            secrets: &secrets,
             workspace_root,
             cwd,
             allow_writes: options.allow_writes,
@@ -74,6 +85,7 @@ pub struct Invocation {
     options: PromptOptions,
     prompt: String,
     sandbox: EffectiveSandboxConfig,
+    secrets: config::SecretGrants,
     max_input_tokens: Option<NonZeroU32>,
 }
 
@@ -84,10 +96,7 @@ impl Invocation {
         prompt: String,
         paths: &ConfigPaths,
     ) -> Result<Self> {
-        let mut effective = config::effective(paths, context.as_ref())?;
-        if let Some(network) = options.sandbox.network {
-            effective.sandbox.network = network;
-        }
+        let (effective, secrets) = options.sandbox.resolve(paths, context.as_ref())?;
         options.model = options.model.or(effective.model);
         if let Some(model) = &options.model {
             agent::validate_model_reference(model)?;
@@ -103,6 +112,7 @@ impl Invocation {
             options,
             prompt,
             sandbox: effective.sandbox,
+            secrets,
             max_input_tokens,
         })
     }
@@ -122,6 +132,7 @@ impl Invocation {
             options,
             prompt,
             sandbox,
+            secrets,
             max_input_tokens,
         } = self;
         let workspace_root = workspace_root(context.as_ref(), cwd);
@@ -194,6 +205,7 @@ impl Invocation {
             workspace_root,
             cwd,
             sandbox: &sandbox,
+            secrets: &secrets,
             effort: options.effort,
             allow_writes: options.sandbox.allow_writes,
             attachments: &attachments,
@@ -224,6 +236,33 @@ pub async fn execute_command(
     cancellation: &Cancellation,
 ) -> Result<CommandOutput> {
     let text = match command {
+        Command::Secret(crate::cli::SecretOperation::List) => {
+            use std::fmt::Write as _;
+            let definitions = config::load(&paths.global)?.secrets;
+            let width = definitions
+                .keys()
+                .map(String::len)
+                .max()
+                .unwrap_or(0)
+                .max(4);
+            let env_width = definitions
+                .iter()
+                .map(|(name, definition)| definition.env_name(name).len())
+                .max()
+                .unwrap_or(0)
+                .max(3);
+            let mut out = format!("{:width$}  {:env_width$}  ALLOWED HOSTS\n", "NAME", "ENV");
+            for (name, definition) in definitions {
+                let env = definition.env_name(&name);
+                writeln!(
+                    out,
+                    "{name:width$}  {env:env_width$}  {}",
+                    definition.allow.join(", ")
+                )
+                .unwrap();
+            }
+            Ok(out)
+        }
         Command::Init => {
             let initialized = context::initialize(cwd)?;
             Ok(format!(

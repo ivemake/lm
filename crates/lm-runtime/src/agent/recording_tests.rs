@@ -912,3 +912,85 @@ async fn cancellation_before_model_acceptance_discards_pending_compaction() {
     assert_eq!(&guard.history().unwrap()[..2], history);
     assert!(guard.load().unwrap().invocations[1].events.is_empty());
 }
+
+#[tokio::test]
+#[ignore = "requires hardware virtualization"]
+async fn real_microvm_agent_records_only_the_secret_placeholder() {
+    use lm_state::config;
+    let workspace = tempfile::tempdir_in("/tmp").unwrap();
+    let root = workspace.path();
+    let (session, writer, history) = start_recording(root, "Check access").await;
+    let home = tempfile::tempdir().unwrap();
+    let paths = config::ConfigPaths {
+        global: home.path().join("config.toml"),
+    };
+    std::fs::write(
+        &paths.global,
+        r#"
+[sandbox]
+image = "alpine"
+network_allowlist = ["api.example.com:443"]
+# Cargo provides a nonempty host variable without mutating the test process.
+[secrets.CARGO_MANIFEST_DIR]
+allow = ["api.example.com"]
+"#,
+    )
+    .unwrap();
+    let config = config::effective(&paths, None).unwrap();
+    let grants = config.grants(&["CARGO_MANIFEST_DIR".into()]).unwrap();
+    let sandbox = SandboxTurn::start_cancellable(
+        SandboxStart {
+            config: &config.sandbox,
+            secrets: &grants,
+            workspace_root: root,
+            cwd: root,
+            ports: &[],
+            remote_ports: &[],
+            allow_writes: false,
+            skills: None,
+            mounts: &Default::default(),
+        },
+        &Cancellation::new(),
+    )
+    .await
+    .unwrap();
+    let recording = Recording::new(writer, history.len());
+    let model = MockCompletionModel::from_stream_turns([
+        vec![
+            MockStreamEvent::tool_call(
+                "check",
+                "bash",
+                serde_json::json!({"command": "printenv CARGO_MANIFEST_DIR"}),
+            ),
+            MockStreamEvent::final_response_with_total_tokens(0),
+        ],
+        vec![
+            MockStreamEvent::text("Checked."),
+            MockStreamEvent::final_response_with_total_tokens(0),
+        ],
+    ]);
+    let (events, _) = tokio::sync::mpsc::unbounded_channel();
+    let result = run_with_model(
+        model,
+        sandbox.clone(),
+        None,
+        InvocationPrompt {
+            cache_key: session.id.clone(),
+            budget: ContextBudget::for_test(None),
+            history,
+            project: None,
+            skill_catalog: None,
+            user: "Check access",
+            attachments: &[],
+            recording: Some(recording.clone()),
+        },
+        EventSink::new(events),
+    )
+    .await;
+    sandbox.shutdown().await.unwrap();
+    recording.finish(&result).unwrap();
+    result.unwrap();
+    let log = std::fs::read_to_string(session.log_path).unwrap();
+    assert!(log.contains("$LM_CARGO_MANIFEST_DIR$"));
+    assert!(!log.contains(&std::env::var("CARGO_MANIFEST_DIR").unwrap()));
+}

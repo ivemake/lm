@@ -81,6 +81,9 @@ pub struct PromptOptions {
 
 #[derive(Debug, Args, Default)]
 pub struct SandboxOptions {
+    /// Grant a configured secret for this invocation (repeatable).
+    #[arg(long = "secret", value_name = "NAME")]
+    pub secrets: Vec<String>,
     /// Override outbound sandbox networking for this invocation.
     #[arg(long, value_parser = network_parser())]
     pub network: Option<NetworkMode>,
@@ -105,7 +108,16 @@ pub struct SandboxOptions {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum SecretOperation {
+    /// List secret names, environment variables, and allowed hosts.
+    List,
+}
+
+#[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Inspect available sandbox secrets.
+    #[command(subcommand)]
+    Secret(SecretOperation),
     /// Run a command in the configured microVM without starting an agent.
     Exec {
         #[command(flatten)]

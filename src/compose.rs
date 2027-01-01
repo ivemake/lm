@@ -21,8 +21,7 @@ mod editor;
 
 use crate::cli::PromptOptions;
 
-const COMMENT: &str =
-    "# Optional settings: template, model, effort, network, write, to-host, to-guest, mounts.";
+const COMMENT: &str = "# Optional settings: template, model, effort, network, write, to-host, to-guest, mounts, secrets.";
 
 fn render(options: &PromptOptions, body: &str) -> String {
     let mut out = format!("---\n{COMMENT}\n");
@@ -63,6 +62,14 @@ fn render(options: &PromptOptions, body: &str) -> String {
             .collect();
         writeln!(out, "to-guest: [{}]", ports.join(", ")).unwrap();
     }
+    if !options.sandbox.secrets.is_empty() {
+        writeln!(
+            out,
+            "secrets: {}",
+            serde_json::json!(options.sandbox.secrets)
+        )
+        .unwrap();
+    }
     if !options.sandbox.mounts.is_empty() {
         let values = options
             .sandbox
@@ -88,6 +95,7 @@ struct Settings {
     to_host: Vec<String>,
     to_guest: Vec<String>,
     mounts: Vec<String>,
+    secrets: Vec<String>,
 }
 
 fn parse(text: &str) -> Result<(Settings, &str)> {
@@ -142,6 +150,7 @@ fn finish(
         .map(|p| p.parse())
         .collect::<std::result::Result<_, String>>()
         .map_err(Error::Message)?;
+    options.sandbox.secrets = settings.secrets;
     options.sandbox.mounts = settings
         .mounts
         .iter()
@@ -267,6 +276,17 @@ mod tests {
             })
         });
         assert!(matches!(result, Err(Error::Interrupted)));
+    }
+
+    #[test]
+    fn editor_replaces_and_removes_secret_grants() {
+        let mut opts = options(&["lm", "--secret", "B", "--secret", "A"]);
+        let draft = render(&opts, "body");
+        assert_eq!(parse(&draft).unwrap().0.secrets, ["B", "A"]);
+        finish("---\nsecrets:\n  - C\n---\nbody", &mut opts, no_lookup).unwrap();
+        assert_eq!(opts.sandbox.secrets, ["C"]);
+        finish("---\nwrite: true\n---\nbody", &mut opts, no_lookup).unwrap();
+        assert!(opts.sandbox.secrets.is_empty());
     }
 
     #[test]

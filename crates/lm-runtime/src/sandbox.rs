@@ -3,6 +3,7 @@ mod bash_logs;
 mod bash_tail;
 mod command;
 mod exec;
+mod secrets;
 
 pub use command::exec_command;
 
@@ -111,6 +112,7 @@ pub(crate) enum CommandError {
 
 pub struct SandboxStart<'a> {
     pub config: &'a EffectiveSandboxConfig,
+    pub secrets: &'a lm_state::config::SecretGrants,
     pub workspace_root: &'a Path,
     pub cwd: &'a Path,
     pub allow_writes: bool,
@@ -130,6 +132,7 @@ impl SandboxTurn {
         ports: &[PortMapping],
     ) -> Result<Self> {
         Self::start_configured(SandboxStart {
+            secrets: &Default::default(),
             config,
             workspace_root,
             cwd,
@@ -155,6 +158,7 @@ impl SandboxTurn {
             return Err(Error::Interrupted);
         }
         let SandboxStart {
+            secrets,
             config,
             workspace_root,
             cwd,
@@ -164,6 +168,7 @@ impl SandboxTurn {
             skills,
             mounts,
         } = start;
+        secrets.check_network(config)?;
         validate_remote_ports(remote_ports).map_err(Error::Sandbox)?;
         validate_ports(ports).map_err(Error::Sandbox)?;
         check_host_ports(ports)?;
@@ -216,7 +221,7 @@ impl SandboxTurn {
         let local_backend = backend.as_local().ok_or_else(|| {
             Error::Sandbox("selected local microsandbox context is unavailable".into())
         })?;
-        protect_backend_paths(local_backend, mounts)?;
+        protect_backend_paths(local_backend, mounts, &workspace_root)?;
         let image = cancellation
             .run_until_cancelled(crate::sandbox_image::resolve(local_backend, &config.image))
             .await
@@ -297,6 +302,7 @@ impl SandboxTurn {
                 builder = builder.vsock(path, *port);
             }
         }
+        builder = secrets::configure(builder, secrets);
         let sandbox = cancellation
             .run_until_cancelled(builder.create())
             .await
@@ -457,12 +463,15 @@ fn resolve_future_path(path: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
-fn protect_backend_paths(local: &microsandbox::LocalContext, mounts: &BindMounts) -> Result<()> {
-    if mounts.entries().is_empty() {
-        return Ok(());
-    }
+fn protect_backend_paths(
+    local: &microsandbox::LocalContext,
+    mounts: &BindMounts,
+    workspace: &Path,
+) -> Result<()> {
+    // Other sandboxes can have live credentials even when this one has no grants.
     for path in [
         local.config().home(),
+        local.config().secrets_dir(),
         local.sandboxes_dir(),
         local.cache_dir(),
     ] {
@@ -470,6 +479,11 @@ fn protect_backend_paths(local: &microsandbox::LocalContext, mounts: &BindMounts
             .map_err(|e| Error::io("resolve Microsandbox storage", &path, e))?;
         let resolved = resolve_future_path(&path)
             .map_err(|e| Error::io("resolve Microsandbox storage", &path, e))?;
+        if resolved.starts_with(workspace) || workspace.starts_with(&resolved) {
+            return Err(Error::Sandbox(
+                "workspace overlaps private Microsandbox storage".into(),
+            ));
+        }
         if let Some(source) = mounts.overlapping_source(&resolved) {
             return Err(Error::Sandbox(format!(
                 "bind mount source {} overlaps private Microsandbox storage {}",

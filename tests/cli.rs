@@ -2572,3 +2572,6 @@ fn real_microvm_exec_preserves_stdio_arguments_cwd_and_status() {
     assert_eq!(output.stderr, b"err");
     assert_eq!(std::fs::read_dir(root.join(".lm")).unwrap().count(), 1);
 }
+
+#[path = "cli/secrets.rs"]
+mod secrets;
