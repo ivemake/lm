@@ -20,7 +20,7 @@ clap = { version = "4.6.10", features = ["derive"] }
 crossterm = { version = "0.29.0", default-features = false }
 futures = { version = "0.3.34", default-features = false, features = ["std"] }
 libc = "0.2.191"
-microsandbox = { version = "=0.8.3", default-features = false, features = ["local", "net", "download-binaries"] }
+microsandbox = { version = "=0.8.7", default-features = false, features = ["local", "net", "download-binaries"] }
 pulldown-cmark = { version = "0.13.6", default-features = false }
 regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "form"] }

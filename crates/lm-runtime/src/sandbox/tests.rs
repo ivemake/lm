@@ -914,7 +914,7 @@ async fn real_microvm_bash_log_is_guest_scratch_in_a_read_only_workspace() {
 #[ignore = "requires the microsandbox runtime and hardware virtualization"]
 async fn real_microvm_bash_log_saves_on_ram_backed_tmpfs() {
     // Use the SDK directly: lm's extra-bind setup selects a managed root disk.
-    let backend = microsandbox::configured_context();
+    let backend = microsandbox::resolve_context().unwrap();
     let sandbox = Sandbox::ctx(backend.as_ref())
         .builder(format!("lm-test-{}", Uuid::new_v4().simple()))
         .image_with(|root| root.oci("alpine").root_disk_with(|disk| disk.tmpfs()))

@@ -8,6 +8,7 @@ mod secrets;
 pub use command::exec_command;
 
 use std::{
+    net::{Ipv4Addr, TcpListener},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -172,15 +173,13 @@ impl SandboxTurn {
         validate_remote_ports(remote_ports).map_err(Error::Sandbox)?;
         validate_ports(ports).map_err(Error::Sandbox)?;
         check_host_ports(ports)?;
-        let backend = microsandbox::configured_context();
-        let backend_info = backend
-            .info()
+        let backend = microsandbox::resolve_context()
             .map_err(|error| Error::Sandbox(format!("detect microsandbox backend: {error}")))?;
-        if backend_info.kind != microsandbox::ContextKind::Local {
-            return Err(Error::Sandbox(
+        let local_backend = backend.as_local().ok_or_else(|| {
+            Error::Sandbox(
                 "lm requires microsandbox's local microVM backend for workspace isolation".into(),
-            ));
-        }
+            )
+        })?;
         let workspace_root = std::fs::canonicalize(workspace_root).map_err(|error| {
             Error::Sandbox(format!(
                 "resolve workspace {}: {error}",
@@ -218,9 +217,6 @@ impl SandboxTurn {
         );
         let guest_root_utf8 = utf8_path(&guest_root, "guest workspace")?;
         let guest_cwd_utf8 = utf8_path(&guest_cwd, "guest invocation directory")?;
-        let local_backend = backend.as_local().ok_or_else(|| {
-            Error::Sandbox("selected local microsandbox context is unavailable".into())
-        })?;
         protect_backend_paths(local_backend, mounts, &workspace_root)?;
         let image = cancellation
             .run_until_cancelled(crate::sandbox_image::resolve(local_backend, &config.image))
@@ -231,7 +227,7 @@ impl SandboxTurn {
 
         // Retain the checked destination so backend selection cannot change
         // between validation and creation.
-        let mut builder = Sandbox::ctx(backend.as_ref())
+        let mut builder = Sandbox::ctx(local_backend)
             .builder(&name)
             .image_with(|root| root.oci(image.reference))
             .cpus(config.vcpus)
@@ -412,20 +408,15 @@ impl SandboxTurn {
     }
 }
 
-/// The SDK starts listeners asynchronously and only logs bind failures. Catch
-/// occupied/unbindable host ports before provisioning. The SDK cannot accept
-/// these sockets, so a bind race after this preflight remains possible.
+/// Fail before preparing the image. Microsandbox binds the actual listeners
+/// at startup and reports any conflicts that arise after this check.
 fn check_host_ports(ports: &[PortMapping]) -> Result<()> {
-    let mut listeners = Vec::with_capacity(ports.len());
-    for port in ports {
-        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port.host))
-            .map_err(|error| {
-                Error::Sandbox(format!(
-                    "publish TCP port {}:{} on 127.0.0.1: {error}",
-                    port.host, port.guest
-                ))
-            })?;
-        listeners.push(listener);
+    for &PortMapping { host, guest } in ports {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, host)).map_err(|error| {
+            Error::Sandbox(format!(
+                "publish TCP port {host}:{guest} on 127.0.0.1: {error}"
+            ))
+        })?;
     }
     Ok(())
 }
@@ -499,7 +490,7 @@ fn add_bind_mounts(
     mut builder: microsandbox::sandbox::SandboxBuilder,
     mounts: &BindMounts,
 ) -> microsandbox::sandbox::SandboxBuilder {
-    // Microsandbox 0.8.3 applies OCI patches to the private root disk before
+    // Microsandbox applies OCI patches to the private root disk before
     // guest init attaches any shares. Its OCI mkdir and text patches reject
     // non-directory parents, including symlinks. Mkdir also rejects a symlink
     // at its leaf; a replace-text patch installs a regular file at that exact
