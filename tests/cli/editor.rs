@@ -331,7 +331,7 @@ fn editor_owns_tty_and_validates_replacement_before_starting_a_turn() {
             "---\n",
         ),
         (
-            "-i 'literal seed'",
+            "--edit 'literal seed'",
             "rename",
             "guest port 1",
             "---\nliteral seed",
@@ -445,7 +445,7 @@ fn stopped_editor_resumes_only_when_the_pipeline_regains_the_tty() {
     ] {
         let output = pty.mock_editor(&format!(r#"exec bash --noprofile --norc -mic '
             rm -f resumed; stty -g >original-tty
-            "$LM_BIN" -i seed | tee answer
+            "$LM_BIN" --edit seed | tee answer
             test ! -f resumed && {after_stop} || exit 1
             set -- $(</proc/$$/stat)
             test "$5" = "$8" && test ! -e /proc/$(<editor-pid) && test "$(stty -g)" = "$(cat original-tty)"
@@ -465,7 +465,7 @@ fn editor_exit_is_observed_when_lm_inherits_ignored_sigchld() {
     // ignored. Check the editor's inherited disposition as well as its exit
     // status so this test does not depend on which process runs first.
     let output = pty
-        .command(r#"exec env --default-signal=CHLD --ignore-signal=CHLD "$LM_BIN" -i seed"#)
+        .command(r#"exec env --default-signal=CHLD --ignore-signal=CHLD "$LM_BIN" --edit seed"#)
         .env("EDITOR", "env --list-signal-handling true")
         .output()
         .unwrap();
@@ -487,7 +487,7 @@ fn draft_tmpdir_must_be_outside_the_enclosing_workspace() {
     let link = outside.path().join("linked-tmp");
     std::os::unix::fs::symlink(pty.root(), &link).unwrap();
     let output = pty
-        .command(r#"exec "$LM_BIN" --new -i seed"#)
+        .command(r#"exec "$LM_BIN" --new --edit seed"#)
         .current_dir(nested)
         .env("TMPDIR", link)
         .env("EDITOR", "false")
@@ -508,7 +508,7 @@ fn sigterm_returns_to_its_normal_disposition_after_draft_cleanup() {
     let output = pty
         .command(
             r#"
-        env --default-signal=TERM "$LM_BIN" --new -i -m openai/test seed </dev/null & p=$!
+        env --default-signal=TERM "$LM_BIN" --new --edit -m openai/test seed </dev/null & p=$!
         until ls -l /proc/$p/fd | grep -q '/.lm/.lock$'; do kill -0 "$p" || exit 1; sleep 0.01; done
         kill -TERM "$p"; wait "$p"
     "#,

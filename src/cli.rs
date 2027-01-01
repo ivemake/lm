@@ -21,7 +21,7 @@ pub struct Cli {
     pub options: PromptOptions,
 
     /// Compose in $EDITOR before running (automatic when PROMPT is omitted).
-    #[arg(short = 'i', long)]
+    #[arg(long)]
     pub edit: bool,
 
     #[command(subcommand)]
@@ -829,7 +829,6 @@ mod tests {
         let cli = parse(&["lm", "-w", "-e", "high"]).unwrap();
         assert!(cli.prompt.is_none() && cli.options.sandbox.allow_writes);
         assert_eq!(cli.options.effort, Some(ReasoningEffort::High));
-        assert!(parse(&["lm", "-i", "implement the plan"]).unwrap().edit);
         let template = parse(&["lm", "--edit", "-t", "implement"]).unwrap();
         assert!(template.edit && template.template);
         assert!(parse(&["lm", "history", "--edit"]).is_err());
